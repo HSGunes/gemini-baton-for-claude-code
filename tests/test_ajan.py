@@ -3625,3 +3625,201 @@ def test_carbon_ailesi_ve_soneksiz_orkestrator(
     assert "gemini-pro-orchestrator" not in other_en
 
 
+def test_arka_plan_bekleme_gorunurlugu_ve_yanlis_hata_engeli(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    agy stderr'e 'root agent idle; waiting...' yazdığında son_adim güncellenmeli (TR/EN),
+    görev başka sebeple hata aldığında bu bilgi satırı hata mesajı sanılmamalıdır.
+    """
+    idle_agy = tmp_path / "idle_agy.py"
+    idle_agy.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys, time
+mode = os.environ.get("IDLE_CASE", "wait_then_exit")
+print(json.dumps({"event": "init", "conversation_id": "conv-idle-1", "init": {"model": "test"}}), flush=True)
+sys.stderr.write("root agent idle; waiting up to 6h0m0s for 1 background task(s)\\n")
+sys.stderr.flush()
+if mode == "hold":
+    time.sleep(3.0)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-idle-1", "status": "SUCCESS", "response": "ok"}}), flush=True)
+    sys.exit(0)
+elif mode == "exit3":
+    time.sleep(0.1)
+    sys.exit(3)
+elif mode == "empty_resp":
+    time.sleep(0.1)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-idle-1", "status": "SUCCESS", "response": "  "}}), flush=True)
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    idle_agy.chmod(idle_agy.stat().st_mode | stat.S_IEXEC)
+
+    state_dir = test_env["state_dir"]
+
+    # 1. Canlı beklerken son_adim TR ve EN olarak güncellenmeli
+    for lang, expected_step in (
+        ("tr", "arka plan görevi bekleniyor"),
+        ("en", "waiting for background task"),
+    ):
+        tag = f"idle_hold_{lang}"
+        env_hold = dict(
+            test_env["env"],
+            AJAN_AGY=str(idle_agy),
+            IDLE_CASE="hold",
+            AJAN_DIL=lang,
+        )
+        res_start = run_ajan(["baslat", tag, "-m", "uzun iş"], env=env_hold)
+        assert res_start.returncode == 0, res_start.stderr
+        deadline = time.time() + 5.0
+        seen = ""
+        while time.time() < deadline:
+            m = ajan.load_meta(str(state_dir / tag))
+            if m and m.get("son_adim") == expected_step:
+                seen = m["son_adim"]
+                break
+            time.sleep(0.05)
+        assert seen == expected_step
+        run_ajan(["iptal", tag], env=env_hold)
+
+    # 2. Çıkış 3 olduğunda 'root agent idle...' hata sanılmamalı -> agy çıkış kodu: 3
+    env_e3 = dict(test_env["env"], AJAN_AGY=str(idle_agy), IDLE_CASE="exit3")
+    res_e3 = run_ajan(["baslat", "idle_e3", "-m", "test", "--bekle"], env=env_e3)
+    assert res_e3.returncode == 1
+    meta_e3 = json.loads((state_dir / "idle_e3" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_e3["durum"] == "hata"
+    assert meta_e3["hata"] == "agy çıkış kodu: 3"
+
+    # 3. Boş yanıtta 'root agent idle...' hata sanılmamalı -> Boş yanıt döndü
+    env_emp = dict(test_env["env"], AJAN_AGY=str(idle_agy), IDLE_CASE="empty_resp")
+    res_emp = run_ajan(["baslat", "idle_emp", "-m", "test", "--bekle"], env=env_emp)
+    assert res_emp.returncode == 1
+    meta_emp = json.loads((state_dir / "idle_emp" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_emp["durum"] == "hata"
+    assert meta_emp["hata"] == "Boş yanıt döndü"
+
+
+def test_kayip_gorev_devam_ve_dogrula_kurtarma(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    Süreci ölen ('kayip') görev devam ile kaldığı yerden sürdürülebilmeli (1. tur 'kayip'
+    olarak arşivlenmeli) ve dogrula ile doğrulanabilmeli; iptal edilen görev dogrula'da
+    hâlâ reddedilmelidir.
+    """
+    env = dict(test_env["env"])
+    state_dir = test_env["state_dir"]
+
+    # 1. kayip görev -> devam ile kurtarılır, tur 1 'kayip' olarak arşivlenir
+    kayip_devam_dir = state_dir / "kayip_devam"
+    (kayip_devam_dir / "calisma").mkdir(parents=True, exist_ok=True)
+    (kayip_devam_dir / "GEMINI.md").write_text("# Kurallar\n", encoding="utf-8")
+    ajan.save_meta(
+        str(kayip_devam_dir),
+        {
+            "etiket": "kayip_devam",
+            "model": None,
+            "effort": None,
+            "yaz": [],
+            "oku": [],
+            "komut": [],
+            "sure": None,
+            "sandbox": True,
+            "durum": "calisiyor",
+            "baslangic_zamani": "2026-12-04T21:47:52",
+            "pid": 99999999,
+            "bekci_pid": None,
+            "tur": 1,
+            "turler": [],
+            "dogrulama": [],
+            "son_adim": "run_command bash",
+            "yazilan_dosyalar": [],
+            "calistirilan_komutlar": [],
+            "token_toplami": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "sure_s": 0.0,
+            "conversation_id": "conv-kayip-1",
+            "hata": None,
+        },
+    )
+
+    res_devam = run_ajan(
+        ["devam", "kayip_devam", "-m", "Kaldığın yerden bitir", "--bekle"], env=env
+    )
+    assert res_devam.returncode == 0, res_devam.stderr
+    meta_after = json.loads(
+        (kayip_devam_dir / "meta.json").read_text(encoding="utf-8")
+    )
+    assert meta_after["durum"] == "bitti"
+    assert meta_after["tur"] == 2
+    assert meta_after["turler"][0]["durum"] == "kayip"
+
+    # 2. kayip görev -> dogrula ile doğrulanıp düzeltilebilir
+    kayip_dogrula_dir = state_dir / "kayip_dogrula"
+    (kayip_dogrula_dir / "calisma").mkdir(parents=True, exist_ok=True)
+    (kayip_dogrula_dir / "GEMINI.md").write_text("# Kurallar\n", encoding="utf-8")
+    fix_file = tmp_path / "kayip_duzeldi.txt"
+    ajan.save_meta(
+        str(kayip_dogrula_dir),
+        {
+            "etiket": "kayip_dogrula",
+            "model": None,
+            "effort": None,
+            "yaz": [],
+            "oku": [],
+            "komut": [],
+            "sure": None,
+            "sandbox": True,
+            "durum": "calisiyor",
+            "baslangic_zamani": "2026-12-04T21:47:52",
+            "pid": 99999999,
+            "bekci_pid": None,
+            "tur": 1,
+            "turler": [],
+            "dogrulama": [],
+            "son_adim": "run_command bash",
+            "yazilan_dosyalar": [],
+            "calistirilan_komutlar": [],
+            "token_toplami": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "sure_s": 0.0,
+            "conversation_id": "conv-kayip-2",
+            "hata": None,
+        },
+    )
+    env_fix = dict(
+        env, FAKE_AGY_MODE="fix_on_second_turn", FAKE_AGY_FIX_FILE=str(fix_file)
+    )
+    test_cmd = (
+        f"{sys.executable} -c \"import os, sys; "
+        f"sys.exit(0 if os.path.exists({repr(str(fix_file))}) else 1)\""
+    )
+    res_dogrula = run_ajan(
+        ["dogrula", "kayip_dogrula", "--test", test_cmd, "--tur", "1"], env=env_fix
+    )
+    assert res_dogrula.returncode == 0, res_dogrula.stderr
+    assert "DOGRULANDI" in res_dogrula.stdout
+    assert fix_file.is_file()
+
+    # 3. iptal edilen görev dogrula'da hâlâ reddedilmeli
+    iptal_dir = state_dir / "iptal_dogrula"
+    iptal_dir.mkdir(parents=True, exist_ok=True)
+    ajan.save_meta(
+        str(iptal_dir),
+        {
+            "etiket": "iptal_dogrula",
+            "durum": "iptal",
+            "pid": None,
+            "bekci_pid": None,
+            "tur": 1,
+            "conversation_id": "conv-iptal-1",
+        },
+    )
+    res_iptal = run_ajan(
+        ["dogrula", "iptal_dogrula", "--test", f"{sys.executable} -c 'exit(0)'"],
+        env=env,
+    )
+    assert res_iptal.returncode == 1
+    assert "doğrulanabilir durumda değil" in res_iptal.stderr
+
+
+

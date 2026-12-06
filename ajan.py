@@ -78,6 +78,7 @@ ORCHESTRATOR_RE = re.compile(
 )
 _ORCH_PAREN_RE = re.compile(r"\(([A-Za-z0-9][A-Za-z0-9._ -]*)\)\s*$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_IDLE_WAIT_RE = re.compile(r"^root agent idle;\s*waiting\b", re.IGNORECASE)
 
 ETIKET_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -115,7 +116,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_meta_read": "Hata: Görev meta dosyası okunamadı: {etiket}",
         "err_task_not_finished": "Hata: Görev '{etiket}' henüz bitmemiş. Devam ettirilemez.",
         "err_task_not_finished_verify": "Hata: Görev '{etiket}' henüz bitmemiş (canlı çalışıyor). Doğrulama için önce bitmesini bekleyin.",
-        "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti' ya da 'hata' durumunda olmalı.",
+        "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti', 'hata' ya da 'kayip' durumunda olmalı.",
+        "step_waiting_bg": "arka plan görevi bekleniyor",
         "err_no_conv_id": "Hata: '{etiket}' görevinde conversation_id bulunamadı.",
         "err_missing_permissions": "Hata: settings.json dosyasında eksik izinler var:",
         "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın.",
@@ -236,7 +238,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_meta_read": "Error: Could not read task meta file: {etiket}",
         "err_task_not_finished": "Error: Task '{etiket}' is not finished yet. Cannot continue.",
         "err_task_not_finished_verify": "Error: Task '{etiket}' is not finished yet (currently running). Wait for completion before verification.",
-        "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti' or 'hata'.",
+        "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti', 'hata', or 'kayip'.",
+        "step_waiting_bg": "waiting for background task",
         "err_no_conv_id": "Error: conversation_id not found in task '{etiket}'.",
         "err_missing_permissions": "Error: Missing permissions in settings.json:",
         "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions.",
@@ -993,6 +996,14 @@ def gorev_canli(meta: dict[str, Any] | None) -> bool:
     return is_pid_alive(meta.get("bekci_pid")) or is_pid_alive(meta.get("pid"))
 
 
+def effective_task_status(meta: dict[str, Any]) -> str:
+    """Görevin etkin durumunu döner; süreci ölü 'calisiyor' görevi 'kayip' sayılır."""
+    durum = str(meta.get("durum") or "bilinmiyor")
+    if durum == "calisiyor" and not gorev_canli(meta):
+        return "kayip"
+    return durum
+
+
 def validate_etiket(etiket: str, state_root: str | None = None) -> str:
     """Görev etiketini doğrular ve state_root içindeki güvenli task_dir yolunu döner."""
     if (
@@ -1205,13 +1216,22 @@ def extract_rapor(
     }
 
 
+def _is_benign_stderr_status(line: str) -> bool:
+    """agy'nin stderr'e yazdığı hata dışı durum satırlarını (ör. arka plan bekleme) tanır."""
+    return bool(_IDLE_WAIT_RE.match(line.strip()))
+
+
 def get_last_error_from_log(hata_path: str) -> str | None:
     """hata.log içindeki son ERROR veya hata satırını bulur."""
     if not os.path.isfile(hata_path):
         return None
     try:
         with open(hata_path, "r", encoding="utf-8") as f:
-            lines = [line.strip() for line in f if line.strip()]
+            lines = [
+                line.strip()
+                for line in f
+                if line.strip() and not _is_benign_stderr_status(line)
+            ]
         for line in reversed(lines):
             if "ERROR" in line.upper() or "HATA" in line.upper():
                 return line
@@ -1424,8 +1444,10 @@ def run_bekci(etiket: str) -> None:
             yf.write("")
         sys.exit(1)
 
-    meta["pid"] = agy_proc.pid
-    save_meta(task_dir, meta)
+    meta_lock = threading.Lock()
+    with meta_lock:
+        meta["pid"] = agy_proc.pid
+        save_meta(task_dir, meta)
 
     hata_file = open(hata_path, "a", encoding="utf-8")
     olaylar_file = open(olaylar_path, "a", encoding="utf-8")
@@ -1436,6 +1458,10 @@ def run_bekci(etiket: str) -> None:
         for err_line in iter(agy_proc.stderr.readline, ""):
             hata_file.write(err_line)
             hata_file.flush()
+            if _is_benign_stderr_status(err_line):
+                with meta_lock:
+                    meta["son_adim"] = tr("step_waiting_bg")
+                    save_meta(task_dir, meta)
 
     stderr_thread = threading.Thread(target=read_stderr, daemon=True)
     stderr_thread.start()
@@ -1467,15 +1493,13 @@ def run_bekci(etiket: str) -> None:
         if event_type == "init":
             cid = ev.get("conversation_id")
             if cid:
-                meta["conversation_id"] = cid
-                save_meta(task_dir, meta)
+                with meta_lock:
+                    meta["conversation_id"] = cid
+                    save_meta(task_dir, meta)
 
         elif event_type == "step_update":
             su = ev.get("step_update", {})
             cid = su.get("conversation_id")
-            if cid and not meta.get("conversation_id"):
-                meta["conversation_id"] = cid
-
             step_index = su.get("step_index", 0)
             tool_name = su.get("tool_name")
             tool_info = su.get("tool_info", {})
@@ -1484,46 +1508,48 @@ def run_bekci(etiket: str) -> None:
                 if isinstance(tool_info, dict)
                 else {}
             )
-
-            if tool_name:
-                if is_write_tool(tool_name):
-                    p = extract_file_path(params)
-                    if p and p not in yazilan_dosyalar:
-                        yazilan_dosyalar.append(p)
-                        meta["yazilan_dosyalar"] = yazilan_dosyalar
-                    detail = os.path.basename(p) if p else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-                elif is_command_tool(tool_name):
-                    cmd_str = extract_command(params)
-                    if cmd_str and cmd_str not in calistirilan_komutlar:
-                        calistirilan_komutlar.append(cmd_str)
-                        meta["calistirilan_komutlar"] = calistirilan_komutlar
-                    detail = cmd_str.split()[0] if cmd_str else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-                else:
-                    p = extract_file_path(params)
-                    detail = os.path.basename(p) if p else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-            elif su.get("step_type"):
-                meta["son_adim"] = str(su.get("step_type"))
-            else:
-                meta["son_adim"] = f"adım {step_index}"
-
             usage = su.get("usage")
-            if isinstance(usage, dict):
-                for k in ["input_tokens", "output_tokens", "total_tokens"]:
-                    if k in usage and usage[k] is not None:
-                        meta["token_toplami"][k] = max(
-                            meta["token_toplami"].get(k, 0), int(usage[k])
-                        )
 
-            save_meta(task_dir, meta)
+            with meta_lock:
+                if cid and not meta.get("conversation_id"):
+                    meta["conversation_id"] = cid
+
+                if tool_name:
+                    if is_write_tool(tool_name):
+                        p = extract_file_path(params)
+                        if p and p not in yazilan_dosyalar:
+                            yazilan_dosyalar.append(p)
+                            meta["yazilan_dosyalar"] = yazilan_dosyalar
+                        detail = os.path.basename(p) if p else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                    elif is_command_tool(tool_name):
+                        cmd_str = extract_command(params)
+                        if cmd_str and cmd_str not in calistirilan_komutlar:
+                            calistirilan_komutlar.append(cmd_str)
+                            meta["calistirilan_komutlar"] = calistirilan_komutlar
+                        detail = cmd_str.split()[0] if cmd_str else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                    else:
+                        p = extract_file_path(params)
+                        detail = os.path.basename(p) if p else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                elif su.get("step_type"):
+                    meta["son_adim"] = str(su.get("step_type"))
+                else:
+                    meta["son_adim"] = f"adım {step_index}"
+
+                if isinstance(usage, dict):
+                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
+                        if k in usage and usage[k] is not None:
+                            meta["token_toplami"][k] = max(
+                                meta["token_toplami"].get(k, 0), int(usage[k])
+                            )
+
+                save_meta(task_dir, meta)
 
         elif event_type == "result":
             res = ev.get("result", {})
             cid = res.get("conversation_id")
-            if cid:
-                meta["conversation_id"] = cid
             result_status = res.get("status")
             extracted_err = extract_result_error(res, ev)
             if extracted_err:
@@ -1531,12 +1557,15 @@ def run_bekci(etiket: str) -> None:
             final_response = res.get("response", "") or ""
             result_duration = res.get("duration_seconds")
             usage = res.get("usage")
-            if isinstance(usage, dict):
-                for k in ["input_tokens", "output_tokens", "total_tokens"]:
-                    if k in usage and usage[k] is not None:
-                        meta["token_toplami"][k] = max(
-                            meta["token_toplami"].get(k, 0), int(usage[k])
-                        )
+            with meta_lock:
+                if cid:
+                    meta["conversation_id"] = cid
+                if isinstance(usage, dict):
+                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
+                        if k in usage and usage[k] is not None:
+                            meta["token_toplami"][k] = max(
+                                meta["token_toplami"].get(k, 0), int(usage[k])
+                            )
 
     agy_proc.wait()
     stderr_thread.join(timeout=2.0)
@@ -1856,7 +1885,7 @@ def calistir_devam(
             "baslangic": meta.get("baslangic_zamani")
             or datetime.now().isoformat(),
             "sure_s": meta.get("sure_s", 0),
-            "durum": meta.get("durum"),
+            "durum": effective_task_status(meta),
             "son_adim": meta.get("son_adim"),
             "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
             "calistirilan_komutlar": list(
@@ -1919,7 +1948,7 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    # 1. ETIKET "bitti" ya da "hata" durumunda olmalı (çalışıyorsa önce bekle)
+    # 1. ETIKET "bitti", "hata" ya da "kayip" durumunda olmalı (canlı çalışıyorsa önce bekle)
     if meta.get("durum") == "calisiyor" and gorev_canli(meta):
         print(
             tr("err_task_not_finished_verify", etiket=etiket),
@@ -1927,8 +1956,8 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    durum = meta.get("durum")
-    if durum not in ("bitti", "hata"):
+    durum = effective_task_status(meta)
+    if durum not in ("bitti", "hata", "kayip"):
         print(
             tr("err_task_not_verifiable", etiket=etiket, durum=durum),
             file=sys.stderr,
@@ -1991,8 +2020,8 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         else:
             break
 
-        durum = meta.get("durum")
-        if durum not in ("bitti", "hata"):
+        durum = effective_task_status(meta)
+        if durum not in ("bitti", "hata", "kayip"):
             break
 
         deneme += 1
@@ -2025,9 +2054,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
         if not meta:
             continue
 
-        durum = meta.get("durum", "bilinmiyor")
-        if durum == "calisiyor" and not gorev_canli(meta):
-            durum = "kayip"
+        durum = effective_task_status(meta)
 
         sure = meta.get("sure_s", 0)
         tokens = (
