@@ -3822,4 +3822,101 @@ def test_kayip_gorev_devam_ve_dogrula_kurtarma(
     assert "doğrulanabilir durumda değil" in res_iptal.stderr
 
 
+def test_gemini_md_hafiza_izolasyonu_ve_denied_actions_raporlamasi(
+    test_env: dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    build_gemini_md harici hafıza/vault izolasyon kuralını TR/EN içermeli (< 400 karakter
+    sınırını aşmadan); result olayındaki denied_actions meta.json, rapor.json ve
+    baton rapor çıktısında (TR/EN) görünmeli, boşken ek bölüm basılmamalıdır.
+    """
+    # 1. GEMINI.md hafıza izolasyonu (TR & EN)
+    monkeypatch.setenv("AJAN_DIL", "tr")
+    md_tr = ajan.build_gemini_md(["/proje/src", "/proje/tests"], ["pytest -q"], "G")
+    assert "hafıza" in md_tr.lower() and "beyin.py" in md_tr
+    assert len(md_tr) - len("G") < 400
+
+    monkeypatch.setenv("AJAN_DIL", "en")
+    md_en = ajan.build_gemini_md(["/proje/src"], ["pytest -q"], "G")
+    assert "external memory/vault" in md_en.lower() and "beyin.py" in md_en
+    assert len(md_en) - len("G") < 400
+    monkeypatch.setenv("AJAN_DIL", "tr")
+
+    # 2. extract_denied_actions: string ve dict biçimleri + tekrar eleme
+    parsed = ajan.extract_denied_actions(
+        {
+            "denied_actions": [
+                "write_file(/etc/passwd)",
+                {"tool": "run_command", "command": "rm -rf /", "reason": "not allowed"},
+                "write_file(/etc/passwd)",
+            ]
+        }
+    )
+    assert parsed == [
+        "write_file(/etc/passwd)",
+        "run_command rm -rf / (not allowed)",
+    ]
+
+    # 3. Uçtan uca agy stream-json denied_actions -> meta.json, rapor.json, baton rapor
+    denied_agy = tmp_path / "denied_agy.py"
+    denied_agy.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"event": "init", "conversation_id": "conv-den-1", "init": {"model": "test"}}), flush=True)
+res = {
+    "event": "result",
+    "result": {
+        "conversation_id": "conv-den-1",
+        "status": "SUCCESS",
+        "response": 'Bitti.\\n```json\\n{"ozet": "Kısmi", "degisen_dosyalar": [], "calistirilan_testler": [], "acik_konular": [], "basarili": false}\\n```',
+        "duration_seconds": 0.4,
+        "denied_actions": [
+            "write_file(/outside/secret.txt)",
+            {"tool_name": "run_command", "command": "curl example.com", "reason": "denied"},
+        ],
+    },
+}
+print(json.dumps(res), flush=True)
+""",
+        encoding="utf-8",
+    )
+    denied_agy.chmod(denied_agy.stat().st_mode | stat.S_IEXEC)
+
+    env_d = dict(test_env["env"], AJAN_AGY=str(denied_agy))
+    res_start = run_ajan(["baslat", "den_gorev", "-m", "test", "--bekle"], env=env_d)
+    assert res_start.returncode == 0, res_start.stderr
+
+    tdir = test_env["state_dir"] / "den_gorev"
+    meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+    rapor = json.loads((tdir / "rapor.json").read_text(encoding="utf-8"))
+    expected = [
+        "write_file(/outside/secret.txt)",
+        "run_command curl example.com (denied)",
+    ]
+    assert meta["reddedilen_eylemler"] == expected
+    assert rapor["reddedilen_eylemler"] == expected
+
+    res_rep_tr = run_ajan(["rapor", "den_gorev"], env=env_d)
+    assert res_rep_tr.returncode == 0
+    assert "Reddedilen Eylemler (İzin):" in res_rep_tr.stdout
+    assert "write_file(/outside/secret.txt)" in res_rep_tr.stdout
+    assert "run_command curl example.com (denied)" in res_rep_tr.stdout
+
+    res_rep_en = run_ajan(["report", "den_gorev"], env=dict(env_d, AJAN_DIL="en"))
+    assert res_rep_en.returncode == 0
+    assert "Denied Actions (Permissions):" in res_rep_en.stdout
+    assert "write_file(/outside/secret.txt)" in res_rep_en.stdout
+
+    # 4. denied_actions yokken rapor çıktısında bu bölüm basılmamalı
+    res_clean = run_ajan(["baslat", "temiz_rapor", "-m", "test", "--bekle"], env=test_env["env"])
+    assert res_clean.returncode == 0
+    rapor_clean = json.loads(
+        (test_env["state_dir"] / "temiz_rapor" / "rapor.json").read_text(encoding="utf-8")
+    )
+    assert "reddedilen_eylemler" not in rapor_clean
+    res_clean_rep = run_ajan(["rapor", "temiz_rapor"], env=test_env["env"])
+    assert "Reddedilen Eylemler" not in res_clean_rep.stdout
+
+
+
 

@@ -149,6 +149,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_changed_files": "\nDeğişen / Yazılan Dosyalar:",
         "report_tests": "\nÇalıştırılan Testler / Komutlar:",
         "report_open_issues": "\nAçık Konular:",
+        "report_denied_actions": "\nReddedilen Eylemler (İzin):",
         "report_error": "\nHata:\n  {err}",
         "hint_invalid_model": "Kullanılabilir modelleri görmek için: agy models; farklı model için --model (katalog ve takma adlar: baton modeller)",
         "hint_new_family": "Yeni Gemini ailesi: {aile}. Denemek için: --model {aile} ya da AJAN_MODEL={aile}",
@@ -271,6 +272,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_changed_files": "\nChanged / Written Files:",
         "report_tests": "\nExecuted Tests / Commands:",
         "report_open_issues": "\nOpen Issues:",
+        "report_denied_actions": "\nDenied Actions (Permissions):",
         "report_error": "\nError:\n  {err}",
         "hint_invalid_model": "Run 'agy models' to list available models; choose one with --model (or 'baton modeller' / 'baton models')",
         "hint_new_family": "New Gemini family: {aile}. Try with: --model {aile} or AJAN_MODEL={aile}",
@@ -1118,6 +1120,7 @@ def build_gemini_md(
             f"- Write only in: {yaz_str}.\n"
             f"- Allowed commands (prefix): {komut_str}.\n"
             "- Do not touch/delete unrequested files; do not relax tests.\n"
+            "- Do not use external memory/vault tools (e.g. beyin.py).\n"
             '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
             '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
             f"## Task\n{gorev_metni}\n"
@@ -1130,6 +1133,7 @@ def build_gemini_md(
         f"- Yalnız şu dizinlere yaz: {yaz_str}.\n"
         f"- İzinli komutlar (önek): {komut_str}.\n"
         "- İstenmeyen dosyalara dokunma/silme; testleri gevşetme.\n"
+        "- Harici hafıza/vault (beyin.py vb.) kullanma.\n"
         '- Yanıt sonunda ```json ... ``` bloğu ver: {"ozet":"...","degisen_dosyalar":[...],'
         '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
         f"## Görev\n{gorev_metni}\n"
@@ -1255,6 +1259,41 @@ def extract_result_error(res: Any, ev: Any = None) -> str:
         )
         return str(msg).strip()
     return str(raw).strip()
+
+
+def extract_denied_actions(res: Any, ev: Any = None) -> list[str]:
+    """result olayındaki denied_actions listesini tekrarsız metin listesi olarak çıkarır."""
+    raw = res.get("denied_actions") if isinstance(res, dict) else None
+    if raw is None and isinstance(ev, dict):
+        raw = ev.get("denied_actions")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            parts: list[str] = []
+            for key in ("action", "tool", "tool_name", "command", "path"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            reason = item.get("reason") or item.get("message")
+            reason_str = reason.strip() if isinstance(reason, str) else ""
+            if parts and reason_str:
+                text = f"{' '.join(parts)} ({reason_str})"
+            elif parts:
+                text = " ".join(parts)
+            elif reason_str:
+                text = reason_str
+            else:
+                text = json.dumps(item, ensure_ascii=False)
+        elif item is not None:
+            text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
 
 
 def is_invalid_model_error(
@@ -1473,6 +1512,7 @@ def run_bekci(etiket: str) -> None:
 
     yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
     calistirilan_komutlar: list[str] = list(meta.get("calistirilan_komutlar", []))
+    reddedilen_eylemler: list[str] = list(meta.get("reddedilen_eylemler", []))
 
     assert agy_proc.stdout is not None
     for line in iter(agy_proc.stdout.readline, ""):
@@ -1557,9 +1597,15 @@ def run_bekci(etiket: str) -> None:
             final_response = res.get("response", "") or ""
             result_duration = res.get("duration_seconds")
             usage = res.get("usage")
+            denied = extract_denied_actions(res, ev)
             with meta_lock:
                 if cid:
                     meta["conversation_id"] = cid
+                if denied:
+                    for act in denied:
+                        if act not in reddedilen_eylemler:
+                            reddedilen_eylemler.append(act)
+                    meta["reddedilen_eylemler"] = reddedilen_eylemler
                 if isinstance(usage, dict):
                     for k in ["input_tokens", "output_tokens", "total_tokens"]:
                         if k in usage and usage[k] is not None:
@@ -1638,6 +1684,8 @@ def run_bekci(etiket: str) -> None:
     rapor = extract_rapor(
         final_response, yazilan_dosyalar, calistirilan_komutlar
     )
+    if reddedilen_eylemler:
+        rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
     if meta["durum"] == "hata" and rapor.get("basarili") is None:
         rapor["basarili"] = False
 
@@ -1805,6 +1853,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "son_adim": None,
         "yazilan_dosyalar": [],
         "calistirilan_komutlar": [],
+        "reddedilen_eylemler": [],
         "token_toplami": {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -1890,6 +1939,9 @@ def calistir_devam(
             "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
             "calistirilan_komutlar": list(
                 meta.get("calistirilan_komutlar", [])
+            ),
+            "reddedilen_eylemler": list(
+                meta.get("reddedilen_eylemler", [])
             ),
         }
     )
@@ -2354,6 +2406,14 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             print(f"  - {a}")
     else:
         print(tr("none_item"))
+
+    reddedilen = rapor.get("reddedilen_eylemler")
+    if not reddedilen and isinstance(meta, dict):
+        reddedilen = meta.get("reddedilen_eylemler")
+    if reddedilen:
+        print(tr("report_denied_actions"))
+        for act in reddedilen:
+            print(f"  - {act}")
 
     _print_report_error_details(task_dir, meta)
 
