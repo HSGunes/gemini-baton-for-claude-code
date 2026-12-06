@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 # Kalite sırası elle belirlenir, isimden tahmin edilmez.
-PREFERRED_FAMILIES: list[str] = ["neon", "hydrogen", "argon", "flash"]
+PREFERRED_FAMILIES: list[str] = ["neon", "carbon", "hydrogen", "argon", "flash"]
 
 LEVEL_ORDER: tuple[str, ...] = ("xhigh", "high", "medium", "low")
 
@@ -48,6 +48,9 @@ BUILTIN_MODELS: list[dict[str, str]] = [
     {"id": "gemini-4-neon-high", "ad": "Gemini 4 Neon (High)"},
     {"id": "gemini-4-neon-medium", "ad": "Gemini 4 Neon (Medium)"},
     {"id": "gemini-4-neon-low", "ad": "Gemini 4 Neon (Low)"},
+    {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+    {"id": "gemini-4-carbon-low", "ad": "Gemini 4 Carbon (Low)"},
     {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
     {"id": "gemini-4-hydrogen-high", "ad": "Gemini 4 Hydrogen (High)"},
     {"id": "gemini-4-hydrogen-medium", "ad": "Gemini 4 Hydrogen (Medium)"},
@@ -56,6 +59,8 @@ BUILTIN_MODELS: list[dict[str, str]] = [
     {"id": "gemini-3.8-flash-high", "ad": "Gemini 3.8 Flash (High)"},
     {"id": "gemini-3.8-flash-medium", "ad": "Gemini 3.8 Flash (Medium)"},
     {"id": "gemini-pro-orchestrator-neon", "ad": "Orchestrator (Neon)"},
+    {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+    {"id": "gemini-pro-orchestrator-argon", "ad": "Orchestrator (Argon)"},
     {"id": "gemini-pro-orchestrator-g1-pro", "ad": "Orchestrator (Argon)"},
 ]
 
@@ -68,7 +73,10 @@ MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 GEMINI_MODEL_RE = re.compile(
     r"^gemini-(\d+(?:\.\d+)*)-([a-z][a-z0-9]*)-(xhigh|high|medium|low)$"
 )
-ORCHESTRATOR_RE = re.compile(r"^gemini-pro-orchestrator-([a-z0-9][a-z0-9.-]*)$")
+ORCHESTRATOR_RE = re.compile(
+    r"^gemini-pro-orchestrator(?:-([a-z0-9][a-z0-9.-]*))?$"
+)
+_ORCH_PAREN_RE = re.compile(r"\(([A-Za-z0-9][A-Za-z0-9._ -]*)\)\s*$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 ETIKET_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
@@ -507,11 +515,21 @@ def orchestrators(models: list[dict[str, str]]) -> list[dict[str, str]]:
             continue
         seen.add(mid)
         ad = item.get("ad", "")
+        ad_str = ad if isinstance(ad, str) else ""
+        sonek = match.group(1)
+        if sonek is None:
+            m_ad = _ORCH_PAREN_RE.search(ad_str)
+            if m_ad:
+                sonek = re.sub(
+                    r"[^a-z0-9.-]+", "-", m_ad.group(1).strip().lower()
+                ).strip("-")
+            else:
+                sonek = ""
         result.append(
             {
                 "id": mid,
-                "ad": ad if isinstance(ad, str) else "",
-                "sonek": match.group(1),
+                "ad": ad_str,
+                "sonek": sonek,
             }
         )
     return result
@@ -533,8 +551,9 @@ def build_orchestrator_aliases(models: list[dict[str, str]]) -> dict[str, str]:
     for orch in orchs:
         sonek = orch["sonek"]
         mid = orch["id"]
-        aliases[f"orkestra-{sonek}"] = mid
-        aliases[f"orchestrator-{sonek}"] = mid
+        if sonek:
+            aliases[f"orkestra-{sonek}"] = mid
+            aliases[f"orchestrator-{sonek}"] = mid
         if sonek == "g1-pro":
             aliases.setdefault("orkestra-argon", mid)
             aliases.setdefault("orchestrator-argon", mid)

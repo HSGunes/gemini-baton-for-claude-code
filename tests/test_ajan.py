@@ -3502,3 +3502,126 @@ def test_orkestrator_varsayilan_olmaz_ve_yeni_aile_bildirimi_tetiklemez(
         == "gemini-pro-orchestrator-beta"
     )
 
+
+# ---------------------------------------------------------------------------
+# v0.9.0 Katalog (Carbon + Soneksiz Orkestratör) Testleri
+# ---------------------------------------------------------------------------
+def test_carbon_ailesi_ve_soneksiz_orkestrator(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    Soneksiz gemini-pro-orchestrator (Orchestrator (Carbon)) orkestratör olarak
+    tanınmalı, orkestra-carbon/orchestrator-carbon takma adları üretmeli,
+    Diğer Gemini modelleri altında görünmemeli; carbon ailesi neon sonrası tercih
+    sırasında yer almalıdır.
+    """
+    # BUILTIN_MODELS carbon ve soneksiz orkestratörü içermeli
+    builtin_ids = [m["id"] for m in ajan.BUILTIN_MODELS]
+    assert "gemini-4-carbon-high" in builtin_ids
+    assert "gemini-4-carbon-medium" in builtin_ids
+    assert "gemini-4-carbon-low" in builtin_ids
+    assert "gemini-pro-orchestrator" in builtin_ids
+    assert "gemini-pro-orchestrator-argon" in builtin_ids
+
+    # 1. PREFERRED_FAMILIES: neon > carbon > hydrogen
+    with_neon_and_carbon = [
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-neon-xhigh", "ad": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
+    ]
+    assert ajan.default_model(with_neon_and_carbon) == "gemini-4-neon-xhigh"
+
+    without_neon = [
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+        {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
+    ]
+    assert ajan.default_model(without_neon) == "gemini-4-carbon-high"
+
+    # 2. Soneksiz gemini-pro-orchestrator: ad parantezinden sonek='carbon' türetilir
+    models_carbon_orch = [
+        {"id": "gemini-4-neon-xhigh", "ad": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+        {"id": "gemini-4-carbon-low", "ad": "Gemini 4 Carbon (Low)"},
+        {"id": "gemini-pro-orchestrator-neon", "ad": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+        {"id": "gemini-pro-orchestrator-argon", "ad": "Orchestrator (Argon)"},
+    ]
+    orchs = ajan.orchestrators(models_carbon_orch)
+    assert orchs == [
+        {
+            "id": "gemini-pro-orchestrator-neon",
+            "ad": "Orchestrator (Neon)",
+            "sonek": "neon",
+        },
+        {
+            "id": "gemini-pro-orchestrator",
+            "ad": "Orchestrator (Carbon)",
+            "sonek": "carbon",
+        },
+        {
+            "id": "gemini-pro-orchestrator-argon",
+            "ad": "Orchestrator (Argon)",
+            "sonek": "argon",
+        },
+    ]
+    orch_aliases = ajan.build_orchestrator_aliases(models_carbon_orch)
+    assert orch_aliases["orkestra"] == "gemini-pro-orchestrator-neon"
+    assert orch_aliases["orchestrator"] == "gemini-pro-orchestrator-neon"
+    assert orch_aliases["orkestra-carbon"] == "gemini-pro-orchestrator"
+    assert orch_aliases["orchestrator-carbon"] == "gemini-pro-orchestrator"
+    assert orch_aliases["orkestra-argon"] == "gemini-pro-orchestrator-argon"
+
+    # neon orkestratör yoksa soneksiz gemini-pro-orchestrator varsayılan orkestratör olur
+    only_bare_carbon = [
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+    ]
+    assert (
+        ajan.build_orchestrator_aliases(only_bare_carbon)["orkestra"]
+        == "gemini-pro-orchestrator"
+    )
+
+    # 3. Parantezsiz ad taşıyan soneksiz orkestratör: sonek='', askıda 'orkestra-' üretmez
+    bare_no_paren = [{"id": "gemini-pro-orchestrator", "ad": "Orchestrator"}]
+    assert ajan.orchestrators(bare_no_paren) == [
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator", "sonek": ""}
+    ]
+    bare_aliases = ajan.build_orchestrator_aliases(bare_no_paren)
+    assert bare_aliases == {
+        "orkestra": "gemini-pro-orchestrator",
+        "orchestrator": "gemini-pro-orchestrator",
+    }
+
+    # 4. CLI modeller çıktısında 'Orkestratör:' altında görünmeli, 'Diğer Gemini'de olmamalı
+    models_file = tmp_path / "models_carbon.txt"
+    models_file.write_text(
+        "Fetching available models...\n"
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+        "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n"
+        "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n"
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+        "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+        "gemini-2.5-pro-preview\tGemini 2.5 Pro Preview\n",
+        encoding="utf-8",
+    )
+    env = dict(test_env["env"], FAKE_AGY_MODELS=str(models_file))
+    res = run_ajan(["modeller", "--yenile"], env=env)
+    assert res.returncode == 0, res.stderr
+    assert "Orkestratör:" in res.stdout
+    assert "gemini-pro-orchestrator  (Orchestrator (Carbon))" in res.stdout
+    assert "orkestra-carbon" in res.stdout
+    other_part = res.stdout.split("Diğer Gemini modelleri", 1)[1]
+    assert "gemini-pro-orchestrator" not in other_part
+    assert "gemini-2.5-pro-preview" in other_part
+    # carbon ailesi neon sonrasında sıralanmalı
+    assert res.stdout.index("  neon ") < res.stdout.index("  carbon ")
+
+    res_en = run_ajan(["models"], env=dict(env, AJAN_DIL="en"))
+    assert res_en.returncode == 0, res_en.stderr
+    other_en = res_en.stdout.split("Other Gemini models", 1)[1]
+    assert "gemini-pro-orchestrator" not in other_en
+
+
