@@ -3918,5 +3918,159 @@ print(json.dumps(res), flush=True)
     assert "Reddedilen Eylemler" not in res_clean_rep.stdout
 
 
+def test_gecici_izin_oturum_ayarlari_ve_devam(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    --gecici-izin / --session-perms global settings.json'a dokunmadan (yedek almadan)
+    mevcut allow kuralları + eksik kurallarla oturum_ayarlari.json oluşturmalı,
+    hem baslat hem devam turlarında agy'ye --settings geçmelidir; normal koşuda
+    --settings geçilmemeli, çakışan bayraklarda ve bozuk settings.json'da çıkış 1
+    verilmelidir.
+    """
+    env = dict(test_env["env"])
+    state_dir = test_env["state_dir"]
+    settings_path = test_env["settings_path"]
+    log_path = test_env["log_path"]
+
+    # Mevcut bir kural bırakalım; global dosya hiç değişmemeli
+    initial_settings = {"permissions": {"allow": ["command(git status)"]}}
+    settings_text = json.dumps(initial_settings, indent=2)
+    settings_path.write_text(settings_text, encoding="utf-8")
+
+    yaz_yol = str(tmp_path / "oturum_yaz")
+    komut = "python3 -m pytest"
+
+    # 1. --gecici-izin ile baslat + devam
+    res1 = run_ajan(
+        [
+            "baslat",
+            "gecici_gorev",
+            "-m",
+            "Oturumluk izin testi",
+            "--yaz",
+            yaz_yol,
+            "--komut",
+            komut,
+            "--gecici-izin",
+            "--bekle",
+        ],
+        env=env,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    # Global settings.json değişmemiş ve .bak oluşmamış olmalı
+    assert settings_path.read_text(encoding="utf-8") == settings_text
+    assert list(settings_path.parent.glob("settings.json.bak-*")) == []
+
+    oturum_file = state_dir / "gecici_gorev" / "oturum_ayarlari.json"
+    assert oturum_file.is_file()
+    oturum_data = json.loads(oturum_file.read_text(encoding="utf-8"))
+    allow = oturum_data["permissions"]["allow"]
+    assert "command(git status)" in allow
+    assert f"write_file({os.path.abspath(yaz_yol)})" in allow
+    assert f"command({komut})" in allow
+
+    # devam turunda da aynı --settings dosyası geçilmeli
+    res2 = run_ajan(
+        ["devam", "gecici_gorev", "-m", "2. tur", "--bekle"], env=env
+    )
+    assert res2.returncode == 0, res2.stderr
+
+    # Normal görevde --settings geçilmemeli
+    res_norm = run_ajan(
+        ["baslat", "normal_gorev", "-m", "Normal", "--bekle"], env=env
+    )
+    assert res_norm.returncode == 0, res_norm.stderr
+
+    calls = [
+        json.loads(line)
+        for line in open(log_path, encoding="utf-8")
+        if line.strip()
+    ]
+    assert len(calls) == 3
+    for c_idx in (0, 1):
+        argv = calls[c_idx]["argv"]
+        assert "--settings" in argv
+        assert argv[argv.index("--settings") + 1] == str(oturum_file)
+    assert "--settings" not in calls[2]["argv"]
+
+    # 2. settings.json hiç yokken --session-perms (EN) yine çalışmalı ve settings.json oluşturmamalı
+    missing_settings = tmp_path / "yok_dizin" / "settings.json"
+    env_missing = dict(env, AJAN_AYAR=str(missing_settings), AJAN_DIL="en")
+    res_en = run_ajan(
+        [
+            "start",
+            "en_session_task",
+            "-m",
+            "Session perms without settings file",
+            "--write",
+            yaz_yol,
+            "--allow-cmd",
+            komut,
+            "--session-perms",
+            "--wait",
+        ],
+        env=env_missing,
+    )
+    assert res_en.returncode == 0, res_en.stderr
+    assert not missing_settings.exists()
+    en_oturum = state_dir / "en_session_task" / "oturum_ayarlari.json"
+    assert en_oturum.is_file()
+
+    # 3. --izin-ekle + --gecici-izin birlikte -> çıkış 1, dizin oluşmaz (TR & EN)
+    res_conflict_tr = run_ajan(
+        [
+            "baslat",
+            "cakisan_izin_tr",
+            "-m",
+            "test",
+            "--izin-ekle",
+            "--gecici-izin",
+        ],
+        env=env,
+    )
+    assert res_conflict_tr.returncode == 1
+    assert "--izin-ekle" in res_conflict_tr.stderr
+    assert "--gecici-izin" in res_conflict_tr.stderr
+    assert not (state_dir / "cakisan_izin_tr").exists()
+
+    res_conflict_en = run_ajan(
+        [
+            "start",
+            "cakisan_izin_en",
+            "-m",
+            "test",
+            "--add-perms",
+            "--session-perms",
+        ],
+        env=dict(env, AJAN_DIL="en"),
+    )
+    assert res_conflict_en.returncode == 1
+    assert "--session-perms" in res_conflict_en.stderr
+    assert not (state_dir / "cakisan_izin_en").exists()
+
+    # 4. Bozuk settings.json + --gecici-izin -> çıkış 1, dizin oluşmaz, dosya korunur
+    corrupt_settings = tmp_path / "bozuk_settings.json"
+    corrupt_settings.write_text("{bozuk", encoding="utf-8")
+    env_corrupt = dict(env, AJAN_AYAR=str(corrupt_settings))
+    res_corrupt = run_ajan(
+        [
+            "baslat",
+            "bozuk_oturum",
+            "-m",
+            "test",
+            "--yaz",
+            yaz_yol,
+            "--gecici-izin",
+        ],
+        env=env_corrupt,
+    )
+    assert res_corrupt.returncode == 1
+    assert not (state_dir / "bozuk_oturum").exists()
+    assert corrupt_settings.read_text(encoding="utf-8") == "{bozuk"
+
+
+
 
 

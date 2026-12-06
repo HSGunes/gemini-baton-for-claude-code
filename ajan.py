@@ -108,6 +108,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_agy_not_found": "Hata: agy bulunamadı: {agy}. Antigravity CLI kurulu mu / PATH'te mi? Alternatif: AJAN_AGY ortam değişkeni.",
         "err_task_input_required": "Hata: Görev için -g/--gorev-dosyalari veya -m/--mesaj gereklidir.",
         "err_orkestra_ve_model": "Hata: --orkestra ve --model birlikte kullanılamaz. Belirli bir orkestratör için --model orkestra-<ek> kullanın.",
+        "err_izin_bayraklari_cakisiyor": "Hata: --izin-ekle ve --gecici-izin birlikte kullanılamaz.",
         "err_task_running": "Hata: '{etiket}' etiketli görev şu anda canlı çalışıyor (PID: {pid}).",
         "err_task_not_running": "Hata: '{etiket}' etiketli görev çalışmıyor (durum: {durum}).",
         "err_invalid_etiket": "Hata: Geçersiz görev etiketi: '{etiket}'. Yalnız [A-Za-z0-9._-] karakterleri (1-64) kullanın; '.' veya '..' olamaz.",
@@ -120,7 +121,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "step_waiting_bg": "arka plan görevi bekleniyor",
         "err_no_conv_id": "Hata: '{etiket}' görevinde conversation_id bulunamadı.",
         "err_missing_permissions": "Hata: settings.json dosyasında eksik izinler var:",
-        "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın.",
+        "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın. Yalnız bu görev için '--gecici-izin' kullanabilirsiniz.",
         "permissions_added": "İzinler settings.json'a eklendi (Yedek: {bak}):",
         "task_started_bg": "Görev '{etiket}' arka planda başlatıldı.",
         "task_started_round": "Görev '{etiket}' (Tur {tur}) başlatıldı.",
@@ -210,6 +211,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sure": "Maksimum süre (ör. 30m, 1h, 1800s)",
         "help_arg_sandbox": "Sandbox modunu etkinleştir",
         "help_arg_izin_ekle": "Eksik izinleri settings.json'a otomatik ekle",
+        "help_arg_gecici_izin": "Eksik izinleri settings.json'a yazmadan yalnız bu görev oturumu için uygula (agy --settings)",
         "help_arg_bekle": "Görev bitene kadar bekle",
         "help_arg_takip_mesaj": "Takip mesajı",
         "help_arg_json": "JSON formatında çıktı ver",
@@ -231,6 +233,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_agy_not_found": "Error: agy not found: {agy}. Is Antigravity CLI installed and in PATH? Alternative: AJAN_AGY environment variable.",
         "err_task_input_required": "Error: Either -g/--gorev-dosyalari or -m/--mesaj is required for task.",
         "err_orkestra_ve_model": "Error: --orkestra and --model cannot be used together. For a specific orchestrator, use --model orkestra-<suffix>.",
+        "err_izin_bayraklari_cakisiyor": "Error: --izin-ekle (--add-perms) and --gecici-izin (--session-perms) cannot be used together.",
         "err_task_running": "Error: Task '{etiket}' is currently running (PID: {pid}).",
         "err_task_not_running": "Error: Task '{etiket}' is not running (status: {durum}).",
         "err_invalid_etiket": "Error: Invalid task tag: '{etiket}'. Only [A-Za-z0-9._-] characters (1-64) allowed; cannot be '.' or '..'.",
@@ -243,7 +246,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "step_waiting_bg": "waiting for background task",
         "err_no_conv_id": "Error: conversation_id not found in task '{etiket}'.",
         "err_missing_permissions": "Error: Missing permissions in settings.json:",
-        "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions.",
+        "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions. Or use '--gecici-izin' ('--session-perms') for this task only.",
         "permissions_added": "Permissions added to settings.json (Backup: {bak}):",
         "task_started_bg": "Task '{etiket}' started in the background.",
         "task_started_round": "Task '{etiket}' (Round {tur}) started.",
@@ -333,6 +336,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sure": "Maximum duration (e.g. 30m, 1h, 1800s)",
         "help_arg_sandbox": "Enable sandbox mode",
         "help_arg_izin_ekle": "Automatically add missing permissions to settings.json",
+        "help_arg_gecici_izin": "Grant missing permissions for this task session only via agy --settings without modifying settings.json",
         "help_arg_bekle": "Wait until the task finishes",
         "help_arg_takip_mesaj": "Follow-up message",
         "help_arg_json": "Output in JSON format",
@@ -900,6 +904,42 @@ def add_permissions(missing_rules: list[str], settings_path: str) -> str:
     return backup_path
 
 
+def build_session_settings(
+    yaz_dirs: list[str], komut_list: list[str], settings_path: str
+) -> dict[str, Any]:
+    """
+    settings.json'a dokunmadan, mevcut allow kurallarını görevin eksik izinleriyle
+    birleştirip agy --settings için oturumluk ayar sözlüğü üretir.
+    """
+    allow_rules: list[str] = []
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError) as e:
+            raise ValueError(
+                tr("err_settings_parse", path=settings_path, err=e)
+            ) from e
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                tr(
+                    "err_settings_parse",
+                    path=settings_path,
+                    err="root is not an object",
+                )
+            )
+        raw_allow = loaded.get("permissions", {}).get("allow", [])
+        if isinstance(raw_allow, list):
+            allow_rules = [r for r in raw_allow if isinstance(r, str)]
+
+    missing = check_permissions(yaz_dirs, komut_list, settings_path)
+    merged = list(allow_rules)
+    for rule in missing:
+        if rule not in merged:
+            merged.append(rule)
+    return {"permissions": {"allow": merged}}
+
+
 def extract_file_path(params: dict[str, Any]) -> str | None:
     """
     Araç parametrelerinden dosya yolunu çıkarır.
@@ -1447,6 +1487,10 @@ def run_bekci(etiket: str) -> None:
     if meta.get("sandbox"):
         cmd.append("--sandbox")
 
+    oturum_ayarlari = meta.get("oturum_ayarlari")
+    if oturum_ayarlari and os.path.isfile(str(oturum_ayarlari)):
+        cmd.extend(["--settings", str(oturum_ayarlari)])
+
     agy_proc: subprocess.Popen[str] | None = None
     try:
         agy_proc = subprocess.Popen(
@@ -1717,6 +1761,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             print(tr("err_orkestra_ve_model"), file=sys.stderr)
             sys.exit(1)
         args.model = "orkestra"
+    izin_ekle = bool(getattr(args, "izin_ekle", False))
+    gecici_izin = bool(getattr(args, "gecici_izin", False))
+    if izin_ekle and gecici_izin:
+        print(tr("err_izin_bayraklari_cakisiyor"), file=sys.stderr)
+        sys.exit(1)
     if not _require_agy_binary():
         sys.exit(1)
     settings_path = get_settings_path()
@@ -1787,36 +1836,51 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         shutil.move(task_dir, archive_dir)
 
     # 3. İzin ön kontrolü
-    missing_permissions = check_permissions(
-        yaz_list, komut_list, settings_path
-    )
-    if missing_permissions:
-        if args.izin_ekle:
-            try:
-                bak = add_permissions(missing_permissions, settings_path)
-            except ValueError as e:
-                print(str(e), file=sys.stderr)
-                sys.exit(1)
-            print(tr("permissions_added", bak=bak))
-            for r in missing_permissions:
-                print(f"  + {r}")
-        else:
-            print(
-                tr("err_missing_permissions"),
-                file=sys.stderr,
+    session_settings: dict[str, Any] | None = None
+    if gecici_izin:
+        try:
+            session_settings = build_session_settings(
+                yaz_list, komut_list, settings_path
             )
-            for r in missing_permissions:
-                print(f"  {r}", file=sys.stderr)
-            print(
-                tr("hint_add_permissions"),
-                file=sys.stderr,
-            )
-            sys.exit(2)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+    else:
+        missing_permissions = check_permissions(
+            yaz_list, komut_list, settings_path
+        )
+        if missing_permissions:
+            if izin_ekle:
+                try:
+                    bak = add_permissions(missing_permissions, settings_path)
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    sys.exit(1)
+                print(tr("permissions_added", bak=bak))
+                for r in missing_permissions:
+                    print(f"  + {r}")
+            else:
+                print(
+                    tr("err_missing_permissions"),
+                    file=sys.stderr,
+                )
+                for r in missing_permissions:
+                    print(f"  {r}", file=sys.stderr)
+                print(
+                    tr("hint_add_permissions"),
+                    file=sys.stderr,
+                )
+                sys.exit(2)
 
     # 4. Dizin ve GEMINI.md hazırlığı
     os.makedirs(task_dir, exist_ok=True)
     calisma_dir = os.path.join(task_dir, "calisma")
     os.makedirs(calisma_dir, exist_ok=True)
+
+    oturum_ayarlari_path: str | None = None
+    if session_settings is not None:
+        _atomic_write_json(task_dir, "oturum_ayarlari.json", session_settings)
+        oturum_ayarlari_path = os.path.join(task_dir, "oturum_ayarlari.json")
 
     gemini_content = build_gemini_md(yaz_list, komut_list, gorev_metni)
     gemini_path = os.path.join(task_dir, "GEMINI.md")
@@ -1843,6 +1907,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "komut": komut_list,
         "sure": args.sure,
         "sandbox": use_sandbox,
+        "gecici_izin": gecici_izin,
+        "oturum_ayarlari": oturum_ayarlari_path,
         "durum": "calisiyor",
         "baslangic_zamani": datetime.now().isoformat(),
         "pid": None,
@@ -2854,6 +2920,13 @@ def main() -> None:
         "--add-perms",
         action="store_true",
         help=tr("help_arg_izin_ekle"),
+    )
+    p_baslat.add_argument(
+        "--gecici-izin",
+        "--session-perms",
+        dest="gecici_izin",
+        action="store_true",
+        help=tr("help_arg_gecici_izin"),
     )
     p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=tr("help_arg_bekle")
