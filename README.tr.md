@@ -24,11 +24,11 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Arka plan görevleri.** `baslat` hemen döner, `bekle` görev bitene kadar bekler. Bu sırada Claude başka işlere bakabilir.
 - **Senin testlerinle doğrulama.** `dogrula --test "<komut>"` testi çalıştırır ve hatayı en fazla `--tur` düzeltme turu boyunca Gemini'ye geri gönderir (varsayılan 3; test en fazla `N + 1` kez çalışır).
 - **Bağlamı koruyarak devam.** `devam` aynı Gemini konuşmasını sürdürür (`--conversation <id>`).
-- **Dar yazma izni.** Gemini yalnız `--yaz` ile verilen dizinlere yazabilir. Eksik izin kuralı olursa görev, token harcanmadan çıkış 2 ile durur.
+- **Dar yazma izni.** Gemini yalnız `--yaz` ile verilen dizinlere yazabilir. Eksik izin kuralı olursa görev, token harcanmadan çıkış 2 ile durur; global `settings.json`'u değiştirmeden yalnız o görev için izin vermek üzere `--gecici-izin` (`--session-perms` / `agy --settings`) kullanılabilir.
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`).
-- **Claude bağlamını şişirmez.** `rapor` kısa bir özet basar; isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
+- **Claude bağlamını şişirmez.** `rapor` kısa bir özet basar (`agy`'nin reddettiği `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Tek Python 3.10+ dosyası, yalnız standart kütüphane. 65 test sahte bir `agy` ile çalışır.
+- **Sıfır bağımlılık.** Tek Python 3.10+ dosyası, yalnız standart kütüphane. 70 test sahte bir `agy` ile çalışır.
 
 ## Ölçülmüş maliyet
 
@@ -113,7 +113,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--bekle` |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--bekle` |
 | `bekle [<etiket>...]` | `--zaman-asimi SANİYE` |
 | `durum [<etiket>]` | `--json` |
 | `rapor <etiket>` | `--ham` (ham yanıt) |
@@ -127,7 +127,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
 
-Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-high`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `hydrogen` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez.
+Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-high`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `carbon` → `hydrogen` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. soneksiz `gemini-pro-orchestrator` için `orkestra-carbon`, `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez.
 
 ## Yapılandırma
 
@@ -147,12 +147,12 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 { "permissions": { "allow": ["write_file(/mutlak/yol/proje/src)", "command(python3 -m pytest)"] } }
 ```
 
-`baton baslat`, her `--yaz` dizininin ve `--komut` önekinin bu listede olup olmadığını denetler. Eksik kural varsa çıkış 2 ile durur ve eklenmesi gereken kuralları yazar. `--izin-ekle` önce zaman damgalı bir yedek alır, sonra eksik kuralları ekler. `settings.json` geçerli JSON değilse dosyaya dokunulmaz ve komut hata verir.
+`baton baslat`, her `--yaz` dizininin ve `--komut` önekinin bu listede olup olmadığını denetler. Eksik kural varsa çıkış 2 ile durur ve eklenmesi gereken kuralları yazar. `--izin-ekle` önce zaman damgalı bir yedek alır, sonra eksik kuralları kalıcı olarak ekler; `--gecici-izin` (`--session-perms`) ise global `settings.json`'a dokunmadan göreve özel `oturum_ayarlari.json` üretip `agy --settings` ile (`devam` turları dahil) yalnızca o oturuma uygular. `settings.json` geçerli JSON değilse dosyaya dokunulmaz ve komut hata verir. `agy` başsız koşuda izin nedeniyle bir eylemi reddederse `denied_actions` kaydedilir ve `baton rapor` çıktısında gösterilir.
 
 ## Token'ı düşük tutmak
 
 - Her `devam` turu tüm Gemini konuşmasını yeniden okur; ikinci tur çoğu zaman ilkinden pahalıdır. `dogrula --tur` değerini düşük tut. Konuşma uzadıysa teşhisi yazıp yeni görev aç.
-- Mekanik işlerde `--model flash-orta` kullan; daha az thinking token harcar.
+- Mekanik işlerde `--model neon-low` (veya `baton modeller`'daki hafif bir seviye) kullan; daha az thinking token harcar.
 - Claude tarafında `izle` ya da `rapor --ham` yerine `rapor` kullan.
 - `agy`, global olarak etkin MCP sunucularını ve tüm araç setini her göreve yükler; bunu hesaba kat.
 - `--orkestra` seçeneğini büyük, çok parçalı işler için kullan; orkestratör modeller daha fazla kota harcayabilir (ölçülmedi).

@@ -24,11 +24,11 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Background tasks.** `baslat` returns immediately and `bekle` blocks until the task finishes, so Claude can do other work in the meantime.
 - **Verification by your own tests.** `dogrula --test "<cmd>"` runs your command and sends failures back to Gemini for up to `--tur` fix rounds (default 3; tests run at most `N + 1` times).
 - **Continue in context.** `devam` resumes the same Gemini conversation (`--conversation <id>`), so fixes keep the earlier context.
-- **Narrow write access.** Gemini may only write to the `--yaz` directories. Missing rules stop the run with exit code 2 before any tokens are spent.
+- **Narrow write access.** Gemini may only write to the `--yaz` directories. Missing rules stop the run with exit code 2 before any tokens are spent; pass `--gecici-izin` (`--session-perms`) to grant task-scoped rules via `agy --settings` without modifying global `settings.json`.
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
-- **Context-friendly for Claude.** `rapor` prints a compact summary, and the optional subagent keeps the whole loop out of your main session.
+- **Context-friendly for Claude.** `rapor` prints a compact summary (including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** A single Python 3.10+ file using only the standard library, with 65 tests that run against a fake `agy`.
+- **Zero dependencies.** A single Python 3.10+ file using only the standard library, with 70 tests that run against a fake `agy`.
 
 ## Measured cost
 
@@ -123,7 +123,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` |
 | `durum [<tag>]` | status | `--json` |
 | `rapor <tag>` | report | `--ham` (raw response) |
@@ -137,7 +137,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
-Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-high`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `hydrogen` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`.
+Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-high`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `carbon` → `hydrogen` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-carbon` for bare `gemini-pro-orchestrator`, `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`.
 
 ## Configuration
 
@@ -157,12 +157,12 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 { "permissions": { "allow": ["write_file(/abs/path/to/project/src)", "command(python3 -m pytest)"] } }
 ```
 
-`baton baslat` checks that every `--yaz` directory and `--komut` prefix is covered. If one is missing, it exits with code 2 and prints the rules to add. `--izin-ekle` adds them after taking a timestamped backup. If `settings.json` is not valid JSON, the file is left untouched and the command fails.
+`baton baslat` checks that every `--yaz` directory and `--komut` prefix is covered. If one is missing, it exits with code 2 and prints the rules to add. `--izin-ekle` adds them permanently after taking a timestamped backup; `--gecici-izin` (`--session-perms`) instead writes a task-local `oturum_ayarlari.json` and passes it via `agy --settings` (including on `devam` rounds) without modifying global `settings.json`. If `settings.json` is not valid JSON, the file is left untouched and the command fails. If `agy` refuses any action during a headless run, `denied_actions` are stored and shown by `baton rapor`.
 
 ## Keeping token use down
 
 - Every `devam` round re-reads the whole Gemini conversation, so a second round often costs more than the first. Keep `dogrula --tur` low, and when a conversation gets long, start a fresh task with a written diagnosis.
-- Use `--model flash-orta` for mechanical tasks. It spends fewer thinking tokens.
+- Use `--model neon-low` (or another light tier from `baton modeller`) for mechanical tasks. It spends fewer thinking tokens.
 - On the Claude side, prefer `rapor` over `izle` or `rapor --ham`.
 - Note that `agy` loads your globally enabled MCP servers and its full tool set into every task.
 - Reserve `--orkestra` for large, multi-part tasks; orchestrator models may consume more quota (not measured).

@@ -11,7 +11,7 @@ Ana bağlamı korumak için `gemini-baton:ajan-yonetici` (veya `/gemini-baton:de
 
 ## Modeller
 - Varsayılan otomatik (kullanıcı istemedikçe `--model` verme); mevcut liste için `baton modeller`.
-- Kullanıcı yeni/belirli model isterse `--model <aile|tam-kimlik>`; basit/mekanik işler için `--model flash-orta`.
+- Kullanıcı yeni/belirli model isterse `--model <aile|tam-kimlik>`; basit/mekanik işler için `--model neon-low` (veya `baton modeller` ile hesaptaki hafif seviye).
 - Varsayılan model kotada veya geçersizse `baton modeller` ile başka bir aile seç.
 - Büyük, çok parçalı işte kullanıcı isterse `--orkestra` kullan (varsayılan değildir).
 
@@ -19,11 +19,11 @@ Ana bağlamı korumak için `gemini-baton:ajan-yonetici` (veya `/gemini-baton:de
 1. **Görev** (`GOREV_X.md`, kısa/kesin): okunacak/değişecek dosyalar (adıyla), imzalar, davranış, kabul ölçütleri, test beklentisi, "başka dosyaya dokunma", varsa teşhis. Ortak bağlam: `-g ORTAK.md -g GOREV_X.md` (ör. `examples/GOREV_ORNEK.md`).
 2. **Başlat** (arka plan): `baton baslat ETIKET -g GOREV_X.md --yaz DIZIN1 --yaz DIZIN2 [--oku DIZIN] [--model ...]`
    - `ETIKET`: `[A-Za-z0-9._-]`, 1–64 karakter; çalışıyorsa çıkış 3.
-   - Çıkış 2 (izin eksik): eksik kuralı bildirip dur; `--izin-ekle` asla otomatik kullanılmaz (yalnız kullanıcı açıkça onaylarsa dar dizinle).
+   - Çıkış 2 (izin eksik): eksik kuralı bildirip dur; `--izin-ekle` veya `--gecici-izin` asla otomatik kullanılmaz (yalnız kullanıcı açıkça onaylarsa dar dizinle; kalıcı `settings.json` değiştirmemek için `--gecici-izin` / `--session-perms` tercih edilebilir).
    - `--komut "python3 -m pytest"`: yalnız gerekirse dar önekle; yoksa terminal kapalı (göreve "komut çalıştırma" yaz).
 3. **Bekle**: Bash `run_in_background: true` ile `baton bekle ETIKET [ETIKET...]` (ön planda uzun bekleme yok). Durum: `baton durum`.
 4. **Denetle**: `baton rapor ETIKET` → diff oku → test/derlemeyi KENDİN çalıştır (rapor kanıt değil).
-5. **Düzelt**: `baton devam ETIKET -m "<özet>. Testleri gevşetme; kök nedeni düzelt."` + `baton bekle ETIKET` (arka planda), veya `baton dogrula ETIKET --test "<komut>" --tur 2` (`--tur N`: en fazla N düzeltme, N+1 test; varsayılan 3).
+5. **Düzelt / kurtar**: `baton devam ETIKET -m "<özet>. Testleri gevşetme; kök nedeni düzelt."` + `baton bekle ETIKET` (arka planda), veya `baton dogrula ETIKET --test "<komut>" --tur 2` (`--tur N`: en fazla N düzeltme, N+1 test; varsayılan 3). Süreci kesilen (`kayip`) ancak `conversation_id` taşıyan görevler de `devam`/`dogrula` ile kaldığı yerden sürdürülebilir.
 6. **İptal / temizlik**: `baton iptal ETIKET` (yalnız çalışan görevde, yoksa çıkış 1), `baton temizle --gun 7`.
 
 ## Kurallar ve token
