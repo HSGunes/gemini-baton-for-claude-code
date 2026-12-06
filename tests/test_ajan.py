@@ -3502,3 +3502,575 @@ def test_orkestrator_varsayilan_olmaz_ve_yeni_aile_bildirimi_tetiklemez(
         == "gemini-pro-orchestrator-beta"
     )
 
+
+# ---------------------------------------------------------------------------
+# v0.9.0 Katalog (Carbon + Soneksiz Orkestratör) Testleri
+# ---------------------------------------------------------------------------
+def test_carbon_ailesi_ve_soneksiz_orkestrator(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    Soneksiz gemini-pro-orchestrator (Orchestrator (Carbon)) orkestratör olarak
+    tanınmalı, orkestra-carbon/orchestrator-carbon takma adları üretmeli,
+    Diğer Gemini modelleri altında görünmemeli; carbon ailesi neon sonrası tercih
+    sırasında yer almalıdır.
+    """
+    # BUILTIN_MODELS carbon ve soneksiz orkestratörü içermeli
+    builtin_ids = [m["id"] for m in ajan.BUILTIN_MODELS]
+    assert "gemini-4-carbon-high" in builtin_ids
+    assert "gemini-4-carbon-medium" in builtin_ids
+    assert "gemini-4-carbon-low" in builtin_ids
+    assert "gemini-pro-orchestrator" in builtin_ids
+    assert "gemini-pro-orchestrator-argon" in builtin_ids
+
+    # 1. PREFERRED_FAMILIES: neon > carbon > hydrogen
+    with_neon_and_carbon = [
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-neon-xhigh", "ad": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
+    ]
+    assert ajan.default_model(with_neon_and_carbon) == "gemini-4-neon-xhigh"
+
+    without_neon = [
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+        {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
+    ]
+    assert ajan.default_model(without_neon) == "gemini-4-carbon-high"
+
+    # 2. Soneksiz gemini-pro-orchestrator: ad parantezinden sonek='carbon' türetilir
+    models_carbon_orch = [
+        {"id": "gemini-4-neon-xhigh", "ad": "Gemini 4 Neon (XHigh)"},
+        {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+        {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+        {"id": "gemini-4-carbon-low", "ad": "Gemini 4 Carbon (Low)"},
+        {"id": "gemini-pro-orchestrator-neon", "ad": "Orchestrator (Neon)"},
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+        {"id": "gemini-pro-orchestrator-argon", "ad": "Orchestrator (Argon)"},
+    ]
+    orchs = ajan.orchestrators(models_carbon_orch)
+    assert orchs == [
+        {
+            "id": "gemini-pro-orchestrator-neon",
+            "ad": "Orchestrator (Neon)",
+            "sonek": "neon",
+        },
+        {
+            "id": "gemini-pro-orchestrator",
+            "ad": "Orchestrator (Carbon)",
+            "sonek": "carbon",
+        },
+        {
+            "id": "gemini-pro-orchestrator-argon",
+            "ad": "Orchestrator (Argon)",
+            "sonek": "argon",
+        },
+    ]
+    orch_aliases = ajan.build_orchestrator_aliases(models_carbon_orch)
+    assert orch_aliases["orkestra"] == "gemini-pro-orchestrator-neon"
+    assert orch_aliases["orchestrator"] == "gemini-pro-orchestrator-neon"
+    assert orch_aliases["orkestra-carbon"] == "gemini-pro-orchestrator"
+    assert orch_aliases["orchestrator-carbon"] == "gemini-pro-orchestrator"
+    assert orch_aliases["orkestra-argon"] == "gemini-pro-orchestrator-argon"
+
+    # neon orkestratör yoksa soneksiz gemini-pro-orchestrator varsayılan orkestratör olur
+    only_bare_carbon = [
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+    ]
+    assert (
+        ajan.build_orchestrator_aliases(only_bare_carbon)["orkestra"]
+        == "gemini-pro-orchestrator"
+    )
+
+    # 3. Parantezsiz ad taşıyan soneksiz orkestratör: sonek='', askıda 'orkestra-' üretmez
+    bare_no_paren = [{"id": "gemini-pro-orchestrator", "ad": "Orchestrator"}]
+    assert ajan.orchestrators(bare_no_paren) == [
+        {"id": "gemini-pro-orchestrator", "ad": "Orchestrator", "sonek": ""}
+    ]
+    bare_aliases = ajan.build_orchestrator_aliases(bare_no_paren)
+    assert bare_aliases == {
+        "orkestra": "gemini-pro-orchestrator",
+        "orchestrator": "gemini-pro-orchestrator",
+    }
+
+    # 4. CLI modeller çıktısında 'Orkestratör:' altında görünmeli, 'Diğer Gemini'de olmamalı
+    models_file = tmp_path / "models_carbon.txt"
+    models_file.write_text(
+        "Fetching available models...\n"
+        "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+        "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+        "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n"
+        "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n"
+        "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+        "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+        "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+        "gemini-2.5-pro-preview\tGemini 2.5 Pro Preview\n",
+        encoding="utf-8",
+    )
+    env = dict(test_env["env"], FAKE_AGY_MODELS=str(models_file))
+    res = run_ajan(["modeller", "--yenile"], env=env)
+    assert res.returncode == 0, res.stderr
+    assert "Orkestratör:" in res.stdout
+    assert "gemini-pro-orchestrator  (Orchestrator (Carbon))" in res.stdout
+    assert "orkestra-carbon" in res.stdout
+    other_part = res.stdout.split("Diğer Gemini modelleri", 1)[1]
+    assert "gemini-pro-orchestrator" not in other_part
+    assert "gemini-2.5-pro-preview" in other_part
+    # carbon ailesi neon sonrasında sıralanmalı
+    assert res.stdout.index("  neon ") < res.stdout.index("  carbon ")
+
+    res_en = run_ajan(["models"], env=dict(env, AJAN_DIL="en"))
+    assert res_en.returncode == 0, res_en.stderr
+    other_en = res_en.stdout.split("Other Gemini models", 1)[1]
+    assert "gemini-pro-orchestrator" not in other_en
+
+
+def test_arka_plan_bekleme_gorunurlugu_ve_yanlis_hata_engeli(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    agy stderr'e 'root agent idle; waiting...' yazdığında son_adim güncellenmeli (TR/EN),
+    görev başka sebeple hata aldığında bu bilgi satırı hata mesajı sanılmamalıdır.
+    """
+    idle_agy = tmp_path / "idle_agy.py"
+    idle_agy.write_text(
+        """#!/usr/bin/env python3
+import json, os, sys, time
+mode = os.environ.get("IDLE_CASE", "wait_then_exit")
+print(json.dumps({"event": "init", "conversation_id": "conv-idle-1", "init": {"model": "test"}}), flush=True)
+sys.stderr.write("root agent idle; waiting up to 6h0m0s for 1 background task(s)\\n")
+sys.stderr.flush()
+if mode == "hold":
+    time.sleep(3.0)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-idle-1", "status": "SUCCESS", "response": "ok"}}), flush=True)
+    sys.exit(0)
+elif mode == "exit3":
+    time.sleep(0.1)
+    sys.exit(3)
+elif mode == "empty_resp":
+    time.sleep(0.1)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-idle-1", "status": "SUCCESS", "response": "  "}}), flush=True)
+    sys.exit(0)
+""",
+        encoding="utf-8",
+    )
+    idle_agy.chmod(idle_agy.stat().st_mode | stat.S_IEXEC)
+
+    state_dir = test_env["state_dir"]
+
+    # 1. Canlı beklerken son_adim TR ve EN olarak güncellenmeli
+    for lang, expected_step in (
+        ("tr", "arka plan görevi bekleniyor"),
+        ("en", "waiting for background task"),
+    ):
+        tag = f"idle_hold_{lang}"
+        env_hold = dict(
+            test_env["env"],
+            AJAN_AGY=str(idle_agy),
+            IDLE_CASE="hold",
+            AJAN_DIL=lang,
+        )
+        res_start = run_ajan(["baslat", tag, "-m", "uzun iş"], env=env_hold)
+        assert res_start.returncode == 0, res_start.stderr
+        deadline = time.time() + 5.0
+        seen = ""
+        while time.time() < deadline:
+            m = ajan.load_meta(str(state_dir / tag))
+            if m and m.get("son_adim") == expected_step:
+                seen = m["son_adim"]
+                break
+            time.sleep(0.05)
+        assert seen == expected_step
+        run_ajan(["iptal", tag], env=env_hold)
+
+    # 2. Çıkış 3 olduğunda 'root agent idle...' hata sanılmamalı -> agy çıkış kodu: 3
+    env_e3 = dict(test_env["env"], AJAN_AGY=str(idle_agy), IDLE_CASE="exit3")
+    res_e3 = run_ajan(["baslat", "idle_e3", "-m", "test", "--bekle"], env=env_e3)
+    assert res_e3.returncode == 1
+    meta_e3 = json.loads((state_dir / "idle_e3" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_e3["durum"] == "hata"
+    assert meta_e3["hata"] == "agy çıkış kodu: 3"
+
+    # 3. Boş yanıtta 'root agent idle...' hata sanılmamalı -> Boş yanıt döndü
+    env_emp = dict(test_env["env"], AJAN_AGY=str(idle_agy), IDLE_CASE="empty_resp")
+    res_emp = run_ajan(["baslat", "idle_emp", "-m", "test", "--bekle"], env=env_emp)
+    assert res_emp.returncode == 1
+    meta_emp = json.loads((state_dir / "idle_emp" / "meta.json").read_text(encoding="utf-8"))
+    assert meta_emp["durum"] == "hata"
+    assert meta_emp["hata"] == "Boş yanıt döndü"
+
+
+def test_kayip_gorev_devam_ve_dogrula_kurtarma(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    Süreci ölen ('kayip') görev devam ile kaldığı yerden sürdürülebilmeli (1. tur 'kayip'
+    olarak arşivlenmeli) ve dogrula ile doğrulanabilmeli; iptal edilen görev dogrula'da
+    hâlâ reddedilmelidir.
+    """
+    env = dict(test_env["env"])
+    state_dir = test_env["state_dir"]
+
+    # 1. kayip görev -> devam ile kurtarılır, tur 1 'kayip' olarak arşivlenir
+    kayip_devam_dir = state_dir / "kayip_devam"
+    (kayip_devam_dir / "calisma").mkdir(parents=True, exist_ok=True)
+    (kayip_devam_dir / "GEMINI.md").write_text("# Kurallar\n", encoding="utf-8")
+    ajan.save_meta(
+        str(kayip_devam_dir),
+        {
+            "etiket": "kayip_devam",
+            "model": None,
+            "effort": None,
+            "yaz": [],
+            "oku": [],
+            "komut": [],
+            "sure": None,
+            "sandbox": True,
+            "durum": "calisiyor",
+            "baslangic_zamani": "2026-12-04T21:47:52",
+            "pid": 99999999,
+            "bekci_pid": None,
+            "tur": 1,
+            "turler": [],
+            "dogrulama": [],
+            "son_adim": "run_command bash",
+            "yazilan_dosyalar": [],
+            "calistirilan_komutlar": [],
+            "token_toplami": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "sure_s": 0.0,
+            "conversation_id": "conv-kayip-1",
+            "hata": None,
+        },
+    )
+
+    res_devam = run_ajan(
+        ["devam", "kayip_devam", "-m", "Kaldığın yerden bitir", "--bekle"], env=env
+    )
+    assert res_devam.returncode == 0, res_devam.stderr
+    meta_after = json.loads(
+        (kayip_devam_dir / "meta.json").read_text(encoding="utf-8")
+    )
+    assert meta_after["durum"] == "bitti"
+    assert meta_after["tur"] == 2
+    assert meta_after["turler"][0]["durum"] == "kayip"
+
+    # 2. kayip görev -> dogrula ile doğrulanıp düzeltilebilir
+    kayip_dogrula_dir = state_dir / "kayip_dogrula"
+    (kayip_dogrula_dir / "calisma").mkdir(parents=True, exist_ok=True)
+    (kayip_dogrula_dir / "GEMINI.md").write_text("# Kurallar\n", encoding="utf-8")
+    fix_file = tmp_path / "kayip_duzeldi.txt"
+    ajan.save_meta(
+        str(kayip_dogrula_dir),
+        {
+            "etiket": "kayip_dogrula",
+            "model": None,
+            "effort": None,
+            "yaz": [],
+            "oku": [],
+            "komut": [],
+            "sure": None,
+            "sandbox": True,
+            "durum": "calisiyor",
+            "baslangic_zamani": "2026-12-04T21:47:52",
+            "pid": 99999999,
+            "bekci_pid": None,
+            "tur": 1,
+            "turler": [],
+            "dogrulama": [],
+            "son_adim": "run_command bash",
+            "yazilan_dosyalar": [],
+            "calistirilan_komutlar": [],
+            "token_toplami": {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0},
+            "sure_s": 0.0,
+            "conversation_id": "conv-kayip-2",
+            "hata": None,
+        },
+    )
+    env_fix = dict(
+        env, FAKE_AGY_MODE="fix_on_second_turn", FAKE_AGY_FIX_FILE=str(fix_file)
+    )
+    test_cmd = (
+        f"{sys.executable} -c \"import os, sys; "
+        f"sys.exit(0 if os.path.exists({repr(str(fix_file))}) else 1)\""
+    )
+    res_dogrula = run_ajan(
+        ["dogrula", "kayip_dogrula", "--test", test_cmd, "--tur", "1"], env=env_fix
+    )
+    assert res_dogrula.returncode == 0, res_dogrula.stderr
+    assert "DOGRULANDI" in res_dogrula.stdout
+    assert fix_file.is_file()
+
+    # 3. iptal edilen görev dogrula'da hâlâ reddedilmeli
+    iptal_dir = state_dir / "iptal_dogrula"
+    iptal_dir.mkdir(parents=True, exist_ok=True)
+    ajan.save_meta(
+        str(iptal_dir),
+        {
+            "etiket": "iptal_dogrula",
+            "durum": "iptal",
+            "pid": None,
+            "bekci_pid": None,
+            "tur": 1,
+            "conversation_id": "conv-iptal-1",
+        },
+    )
+    res_iptal = run_ajan(
+        ["dogrula", "iptal_dogrula", "--test", f"{sys.executable} -c 'exit(0)'"],
+        env=env,
+    )
+    assert res_iptal.returncode == 1
+    assert "doğrulanabilir durumda değil" in res_iptal.stderr
+
+
+def test_gemini_md_hafiza_izolasyonu_ve_denied_actions_raporlamasi(
+    test_env: dict[str, Any], tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """
+    build_gemini_md harici hafıza/vault izolasyon kuralını TR/EN içermeli (< 400 karakter
+    sınırını aşmadan); result olayındaki denied_actions meta.json, rapor.json ve
+    baton rapor çıktısında (TR/EN) görünmeli, boşken ek bölüm basılmamalıdır.
+    """
+    # 1. GEMINI.md hafıza izolasyonu (TR & EN)
+    monkeypatch.setenv("AJAN_DIL", "tr")
+    md_tr = ajan.build_gemini_md(["/proje/src", "/proje/tests"], ["pytest -q"], "G")
+    assert "hafıza" in md_tr.lower() and "beyin.py" in md_tr
+    assert len(md_tr) - len("G") < 400
+
+    monkeypatch.setenv("AJAN_DIL", "en")
+    md_en = ajan.build_gemini_md(["/proje/src"], ["pytest -q"], "G")
+    assert "external memory/vault" in md_en.lower() and "beyin.py" in md_en
+    assert len(md_en) - len("G") < 400
+    monkeypatch.setenv("AJAN_DIL", "tr")
+
+    # 2. extract_denied_actions: string ve dict biçimleri + tekrar eleme
+    parsed = ajan.extract_denied_actions(
+        {
+            "denied_actions": [
+                "write_file(/etc/passwd)",
+                {"tool": "run_command", "command": "rm -rf /", "reason": "not allowed"},
+                "write_file(/etc/passwd)",
+            ]
+        }
+    )
+    assert parsed == [
+        "write_file(/etc/passwd)",
+        "run_command rm -rf / (not allowed)",
+    ]
+
+    # 3. Uçtan uca agy stream-json denied_actions -> meta.json, rapor.json, baton rapor
+    denied_agy = tmp_path / "denied_agy.py"
+    denied_agy.write_text(
+        """#!/usr/bin/env python3
+import json, sys
+print(json.dumps({"event": "init", "conversation_id": "conv-den-1", "init": {"model": "test"}}), flush=True)
+res = {
+    "event": "result",
+    "result": {
+        "conversation_id": "conv-den-1",
+        "status": "SUCCESS",
+        "response": 'Bitti.\\n```json\\n{"ozet": "Kısmi", "degisen_dosyalar": [], "calistirilan_testler": [], "acik_konular": [], "basarili": false}\\n```',
+        "duration_seconds": 0.4,
+        "denied_actions": [
+            "write_file(/outside/secret.txt)",
+            {"tool_name": "run_command", "command": "curl example.com", "reason": "denied"},
+        ],
+    },
+}
+print(json.dumps(res), flush=True)
+""",
+        encoding="utf-8",
+    )
+    denied_agy.chmod(denied_agy.stat().st_mode | stat.S_IEXEC)
+
+    env_d = dict(test_env["env"], AJAN_AGY=str(denied_agy))
+    res_start = run_ajan(["baslat", "den_gorev", "-m", "test", "--bekle"], env=env_d)
+    assert res_start.returncode == 0, res_start.stderr
+
+    tdir = test_env["state_dir"] / "den_gorev"
+    meta = json.loads((tdir / "meta.json").read_text(encoding="utf-8"))
+    rapor = json.loads((tdir / "rapor.json").read_text(encoding="utf-8"))
+    expected = [
+        "write_file(/outside/secret.txt)",
+        "run_command curl example.com (denied)",
+    ]
+    assert meta["reddedilen_eylemler"] == expected
+    assert rapor["reddedilen_eylemler"] == expected
+
+    res_rep_tr = run_ajan(["rapor", "den_gorev"], env=env_d)
+    assert res_rep_tr.returncode == 0
+    assert "Reddedilen Eylemler (İzin):" in res_rep_tr.stdout
+    assert "write_file(/outside/secret.txt)" in res_rep_tr.stdout
+    assert "run_command curl example.com (denied)" in res_rep_tr.stdout
+
+    res_rep_en = run_ajan(["report", "den_gorev"], env=dict(env_d, AJAN_DIL="en"))
+    assert res_rep_en.returncode == 0
+    assert "Denied Actions (Permissions):" in res_rep_en.stdout
+    assert "write_file(/outside/secret.txt)" in res_rep_en.stdout
+
+    # 4. denied_actions yokken rapor çıktısında bu bölüm basılmamalı
+    res_clean = run_ajan(["baslat", "temiz_rapor", "-m", "test", "--bekle"], env=test_env["env"])
+    assert res_clean.returncode == 0
+    rapor_clean = json.loads(
+        (test_env["state_dir"] / "temiz_rapor" / "rapor.json").read_text(encoding="utf-8")
+    )
+    assert "reddedilen_eylemler" not in rapor_clean
+    res_clean_rep = run_ajan(["rapor", "temiz_rapor"], env=test_env["env"])
+    assert "Reddedilen Eylemler" not in res_clean_rep.stdout
+
+
+def test_gecici_izin_oturum_ayarlari_ve_devam(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    --gecici-izin / --session-perms global settings.json'a dokunmadan (yedek almadan)
+    mevcut allow kuralları + eksik kurallarla oturum_ayarlari.json oluşturmalı,
+    hem baslat hem devam turlarında agy'ye --settings geçmelidir; normal koşuda
+    --settings geçilmemeli, çakışan bayraklarda ve bozuk settings.json'da çıkış 1
+    verilmelidir.
+    """
+    env = dict(test_env["env"])
+    state_dir = test_env["state_dir"]
+    settings_path = test_env["settings_path"]
+    log_path = test_env["log_path"]
+
+    # Mevcut bir kural bırakalım; global dosya hiç değişmemeli
+    initial_settings = {"permissions": {"allow": ["command(git status)"]}}
+    settings_text = json.dumps(initial_settings, indent=2)
+    settings_path.write_text(settings_text, encoding="utf-8")
+
+    yaz_yol = str(tmp_path / "oturum_yaz")
+    komut = "python3 -m pytest"
+
+    # 1. --gecici-izin ile baslat + devam
+    res1 = run_ajan(
+        [
+            "baslat",
+            "gecici_gorev",
+            "-m",
+            "Oturumluk izin testi",
+            "--yaz",
+            yaz_yol,
+            "--komut",
+            komut,
+            "--gecici-izin",
+            "--bekle",
+        ],
+        env=env,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    # Global settings.json değişmemiş ve .bak oluşmamış olmalı
+    assert settings_path.read_text(encoding="utf-8") == settings_text
+    assert list(settings_path.parent.glob("settings.json.bak-*")) == []
+
+    oturum_file = state_dir / "gecici_gorev" / "oturum_ayarlari.json"
+    assert oturum_file.is_file()
+    oturum_data = json.loads(oturum_file.read_text(encoding="utf-8"))
+    allow = oturum_data["permissions"]["allow"]
+    assert "command(git status)" in allow
+    assert f"write_file({os.path.abspath(yaz_yol)})" in allow
+    assert f"command({komut})" in allow
+
+    # devam turunda da aynı --settings dosyası geçilmeli
+    res2 = run_ajan(
+        ["devam", "gecici_gorev", "-m", "2. tur", "--bekle"], env=env
+    )
+    assert res2.returncode == 0, res2.stderr
+
+    # Normal görevde --settings geçilmemeli
+    res_norm = run_ajan(
+        ["baslat", "normal_gorev", "-m", "Normal", "--bekle"], env=env
+    )
+    assert res_norm.returncode == 0, res_norm.stderr
+
+    calls = [
+        json.loads(line)
+        for line in open(log_path, encoding="utf-8")
+        if line.strip()
+    ]
+    assert len(calls) == 3
+    for c_idx in (0, 1):
+        argv = calls[c_idx]["argv"]
+        assert "--settings" in argv
+        assert argv[argv.index("--settings") + 1] == str(oturum_file)
+    assert "--settings" not in calls[2]["argv"]
+
+    # 2. settings.json hiç yokken --session-perms (EN) yine çalışmalı ve settings.json oluşturmamalı
+    missing_settings = tmp_path / "yok_dizin" / "settings.json"
+    env_missing = dict(env, AJAN_AYAR=str(missing_settings), AJAN_DIL="en")
+    res_en = run_ajan(
+        [
+            "start",
+            "en_session_task",
+            "-m",
+            "Session perms without settings file",
+            "--write",
+            yaz_yol,
+            "--allow-cmd",
+            komut,
+            "--session-perms",
+            "--wait",
+        ],
+        env=env_missing,
+    )
+    assert res_en.returncode == 0, res_en.stderr
+    assert not missing_settings.exists()
+    en_oturum = state_dir / "en_session_task" / "oturum_ayarlari.json"
+    assert en_oturum.is_file()
+
+    # 3. --izin-ekle + --gecici-izin birlikte -> çıkış 1, dizin oluşmaz (TR & EN)
+    res_conflict_tr = run_ajan(
+        [
+            "baslat",
+            "cakisan_izin_tr",
+            "-m",
+            "test",
+            "--izin-ekle",
+            "--gecici-izin",
+        ],
+        env=env,
+    )
+    assert res_conflict_tr.returncode == 1
+    assert "--izin-ekle" in res_conflict_tr.stderr
+    assert "--gecici-izin" in res_conflict_tr.stderr
+    assert not (state_dir / "cakisan_izin_tr").exists()
+
+    res_conflict_en = run_ajan(
+        [
+            "start",
+            "cakisan_izin_en",
+            "-m",
+            "test",
+            "--add-perms",
+            "--session-perms",
+        ],
+        env=dict(env, AJAN_DIL="en"),
+    )
+    assert res_conflict_en.returncode == 1
+    assert "--session-perms" in res_conflict_en.stderr
+    assert not (state_dir / "cakisan_izin_en").exists()
+
+    # 4. Bozuk settings.json + --gecici-izin -> çıkış 1, dizin oluşmaz, dosya korunur
+    corrupt_settings = tmp_path / "bozuk_settings.json"
+    corrupt_settings.write_text("{bozuk", encoding="utf-8")
+    env_corrupt = dict(env, AJAN_AYAR=str(corrupt_settings))
+    res_corrupt = run_ajan(
+        [
+            "baslat",
+            "bozuk_oturum",
+            "-m",
+            "test",
+            "--yaz",
+            yaz_yol,
+            "--gecici-izin",
+        ],
+        env=env_corrupt,
+    )
+    assert res_corrupt.returncode == 1
+    assert not (state_dir / "bozuk_oturum").exists()
+    assert corrupt_settings.read_text(encoding="utf-8") == "{bozuk"
+
+
+
+
+

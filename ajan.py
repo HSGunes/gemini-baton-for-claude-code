@@ -21,7 +21,7 @@ import time
 from typing import Any
 
 # Kalite sırası elle belirlenir, isimden tahmin edilmez.
-PREFERRED_FAMILIES: list[str] = ["neon", "hydrogen", "argon", "flash"]
+PREFERRED_FAMILIES: list[str] = ["neon", "carbon", "hydrogen", "argon", "flash"]
 
 LEVEL_ORDER: tuple[str, ...] = ("xhigh", "high", "medium", "low")
 
@@ -48,6 +48,9 @@ BUILTIN_MODELS: list[dict[str, str]] = [
     {"id": "gemini-4-neon-high", "ad": "Gemini 4 Neon (High)"},
     {"id": "gemini-4-neon-medium", "ad": "Gemini 4 Neon (Medium)"},
     {"id": "gemini-4-neon-low", "ad": "Gemini 4 Neon (Low)"},
+    {"id": "gemini-4-carbon-high", "ad": "Gemini 4 Carbon (High)"},
+    {"id": "gemini-4-carbon-medium", "ad": "Gemini 4 Carbon (Medium)"},
+    {"id": "gemini-4-carbon-low", "ad": "Gemini 4 Carbon (Low)"},
     {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini 4 Hydrogen (XHigh)"},
     {"id": "gemini-4-hydrogen-high", "ad": "Gemini 4 Hydrogen (High)"},
     {"id": "gemini-4-hydrogen-medium", "ad": "Gemini 4 Hydrogen (Medium)"},
@@ -56,6 +59,8 @@ BUILTIN_MODELS: list[dict[str, str]] = [
     {"id": "gemini-3.8-flash-high", "ad": "Gemini 3.8 Flash (High)"},
     {"id": "gemini-3.8-flash-medium", "ad": "Gemini 3.8 Flash (Medium)"},
     {"id": "gemini-pro-orchestrator-neon", "ad": "Orchestrator (Neon)"},
+    {"id": "gemini-pro-orchestrator", "ad": "Orchestrator (Carbon)"},
+    {"id": "gemini-pro-orchestrator-argon", "ad": "Orchestrator (Argon)"},
     {"id": "gemini-pro-orchestrator-g1-pro", "ad": "Orchestrator (Argon)"},
 ]
 
@@ -68,8 +73,12 @@ MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 GEMINI_MODEL_RE = re.compile(
     r"^gemini-(\d+(?:\.\d+)*)-([a-z][a-z0-9]*)-(xhigh|high|medium|low)$"
 )
-ORCHESTRATOR_RE = re.compile(r"^gemini-pro-orchestrator-([a-z0-9][a-z0-9.-]*)$")
+ORCHESTRATOR_RE = re.compile(
+    r"^gemini-pro-orchestrator(?:-([a-z0-9][a-z0-9.-]*))?$"
+)
+_ORCH_PAREN_RE = re.compile(r"\(([A-Za-z0-9][A-Za-z0-9._ -]*)\)\s*$")
 _ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_IDLE_WAIT_RE = re.compile(r"^root agent idle;\s*waiting\b", re.IGNORECASE)
 
 ETIKET_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
@@ -99,6 +108,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_agy_not_found": "Hata: agy bulunamadı: {agy}. Antigravity CLI kurulu mu / PATH'te mi? Alternatif: AJAN_AGY ortam değişkeni.",
         "err_task_input_required": "Hata: Görev için -g/--gorev-dosyalari veya -m/--mesaj gereklidir.",
         "err_orkestra_ve_model": "Hata: --orkestra ve --model birlikte kullanılamaz. Belirli bir orkestratör için --model orkestra-<ek> kullanın.",
+        "err_izin_bayraklari_cakisiyor": "Hata: --izin-ekle ve --gecici-izin birlikte kullanılamaz.",
         "err_task_running": "Hata: '{etiket}' etiketli görev şu anda canlı çalışıyor (PID: {pid}).",
         "err_task_not_running": "Hata: '{etiket}' etiketli görev çalışmıyor (durum: {durum}).",
         "err_invalid_etiket": "Hata: Geçersiz görev etiketi: '{etiket}'. Yalnız [A-Za-z0-9._-] karakterleri (1-64) kullanın; '.' veya '..' olamaz.",
@@ -107,10 +117,11 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_meta_read": "Hata: Görev meta dosyası okunamadı: {etiket}",
         "err_task_not_finished": "Hata: Görev '{etiket}' henüz bitmemiş. Devam ettirilemez.",
         "err_task_not_finished_verify": "Hata: Görev '{etiket}' henüz bitmemiş (canlı çalışıyor). Doğrulama için önce bitmesini bekleyin.",
-        "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti' ya da 'hata' durumunda olmalı.",
+        "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti', 'hata' ya da 'kayip' durumunda olmalı.",
+        "step_waiting_bg": "arka plan görevi bekleniyor",
         "err_no_conv_id": "Hata: '{etiket}' görevinde conversation_id bulunamadı.",
         "err_missing_permissions": "Hata: settings.json dosyasında eksik izinler var:",
-        "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın.",
+        "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın. Yalnız bu görev için '--gecici-izin' kullanabilirsiniz.",
         "permissions_added": "İzinler settings.json'a eklendi (Yedek: {bak}):",
         "task_started_bg": "Görev '{etiket}' arka planda başlatıldı.",
         "task_started_round": "Görev '{etiket}' (Tur {tur}) başlatıldı.",
@@ -139,6 +150,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_changed_files": "\nDeğişen / Yazılan Dosyalar:",
         "report_tests": "\nÇalıştırılan Testler / Komutlar:",
         "report_open_issues": "\nAçık Konular:",
+        "report_denied_actions": "\nReddedilen Eylemler (İzin):",
         "report_error": "\nHata:\n  {err}",
         "hint_invalid_model": "Kullanılabilir modelleri görmek için: agy models; farklı model için --model (katalog ve takma adlar: baton modeller)",
         "hint_new_family": "Yeni Gemini ailesi: {aile}. Denemek için: --model {aile} ya da AJAN_MODEL={aile}",
@@ -199,6 +211,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sure": "Maksimum süre (ör. 30m, 1h, 1800s)",
         "help_arg_sandbox": "Sandbox modunu etkinleştir",
         "help_arg_izin_ekle": "Eksik izinleri settings.json'a otomatik ekle",
+        "help_arg_gecici_izin": "Eksik izinleri settings.json'a yazmadan yalnız bu görev oturumu için uygula (agy --settings)",
         "help_arg_bekle": "Görev bitene kadar bekle",
         "help_arg_takip_mesaj": "Takip mesajı",
         "help_arg_json": "JSON formatında çıktı ver",
@@ -220,6 +233,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_agy_not_found": "Error: agy not found: {agy}. Is Antigravity CLI installed and in PATH? Alternative: AJAN_AGY environment variable.",
         "err_task_input_required": "Error: Either -g/--gorev-dosyalari or -m/--mesaj is required for task.",
         "err_orkestra_ve_model": "Error: --orkestra and --model cannot be used together. For a specific orchestrator, use --model orkestra-<suffix>.",
+        "err_izin_bayraklari_cakisiyor": "Error: --izin-ekle (--add-perms) and --gecici-izin (--session-perms) cannot be used together.",
         "err_task_running": "Error: Task '{etiket}' is currently running (PID: {pid}).",
         "err_task_not_running": "Error: Task '{etiket}' is not running (status: {durum}).",
         "err_invalid_etiket": "Error: Invalid task tag: '{etiket}'. Only [A-Za-z0-9._-] characters (1-64) allowed; cannot be '.' or '..'.",
@@ -228,10 +242,11 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_meta_read": "Error: Could not read task meta file: {etiket}",
         "err_task_not_finished": "Error: Task '{etiket}' is not finished yet. Cannot continue.",
         "err_task_not_finished_verify": "Error: Task '{etiket}' is not finished yet (currently running). Wait for completion before verification.",
-        "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti' or 'hata'.",
+        "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti', 'hata', or 'kayip'.",
+        "step_waiting_bg": "waiting for background task",
         "err_no_conv_id": "Error: conversation_id not found in task '{etiket}'.",
         "err_missing_permissions": "Error: Missing permissions in settings.json:",
-        "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions.",
+        "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions. Or use '--gecici-izin' ('--session-perms') for this task only.",
         "permissions_added": "Permissions added to settings.json (Backup: {bak}):",
         "task_started_bg": "Task '{etiket}' started in the background.",
         "task_started_round": "Task '{etiket}' (Round {tur}) started.",
@@ -260,6 +275,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_changed_files": "\nChanged / Written Files:",
         "report_tests": "\nExecuted Tests / Commands:",
         "report_open_issues": "\nOpen Issues:",
+        "report_denied_actions": "\nDenied Actions (Permissions):",
         "report_error": "\nError:\n  {err}",
         "hint_invalid_model": "Run 'agy models' to list available models; choose one with --model (or 'baton modeller' / 'baton models')",
         "hint_new_family": "New Gemini family: {aile}. Try with: --model {aile} or AJAN_MODEL={aile}",
@@ -320,6 +336,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sure": "Maximum duration (e.g. 30m, 1h, 1800s)",
         "help_arg_sandbox": "Enable sandbox mode",
         "help_arg_izin_ekle": "Automatically add missing permissions to settings.json",
+        "help_arg_gecici_izin": "Grant missing permissions for this task session only via agy --settings without modifying settings.json",
         "help_arg_bekle": "Wait until the task finishes",
         "help_arg_takip_mesaj": "Follow-up message",
         "help_arg_json": "Output in JSON format",
@@ -507,11 +524,21 @@ def orchestrators(models: list[dict[str, str]]) -> list[dict[str, str]]:
             continue
         seen.add(mid)
         ad = item.get("ad", "")
+        ad_str = ad if isinstance(ad, str) else ""
+        sonek = match.group(1)
+        if sonek is None:
+            m_ad = _ORCH_PAREN_RE.search(ad_str)
+            if m_ad:
+                sonek = re.sub(
+                    r"[^a-z0-9.-]+", "-", m_ad.group(1).strip().lower()
+                ).strip("-")
+            else:
+                sonek = ""
         result.append(
             {
                 "id": mid,
-                "ad": ad if isinstance(ad, str) else "",
-                "sonek": match.group(1),
+                "ad": ad_str,
+                "sonek": sonek,
             }
         )
     return result
@@ -533,8 +560,9 @@ def build_orchestrator_aliases(models: list[dict[str, str]]) -> dict[str, str]:
     for orch in orchs:
         sonek = orch["sonek"]
         mid = orch["id"]
-        aliases[f"orkestra-{sonek}"] = mid
-        aliases[f"orchestrator-{sonek}"] = mid
+        if sonek:
+            aliases[f"orkestra-{sonek}"] = mid
+            aliases[f"orchestrator-{sonek}"] = mid
         if sonek == "g1-pro":
             aliases.setdefault("orkestra-argon", mid)
             aliases.setdefault("orchestrator-argon", mid)
@@ -876,6 +904,42 @@ def add_permissions(missing_rules: list[str], settings_path: str) -> str:
     return backup_path
 
 
+def build_session_settings(
+    yaz_dirs: list[str], komut_list: list[str], settings_path: str
+) -> dict[str, Any]:
+    """
+    settings.json'a dokunmadan, mevcut allow kurallarını görevin eksik izinleriyle
+    birleştirip agy --settings için oturumluk ayar sözlüğü üretir.
+    """
+    allow_rules: list[str] = []
+    if os.path.isfile(settings_path):
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+        except (OSError, ValueError) as e:
+            raise ValueError(
+                tr("err_settings_parse", path=settings_path, err=e)
+            ) from e
+        if not isinstance(loaded, dict):
+            raise ValueError(
+                tr(
+                    "err_settings_parse",
+                    path=settings_path,
+                    err="root is not an object",
+                )
+            )
+        raw_allow = loaded.get("permissions", {}).get("allow", [])
+        if isinstance(raw_allow, list):
+            allow_rules = [r for r in raw_allow if isinstance(r, str)]
+
+    missing = check_permissions(yaz_dirs, komut_list, settings_path)
+    merged = list(allow_rules)
+    for rule in missing:
+        if rule not in merged:
+            merged.append(rule)
+    return {"permissions": {"allow": merged}}
+
+
 def extract_file_path(params: dict[str, Any]) -> str | None:
     """
     Araç parametrelerinden dosya yolunu çıkarır.
@@ -972,6 +1036,14 @@ def gorev_canli(meta: dict[str, Any] | None) -> bool:
     if not meta:
         return False
     return is_pid_alive(meta.get("bekci_pid")) or is_pid_alive(meta.get("pid"))
+
+
+def effective_task_status(meta: dict[str, Any]) -> str:
+    """Görevin etkin durumunu döner; süreci ölü 'calisiyor' görevi 'kayip' sayılır."""
+    durum = str(meta.get("durum") or "bilinmiyor")
+    if durum == "calisiyor" and not gorev_canli(meta):
+        return "kayip"
+    return durum
 
 
 def validate_etiket(etiket: str, state_root: str | None = None) -> str:
@@ -1088,6 +1160,7 @@ def build_gemini_md(
             f"- Write only in: {yaz_str}.\n"
             f"- Allowed commands (prefix): {komut_str}.\n"
             "- Do not touch/delete unrequested files; do not relax tests.\n"
+            "- Do not use external memory/vault tools (e.g. beyin.py).\n"
             '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
             '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
             f"## Task\n{gorev_metni}\n"
@@ -1100,6 +1173,7 @@ def build_gemini_md(
         f"- Yalnız şu dizinlere yaz: {yaz_str}.\n"
         f"- İzinli komutlar (önek): {komut_str}.\n"
         "- İstenmeyen dosyalara dokunma/silme; testleri gevşetme.\n"
+        "- Harici hafıza/vault (beyin.py vb.) kullanma.\n"
         '- Yanıt sonunda ```json ... ``` bloğu ver: {"ozet":"...","degisen_dosyalar":[...],'
         '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
         f"## Görev\n{gorev_metni}\n"
@@ -1186,13 +1260,22 @@ def extract_rapor(
     }
 
 
+def _is_benign_stderr_status(line: str) -> bool:
+    """agy'nin stderr'e yazdığı hata dışı durum satırlarını (ör. arka plan bekleme) tanır."""
+    return bool(_IDLE_WAIT_RE.match(line.strip()))
+
+
 def get_last_error_from_log(hata_path: str) -> str | None:
     """hata.log içindeki son ERROR veya hata satırını bulur."""
     if not os.path.isfile(hata_path):
         return None
     try:
         with open(hata_path, "r", encoding="utf-8") as f:
-            lines = [line.strip() for line in f if line.strip()]
+            lines = [
+                line.strip()
+                for line in f
+                if line.strip() and not _is_benign_stderr_status(line)
+            ]
         for line in reversed(lines):
             if "ERROR" in line.upper() or "HATA" in line.upper():
                 return line
@@ -1216,6 +1299,41 @@ def extract_result_error(res: Any, ev: Any = None) -> str:
         )
         return str(msg).strip()
     return str(raw).strip()
+
+
+def extract_denied_actions(res: Any, ev: Any = None) -> list[str]:
+    """result olayındaki denied_actions listesini tekrarsız metin listesi olarak çıkarır."""
+    raw = res.get("denied_actions") if isinstance(res, dict) else None
+    if raw is None and isinstance(ev, dict):
+        raw = ev.get("denied_actions")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            parts: list[str] = []
+            for key in ("action", "tool", "tool_name", "command", "path"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            reason = item.get("reason") or item.get("message")
+            reason_str = reason.strip() if isinstance(reason, str) else ""
+            if parts and reason_str:
+                text = f"{' '.join(parts)} ({reason_str})"
+            elif parts:
+                text = " ".join(parts)
+            elif reason_str:
+                text = reason_str
+            else:
+                text = json.dumps(item, ensure_ascii=False)
+        elif item is not None:
+            text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
 
 
 def is_invalid_model_error(
@@ -1369,6 +1487,10 @@ def run_bekci(etiket: str) -> None:
     if meta.get("sandbox"):
         cmd.append("--sandbox")
 
+    oturum_ayarlari = meta.get("oturum_ayarlari")
+    if oturum_ayarlari and os.path.isfile(str(oturum_ayarlari)):
+        cmd.extend(["--settings", str(oturum_ayarlari)])
+
     agy_proc: subprocess.Popen[str] | None = None
     try:
         agy_proc = subprocess.Popen(
@@ -1405,8 +1527,10 @@ def run_bekci(etiket: str) -> None:
             yf.write("")
         sys.exit(1)
 
-    meta["pid"] = agy_proc.pid
-    save_meta(task_dir, meta)
+    meta_lock = threading.Lock()
+    with meta_lock:
+        meta["pid"] = agy_proc.pid
+        save_meta(task_dir, meta)
 
     hata_file = open(hata_path, "a", encoding="utf-8")
     olaylar_file = open(olaylar_path, "a", encoding="utf-8")
@@ -1417,6 +1541,10 @@ def run_bekci(etiket: str) -> None:
         for err_line in iter(agy_proc.stderr.readline, ""):
             hata_file.write(err_line)
             hata_file.flush()
+            if _is_benign_stderr_status(err_line):
+                with meta_lock:
+                    meta["son_adim"] = tr("step_waiting_bg")
+                    save_meta(task_dir, meta)
 
     stderr_thread = threading.Thread(target=read_stderr, daemon=True)
     stderr_thread.start()
@@ -1428,6 +1556,7 @@ def run_bekci(etiket: str) -> None:
 
     yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
     calistirilan_komutlar: list[str] = list(meta.get("calistirilan_komutlar", []))
+    reddedilen_eylemler: list[str] = list(meta.get("reddedilen_eylemler", []))
 
     assert agy_proc.stdout is not None
     for line in iter(agy_proc.stdout.readline, ""):
@@ -1448,15 +1577,13 @@ def run_bekci(etiket: str) -> None:
         if event_type == "init":
             cid = ev.get("conversation_id")
             if cid:
-                meta["conversation_id"] = cid
-                save_meta(task_dir, meta)
+                with meta_lock:
+                    meta["conversation_id"] = cid
+                    save_meta(task_dir, meta)
 
         elif event_type == "step_update":
             su = ev.get("step_update", {})
             cid = su.get("conversation_id")
-            if cid and not meta.get("conversation_id"):
-                meta["conversation_id"] = cid
-
             step_index = su.get("step_index", 0)
             tool_name = su.get("tool_name")
             tool_info = su.get("tool_info", {})
@@ -1465,46 +1592,48 @@ def run_bekci(etiket: str) -> None:
                 if isinstance(tool_info, dict)
                 else {}
             )
-
-            if tool_name:
-                if is_write_tool(tool_name):
-                    p = extract_file_path(params)
-                    if p and p not in yazilan_dosyalar:
-                        yazilan_dosyalar.append(p)
-                        meta["yazilan_dosyalar"] = yazilan_dosyalar
-                    detail = os.path.basename(p) if p else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-                elif is_command_tool(tool_name):
-                    cmd_str = extract_command(params)
-                    if cmd_str and cmd_str not in calistirilan_komutlar:
-                        calistirilan_komutlar.append(cmd_str)
-                        meta["calistirilan_komutlar"] = calistirilan_komutlar
-                    detail = cmd_str.split()[0] if cmd_str else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-                else:
-                    p = extract_file_path(params)
-                    detail = os.path.basename(p) if p else ""
-                    meta["son_adim"] = f"{tool_name} {detail}".strip()
-            elif su.get("step_type"):
-                meta["son_adim"] = str(su.get("step_type"))
-            else:
-                meta["son_adim"] = f"adım {step_index}"
-
             usage = su.get("usage")
-            if isinstance(usage, dict):
-                for k in ["input_tokens", "output_tokens", "total_tokens"]:
-                    if k in usage and usage[k] is not None:
-                        meta["token_toplami"][k] = max(
-                            meta["token_toplami"].get(k, 0), int(usage[k])
-                        )
 
-            save_meta(task_dir, meta)
+            with meta_lock:
+                if cid and not meta.get("conversation_id"):
+                    meta["conversation_id"] = cid
+
+                if tool_name:
+                    if is_write_tool(tool_name):
+                        p = extract_file_path(params)
+                        if p and p not in yazilan_dosyalar:
+                            yazilan_dosyalar.append(p)
+                            meta["yazilan_dosyalar"] = yazilan_dosyalar
+                        detail = os.path.basename(p) if p else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                    elif is_command_tool(tool_name):
+                        cmd_str = extract_command(params)
+                        if cmd_str and cmd_str not in calistirilan_komutlar:
+                            calistirilan_komutlar.append(cmd_str)
+                            meta["calistirilan_komutlar"] = calistirilan_komutlar
+                        detail = cmd_str.split()[0] if cmd_str else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                    else:
+                        p = extract_file_path(params)
+                        detail = os.path.basename(p) if p else ""
+                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                elif su.get("step_type"):
+                    meta["son_adim"] = str(su.get("step_type"))
+                else:
+                    meta["son_adim"] = f"adım {step_index}"
+
+                if isinstance(usage, dict):
+                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
+                        if k in usage and usage[k] is not None:
+                            meta["token_toplami"][k] = max(
+                                meta["token_toplami"].get(k, 0), int(usage[k])
+                            )
+
+                save_meta(task_dir, meta)
 
         elif event_type == "result":
             res = ev.get("result", {})
             cid = res.get("conversation_id")
-            if cid:
-                meta["conversation_id"] = cid
             result_status = res.get("status")
             extracted_err = extract_result_error(res, ev)
             if extracted_err:
@@ -1512,12 +1641,21 @@ def run_bekci(etiket: str) -> None:
             final_response = res.get("response", "") or ""
             result_duration = res.get("duration_seconds")
             usage = res.get("usage")
-            if isinstance(usage, dict):
-                for k in ["input_tokens", "output_tokens", "total_tokens"]:
-                    if k in usage and usage[k] is not None:
-                        meta["token_toplami"][k] = max(
-                            meta["token_toplami"].get(k, 0), int(usage[k])
-                        )
+            denied = extract_denied_actions(res, ev)
+            with meta_lock:
+                if cid:
+                    meta["conversation_id"] = cid
+                if denied:
+                    for act in denied:
+                        if act not in reddedilen_eylemler:
+                            reddedilen_eylemler.append(act)
+                    meta["reddedilen_eylemler"] = reddedilen_eylemler
+                if isinstance(usage, dict):
+                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
+                        if k in usage and usage[k] is not None:
+                            meta["token_toplami"][k] = max(
+                                meta["token_toplami"].get(k, 0), int(usage[k])
+                            )
 
     agy_proc.wait()
     stderr_thread.join(timeout=2.0)
@@ -1590,6 +1728,8 @@ def run_bekci(etiket: str) -> None:
     rapor = extract_rapor(
         final_response, yazilan_dosyalar, calistirilan_komutlar
     )
+    if reddedilen_eylemler:
+        rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
     if meta["durum"] == "hata" and rapor.get("basarili") is None:
         rapor["basarili"] = False
 
@@ -1621,6 +1761,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             print(tr("err_orkestra_ve_model"), file=sys.stderr)
             sys.exit(1)
         args.model = "orkestra"
+    izin_ekle = bool(getattr(args, "izin_ekle", False))
+    gecici_izin = bool(getattr(args, "gecici_izin", False))
+    if izin_ekle and gecici_izin:
+        print(tr("err_izin_bayraklari_cakisiyor"), file=sys.stderr)
+        sys.exit(1)
     if not _require_agy_binary():
         sys.exit(1)
     settings_path = get_settings_path()
@@ -1691,36 +1836,51 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         shutil.move(task_dir, archive_dir)
 
     # 3. İzin ön kontrolü
-    missing_permissions = check_permissions(
-        yaz_list, komut_list, settings_path
-    )
-    if missing_permissions:
-        if args.izin_ekle:
-            try:
-                bak = add_permissions(missing_permissions, settings_path)
-            except ValueError as e:
-                print(str(e), file=sys.stderr)
-                sys.exit(1)
-            print(tr("permissions_added", bak=bak))
-            for r in missing_permissions:
-                print(f"  + {r}")
-        else:
-            print(
-                tr("err_missing_permissions"),
-                file=sys.stderr,
+    session_settings: dict[str, Any] | None = None
+    if gecici_izin:
+        try:
+            session_settings = build_session_settings(
+                yaz_list, komut_list, settings_path
             )
-            for r in missing_permissions:
-                print(f"  {r}", file=sys.stderr)
-            print(
-                tr("hint_add_permissions"),
-                file=sys.stderr,
-            )
-            sys.exit(2)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+    else:
+        missing_permissions = check_permissions(
+            yaz_list, komut_list, settings_path
+        )
+        if missing_permissions:
+            if izin_ekle:
+                try:
+                    bak = add_permissions(missing_permissions, settings_path)
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    sys.exit(1)
+                print(tr("permissions_added", bak=bak))
+                for r in missing_permissions:
+                    print(f"  + {r}")
+            else:
+                print(
+                    tr("err_missing_permissions"),
+                    file=sys.stderr,
+                )
+                for r in missing_permissions:
+                    print(f"  {r}", file=sys.stderr)
+                print(
+                    tr("hint_add_permissions"),
+                    file=sys.stderr,
+                )
+                sys.exit(2)
 
     # 4. Dizin ve GEMINI.md hazırlığı
     os.makedirs(task_dir, exist_ok=True)
     calisma_dir = os.path.join(task_dir, "calisma")
     os.makedirs(calisma_dir, exist_ok=True)
+
+    oturum_ayarlari_path: str | None = None
+    if session_settings is not None:
+        _atomic_write_json(task_dir, "oturum_ayarlari.json", session_settings)
+        oturum_ayarlari_path = os.path.join(task_dir, "oturum_ayarlari.json")
 
     gemini_content = build_gemini_md(yaz_list, komut_list, gorev_metni)
     gemini_path = os.path.join(task_dir, "GEMINI.md")
@@ -1747,6 +1907,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "komut": komut_list,
         "sure": args.sure,
         "sandbox": use_sandbox,
+        "gecici_izin": gecici_izin,
+        "oturum_ayarlari": oturum_ayarlari_path,
         "durum": "calisiyor",
         "baslangic_zamani": datetime.now().isoformat(),
         "pid": None,
@@ -1757,6 +1919,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "son_adim": None,
         "yazilan_dosyalar": [],
         "calistirilan_komutlar": [],
+        "reddedilen_eylemler": [],
         "token_toplami": {
             "input_tokens": 0,
             "output_tokens": 0,
@@ -1837,11 +2000,14 @@ def calistir_devam(
             "baslangic": meta.get("baslangic_zamani")
             or datetime.now().isoformat(),
             "sure_s": meta.get("sure_s", 0),
-            "durum": meta.get("durum"),
+            "durum": effective_task_status(meta),
             "son_adim": meta.get("son_adim"),
             "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
             "calistirilan_komutlar": list(
                 meta.get("calistirilan_komutlar", [])
+            ),
+            "reddedilen_eylemler": list(
+                meta.get("reddedilen_eylemler", [])
             ),
         }
     )
@@ -1900,7 +2066,7 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    # 1. ETIKET "bitti" ya da "hata" durumunda olmalı (çalışıyorsa önce bekle)
+    # 1. ETIKET "bitti", "hata" ya da "kayip" durumunda olmalı (canlı çalışıyorsa önce bekle)
     if meta.get("durum") == "calisiyor" and gorev_canli(meta):
         print(
             tr("err_task_not_finished_verify", etiket=etiket),
@@ -1908,8 +2074,8 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         )
         sys.exit(1)
 
-    durum = meta.get("durum")
-    if durum not in ("bitti", "hata"):
+    durum = effective_task_status(meta)
+    if durum not in ("bitti", "hata", "kayip"):
         print(
             tr("err_task_not_verifiable", etiket=etiket, durum=durum),
             file=sys.stderr,
@@ -1972,8 +2138,8 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         else:
             break
 
-        durum = meta.get("durum")
-        if durum not in ("bitti", "hata"):
+        durum = effective_task_status(meta)
+        if durum not in ("bitti", "hata", "kayip"):
             break
 
         deneme += 1
@@ -2006,9 +2172,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
         if not meta:
             continue
 
-        durum = meta.get("durum", "bilinmiyor")
-        if durum == "calisiyor" and not gorev_canli(meta):
-            durum = "kayip"
+        durum = effective_task_status(meta)
 
         sure = meta.get("sure_s", 0)
         tokens = (
@@ -2308,6 +2472,14 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             print(f"  - {a}")
     else:
         print(tr("none_item"))
+
+    reddedilen = rapor.get("reddedilen_eylemler")
+    if not reddedilen and isinstance(meta, dict):
+        reddedilen = meta.get("reddedilen_eylemler")
+    if reddedilen:
+        print(tr("report_denied_actions"))
+        for act in reddedilen:
+            print(f"  - {act}")
 
     _print_report_error_details(task_dir, meta)
 
@@ -2748,6 +2920,13 @@ def main() -> None:
         "--add-perms",
         action="store_true",
         help=tr("help_arg_izin_ekle"),
+    )
+    p_baslat.add_argument(
+        "--gecici-izin",
+        "--session-perms",
+        dest="gecici_izin",
+        action="store_true",
+        help=tr("help_arg_gecici_izin"),
     )
     p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=tr("help_arg_bekle")
