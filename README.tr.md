@@ -26,9 +26,9 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Bağlamı koruyarak devam.** `devam` aynı Gemini konuşmasını sürdürür (`--conversation <id>`).
 - **Dar yazma izni.** Gemini yalnız `--yaz` ile verilen dizinlere yazabilir. Eksik izin kuralı olursa görev, token harcanmadan çıkış 2 ile durur; global `settings.json`'u değiştirmeden yalnız o görev için izin vermek üzere `--gecici-izin` (`--session-perms` / `agy --settings`) kullanılabilir.
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`).
-- **Claude bağlamını şişirmez.** `rapor` kısa bir özet basar (`agy`'nin reddettiği `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
+- **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Tek Python 3.10+ dosyası, yalnız standart kütüphane. 70 test sahte bir `agy` ile çalışır.
+- **Sıfır bağımlılık.** Tek Python 3.10+ dosyası, yalnız standart kütüphane. 74 test sahte bir `agy` ile çalışır.
 
 ## Ölçülmüş maliyet
 
@@ -113,7 +113,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--bekle` |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--bekle` |
 | `bekle [<etiket>...]` | `--zaman-asimi SANİYE` |
 | `durum [<etiket>]` | `--json` |
 | `rapor <etiket>` | `--ham` (ham yanıt) |
@@ -138,6 +138,7 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 | `AJAN_DIZIN` | `$XDG_STATE_HOME/ajan` ya da `~/.local/state/ajan` | Görev durum dizini |
 | `AJAN_AYAR` | `~/.gemini/antigravity-cli/settings.json` | agy izin dosyası |
 | `AJAN_MODEL` | otomatik | Varsayılan model takma adı ya da tam kimlik (`--model` bunu ezer) |
+| `AJAN_EK_KURAL` (`AJAN_EXTRA_RULES`) | boş | Her görevin `GEMINI.md` çerçevesine eklenecek isteğe bağlı ek kural satırı |
 
 ## İzinler
 

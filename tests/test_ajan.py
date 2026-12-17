@@ -291,6 +291,8 @@ def isolate_defaults(
     monkeypatch.setenv("AJAN_AGY", default_fake_bin)
     monkeypatch.setenv("AJAN_DIL", "tr")
     monkeypatch.delenv("AJAN_MODEL", raising=False)
+    monkeypatch.delenv("AJAN_EK_KURAL", raising=False)
+    monkeypatch.delenv("AJAN_EXTRA_RULES", raising=False)
     monkeypatch.delenv("FAKE_AGY_MODELS", raising=False)
     monkeypatch.delenv("FAKE_AGY_MODELS_FAIL", raising=False)
     ajan._CATALOG_MEMO.clear()
@@ -2337,7 +2339,8 @@ def test_build_gemini_md_kisa_ve_kritik_kurallar(
 ) -> None:
     """
     build_gemini_md hem TR hem EN için kısa olmalı ve kritik ifadeleri
-    (dizin listesi, komutlar, JSON şema anahtarları, testleri gevşetme yasağı) içermelidir.
+    (dizin listesi, komutlar, JSON şema anahtarları, testleri gevşetme yasağı,
+    çelişki bildirimi ve salt okunur/sandbox rehberi) içermelidir.
     """
     required_json_keys = [
         "ozet",
@@ -2353,25 +2356,34 @@ def test_build_gemini_md_kisa_ve_kritik_kurallar(
     assert "/proje/src" in md_tr and "/proje/tests" in md_tr
     assert "pytest -q" in md_tr
     assert "testleri gevşetme" in md_tr
+    assert "acik_konular" in md_tr
     assert gorev in md_tr
     for k in required_json_keys:
         assert f'"{k}"' in md_tr
-    assert len(md_tr) - len(gorev) < 400
+    assert len(md_tr) - len(gorev) < 650
 
     monkeypatch.setenv("AJAN_DIL", "en")
     md_en = ajan.build_gemini_md(["/proje/src"], ["pytest -q"], gorev)
     assert "/proje/src" in md_en
     assert "pytest -q" in md_en
     assert "do not relax tests" in md_en
+    assert "acik_konular" in md_en
     assert gorev in md_en
     for k in required_json_keys:
         assert f'"{k}"' in md_en
-    assert len(md_en) - len(gorev) < 400
+    assert len(md_en) - len(gorev) < 650
 
-    # Boş izin listeleri
-    assert "none" in ajan.build_gemini_md([], [], "x")
+    # Boş izin listeleri (salt okunur + sandbox)
+    md_en_empty = ajan.build_gemini_md([], [], "x")
+    assert "none" in md_en_empty
+    assert "read-only" in md_en_empty
+    assert "sandbox" in md_en_empty
+
     monkeypatch.setenv("AJAN_DIL", "tr")
-    assert "yok" in ajan.build_gemini_md([], [], "x")
+    md_tr_empty = ajan.build_gemini_md([], [], "x")
+    assert "yok" in md_tr_empty
+    assert "salt okunur" in md_tr_empty
+    assert "sandbox" in md_tr_empty
 
 
 def test_hata_agy_bulunamadi_baslat_ve_devam(
@@ -3830,16 +3842,20 @@ def test_gemini_md_hafiza_izolasyonu_ve_denied_actions_raporlamasi(
     sınırını aşmadan); result olayındaki denied_actions meta.json, rapor.json ve
     baton rapor çıktısında (TR/EN) görünmeli, boşken ek bölüm basılmamalıdır.
     """
-    # 1. GEMINI.md hafıza izolasyonu (TR & EN)
+    # 1. GEMINI.md hafıza izolasyonu (TR & EN; kişisel betik adı gömülü değil)
     monkeypatch.setenv("AJAN_DIL", "tr")
     md_tr = ajan.build_gemini_md(["/proje/src", "/proje/tests"], ["pytest -q"], "G")
-    assert "hafıza" in md_tr.lower() and "beyin.py" in md_tr
-    assert len(md_tr) - len("G") < 400
+    assert "hafıza/vault kullanma" in md_tr.lower()
+    assert "global" in md_tr.lower()
+    assert "beyin.py" not in md_tr
+    assert len(md_tr) - len("G") < 650
 
     monkeypatch.setenv("AJAN_DIL", "en")
     md_en = ajan.build_gemini_md(["/proje/src"], ["pytest -q"], "G")
-    assert "external memory/vault" in md_en.lower() and "beyin.py" in md_en
-    assert len(md_en) - len("G") < 400
+    assert "external memory/vault" in md_en.lower()
+    assert "global" in md_en.lower()
+    assert "beyin.py" not in md_en
+    assert len(md_en) - len("G") < 650
     monkeypatch.setenv("AJAN_DIL", "tr")
 
     # 2. extract_denied_actions: string ve dict biçimleri + tekrar eleme
@@ -4069,6 +4085,240 @@ def test_gecici_izin_oturum_ayarlari_ve_devam(
     assert res_corrupt.returncode == 1
     assert not (state_dir / "bozuk_oturum").exists()
     assert corrupt_settings.read_text(encoding="utf-8") == "{bozuk"
+
+
+def test_devam_gemini_md_sismez_ve_pointer_dil_uyumu(
+    test_env: dict[str, Any]
+) -> None:
+    """
+    1. tur pointer_prompt AJAN_DIL ile uyumlu olmalı; devam turu takip mesajını
+    yalnız -p ile iletip GEMINI.md'yi şişirmemeli, takip geçmişini ayrı dosyada
+    ve meta['turler'] içinde tutmalıdır.
+    """
+    env_tr = dict(test_env["env"], AJAN_DIL="tr")
+    state_dir = test_env["state_dir"]
+    log_path = test_env["log_path"]
+
+    res1 = run_ajan(
+        ["baslat", "dil_devam_tr", "-m", "İlk görev metni", "--bekle"],
+        env=env_tr,
+    )
+    assert res1.returncode == 0, res1.stderr
+
+    gemini_path = state_dir / "dil_devam_tr" / "GEMINI.md"
+    gemini_before = gemini_path.read_text(encoding="utf-8")
+
+    followup_msg = "2. tur özel takip notu"
+    res2 = run_ajan(
+        ["devam", "dil_devam_tr", "-m", followup_msg, "--bekle"],
+        env=env_tr,
+    )
+    assert res2.returncode == 0, res2.stderr
+
+    # GEMINI.md devam turunda büyümemeli (çift gönderim yok)
+    assert gemini_path.read_text(encoding="utf-8") == gemini_before
+    assert followup_msg not in gemini_path.read_text(encoding="utf-8")
+
+    # Takip geçmişi ayrı dosyada kaydedilmiş olmalı
+    takip_log = state_dir / "dil_devam_tr" / "takip_gecmisi.md"
+    assert takip_log.is_file()
+    assert followup_msg in takip_log.read_text(encoding="utf-8")
+
+    # 3. turda 2. turun takip mesajı meta['turler'] içine arşivlenmeli
+    res3 = run_ajan(
+        ["devam", "dil_devam_tr", "-m", "3. tur mesajı", "--bekle"],
+        env=env_tr,
+    )
+    assert res3.returncode == 0, res3.stderr
+    meta3 = json.loads(
+        (state_dir / "dil_devam_tr" / "meta.json").read_text(encoding="utf-8")
+    )
+    assert meta3["turler"][1]["takip_mesaji"] == followup_msg
+
+    # EN pointer_prompt doğrulaması
+    env_en = dict(test_env["env"], AJAN_DIL="en")
+    res_en = run_ajan(
+        ["start", "dil_devam_en", "-m", "English task", "--wait"],
+        env=env_en,
+    )
+    assert res_en.returncode == 0, res_en.stderr
+
+    calls = [
+        json.loads(line)
+        for line in open(log_path, encoding="utf-8")
+        if line.strip()
+    ]
+    assert len(calls) == 4
+    p1 = calls[0]["argv"][calls[0]["argv"].index("-p") + 1]
+    p2 = calls[1]["argv"][calls[1]["argv"].index("-p") + 1]
+    p_en = calls[3]["argv"][calls[3]["argv"].index("-p") + 1]
+    assert "GEMINI.md içindeki görevi tamamla" in p1
+    assert p2 == followup_msg
+    assert "Complete the task described in your GEMINI.md" in p_en
+
+
+def test_disable_slash_commands_json_schema_structured_output_ve_serbest_cikti(
+    test_env: dict[str, Any], tmp_path: Any
+) -> None:
+    """
+    Varsayılan baslat --disable-slash-commands ve --json-schema geçmeli (devam dahil),
+    --serbest-cikti / --freeform ise --json-schema'yı kapatmalıdır.
+    extract_rapor ve run_bekci structured_output ile anahtar sırası farklı çıplak JSON'ı
+    doğru ayrıştırmalıdır.
+    """
+    env = dict(test_env["env"])
+    state_dir = test_env["state_dir"]
+    log_path = test_env["log_path"]
+
+    # 1. Varsayılan baslat + devam -> --disable-slash-commands ve --json-schema var
+    res1 = run_ajan(["baslat", "yapisal_g", "-m", "test", "--bekle"], env=env)
+    assert res1.returncode == 0, res1.stderr
+    sema_file = state_dir / "yapisal_g" / "rapor_sema.json"
+    assert sema_file.is_file()
+    sema_data = json.loads(sema_file.read_text(encoding="utf-8"))
+    assert set(sema_data["required"]) == {
+        "ozet",
+        "degisen_dosyalar",
+        "calistirilan_testler",
+        "acik_konular",
+        "basarili",
+    }
+
+    res2 = run_ajan(
+        ["devam", "yapisal_g", "-m", "devam", "--bekle"], env=env
+    )
+    assert res2.returncode == 0, res2.stderr
+
+    # 2. --serbest-cikti / --freeform -> --disable-slash-commands var, --json-schema yok
+    res_free = run_ajan(
+        ["start", "serbest_g", "-m", "review", "--freeform", "--wait"],
+        env=env,
+    )
+    assert res_free.returncode == 0, res_free.stderr
+    assert not (state_dir / "serbest_g" / "rapor_sema.json").exists()
+
+    calls = [
+        json.loads(line)
+        for line in open(log_path, encoding="utf-8")
+        if line.strip()
+    ]
+    assert len(calls) == 3
+    for idx in (0, 1):
+        argv = calls[idx]["argv"]
+        assert "--disable-slash-commands" in argv
+        assert "--json-schema" in argv
+        assert argv[argv.index("--json-schema") + 1] == str(sema_file)
+    argv_free = calls[2]["argv"]
+    assert "--disable-slash-commands" in argv_free
+    assert "--json-schema" not in argv_free
+
+    # 3. extract_rapor: alfabetik sıralı çıplak JSON ve structured_output önceliği
+    sorted_raw = json.dumps(
+        {
+            "acik_konular": ["çelişki"],
+            "basarili": False,
+            "calistirilan_testler": [],
+            "degisen_dosyalar": ["a.py"],
+            "ozet": "Sıralı çıplak JSON",
+        }
+    )
+    r_raw = extract_rapor(sorted_raw, [], [])
+    assert r_raw["basarili"] is False
+    assert r_raw["ozet"] == "Sıralı çıplak JSON"
+    assert r_raw["acik_konular"] == ["çelişki"]
+
+    r_so = extract_rapor(
+        "Serbest metin",
+        [],
+        [],
+        structured_output={
+            "ozet": "Yapısal çıktı",
+            "degisen_dosyalar": ["b.py"],
+            "calistirilan_testler": ["pytest: ok"],
+            "acik_konular": [],
+            "basarili": True,
+        },
+    )
+    assert r_so["basarili"] is True
+    assert r_so["ozet"] == "Yapısal çıktı"
+    assert r_so["degisen_dosyalar"] == ["b.py"]
+
+    # 4. Uçtan uca agy structured_output + boş response desteği
+    so_agy = tmp_path / "so_agy.py"
+    so_agy.write_text(
+        """#!/usr/bin/env python3
+import json
+print(json.dumps({"event": "init", "conversation_id": "conv-so-1", "init": {"model": "test"}}), flush=True)
+res = {
+    "event": "result",
+    "result": {
+        "conversation_id": "conv-so-1",
+        "status": "SUCCESS",
+        "response": "",
+        "structured_output": {
+            "acik_konular": ["not 1"],
+            "basarili": True,
+            "calistirilan_testler": ["pytest: 3 passed"],
+            "degisen_dosyalar": ["x.py"],
+            "ozet": "Structured OK"
+        },
+        "duration_seconds": 0.3,
+    },
+}
+print(json.dumps(res), flush=True)
+""",
+        encoding="utf-8",
+    )
+    so_agy.chmod(so_agy.stat().st_mode | stat.S_IEXEC)
+
+    env_so = dict(env, AJAN_AGY=str(so_agy))
+    res_so = run_ajan(["baslat", "so_gorev", "-m", "test", "--bekle"], env=env_so)
+    assert res_so.returncode == 0, res_so.stderr
+    rapor_so = json.loads(
+        (state_dir / "so_gorev" / "rapor.json").read_text(encoding="utf-8")
+    )
+    assert rapor_so["basarili"] is True
+    assert rapor_so["ozet"] == "Structured OK"
+    assert rapor_so["acik_konular"] == ["not 1"]
+
+
+def test_build_gemini_md_ek_kural_ortam_degiskeni(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """AJAN_EK_KURAL ve AJAN_EXTRA_RULES build_gemini_md çıktısına eklenir (EK_KURAL öncelikli)."""
+    monkeypatch.setenv("AJAN_DIL", "tr")
+    monkeypatch.setenv("AJAN_EXTRA_RULES", "Özel kural EN")
+    md_en_var = ajan.build_gemini_md(["/src"], [], "G")
+    assert "- Özel kural EN\n" in md_en_var
+
+    monkeypatch.setenv("AJAN_EK_KURAL", "Özel kural TR")
+    md_tr_var = ajan.build_gemini_md(["/src"], [], "G")
+    assert "- Özel kural TR\n" in md_tr_var
+    assert "Özel kural EN" not in md_tr_var
+
+
+def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
+    """Eklenti yönergeleri temel güvenlik kurallarını ve salt okunur / esnek görev akışını korumalıdır."""
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    agent_md = open(
+        os.path.join(repo_root, "plugins", "gemini-baton", "agents", "ajan-yonetici.md"),
+        encoding="utf-8",
+    ).read()
+    skill_md = open(
+        os.path.join(repo_root, "plugins", "gemini-baton", "skills", "ajan", "SKILL.md"),
+        encoding="utf-8",
+    ).read()
+
+    assert "model: sonnet" in agent_md
+    assert "asla otomatik kullanma" in agent_md
+    assert "--serbest-cikti" in agent_md
+    assert "Salt okunur" in agent_md
+    assert "acik_konular" in agent_md
+
+    assert "--serbest-cikti" in skill_md
+    assert "salt okunur" in skill_md.lower()
+    assert "acik_konular" in skill_md
+
 
 
 

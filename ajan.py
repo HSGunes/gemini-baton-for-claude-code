@@ -95,6 +95,24 @@ RAPOR_KEYS = frozenset(
     }
 )
 
+RAPOR_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ozet": {"type": "string"},
+        "degisen_dosyalar": {"type": "array", "items": {"type": "string"}},
+        "calistirilan_testler": {"type": "array", "items": {"type": "string"}},
+        "acik_konular": {"type": "array", "items": {"type": "string"}},
+        "basarili": {"type": "boolean"},
+    },
+    "required": [
+        "ozet",
+        "degisen_dosyalar",
+        "calistirilan_testler",
+        "acik_konular",
+        "basarili",
+    ],
+}
+
 
 def get_lang() -> str:
     """Etkin dili döner ('en' veya 'tr')."""
@@ -119,6 +137,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_not_finished_verify": "Hata: Görev '{etiket}' henüz bitmemiş (canlı çalışıyor). Doğrulama için önce bitmesini bekleyin.",
         "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti', 'hata' ya da 'kayip' durumunda olmalı.",
         "step_waiting_bg": "arka plan görevi bekleniyor",
+        "pointer_prompt_turn1": "GEMINI.md içindeki görevi tamamla.",
+        "pointer_prompt_followup": "Takip görevini tamamla.",
         "err_no_conv_id": "Hata: '{etiket}' görevinde conversation_id bulunamadı.",
         "err_missing_permissions": "Hata: settings.json dosyasında eksik izinler var:",
         "hint_add_permissions": "\nİzinleri otomatik eklemek için '--izin-ekle' bayrağını kullanın. Yalnız bu görev için '--gecici-izin' kullanabilirsiniz.",
@@ -212,6 +232,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sandbox": "Sandbox modunu etkinleştir",
         "help_arg_izin_ekle": "Eksik izinleri settings.json'a otomatik ekle",
         "help_arg_gecici_izin": "Eksik izinleri settings.json'a yazmadan yalnız bu görev oturumu için uygula (agy --settings)",
+        "help_arg_serbest_cikti": "Yapısal JSON şema zorlamasını kapat (serbest Markdown yanıtı için)",
         "help_arg_bekle": "Görev bitene kadar bekle",
         "help_arg_takip_mesaj": "Takip mesajı",
         "help_arg_json": "JSON formatında çıktı ver",
@@ -244,6 +265,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_not_finished_verify": "Error: Task '{etiket}' is not finished yet (currently running). Wait for completion before verification.",
         "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti', 'hata', or 'kayip'.",
         "step_waiting_bg": "waiting for background task",
+        "pointer_prompt_turn1": "Complete the task described in your GEMINI.md.",
+        "pointer_prompt_followup": "Complete the follow-up task.",
         "err_no_conv_id": "Error: conversation_id not found in task '{etiket}'.",
         "err_missing_permissions": "Error: Missing permissions in settings.json:",
         "hint_add_permissions": "\nUse '--izin-ekle' flag to automatically add permissions. Or use '--gecici-izin' ('--session-perms') for this task only.",
@@ -337,6 +360,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_sandbox": "Enable sandbox mode",
         "help_arg_izin_ekle": "Automatically add missing permissions to settings.json",
         "help_arg_gecici_izin": "Grant missing permissions for this task session only via agy --settings without modifying settings.json",
+        "help_arg_serbest_cikti": "Disable structured JSON schema enforcement (for free-form Markdown responses)",
         "help_arg_bekle": "Wait until the task finishes",
         "help_arg_takip_mesaj": "Follow-up message",
         "help_arg_json": "Output in JSON format",
@@ -391,6 +415,15 @@ def get_settings_path() -> str:
 def get_agy_binary() -> str:
     """agy çalıştırılabilir ikilisinin yolunu döner ($AJAN_AGY veya agy)."""
     return os.environ.get("AJAN_AGY", "agy")
+
+
+def get_extra_rules() -> str:
+    """İsteğe bağlı ek ajan kurallarını döner ($AJAN_EK_KURAL veya $AJAN_EXTRA_RULES)."""
+    return (
+        os.environ.get("AJAN_EK_KURAL")
+        or os.environ.get("AJAN_EXTRA_RULES")
+        or ""
+    ).strip()
 
 
 def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
@@ -1151,57 +1184,114 @@ def load_meta(task_dir: str) -> dict[str, Any] | None:
 def build_gemini_md(
     yaz_list: list[str], komut_list: list[str], gorev_metni: str
 ) -> str:
-    """GEMINI.md için sabit ajan kurallarını ve görev metnini birleştirir."""
+    """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
+    extra = get_extra_rules()
+    extra_line = f"- {extra}\n" if extra else ""
+
     if get_lang() == "en":
-        yaz_str = ", ".join(yaz_list) if yaz_list else "none"
-        komut_str = ", ".join(komut_list) if komut_list else "none"
+        if yaz_list:
+            yaz_line = (
+                f"- Write scope: {', '.join(yaz_list)} "
+                "(if another in-scope file is needed, explain why in the report)."
+            )
+        else:
+            yaz_line = "- Write permission: none (read-only; do not create or edit files)."
+
+        if komut_list:
+            komut_line = f"- Allowed commands (prefix): {', '.join(komut_list)}."
+        else:
+            komut_line = (
+                "- Allowed commands: none (sandbox); do not run shell commands, "
+                "verify by reading code."
+            )
+
         return (
-            "# Rules\n"
-            f"- Write only in: {yaz_str}.\n"
-            f"- Allowed commands (prefix): {komut_str}.\n"
-            "- Do not touch/delete unrequested files; do not relax tests.\n"
-            "- Do not use external memory/vault tools (e.g. beyin.py).\n"
+            "# Frame\n"
+            f"{yaz_line}\n"
+            f"{komut_line}\n"
+            "- Do not delete unrequested files; do not relax tests; "
+            "do not use external memory/vault tools and ignore unrelated global personal rules.\n"
+            "- Read the code first and choose a clean design. If the task conflicts with the codebase, "
+            "report it in acik_konular instead of hacking around it (basarili: false if blocked).\n"
+            f"{extra_line}"
             '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
             '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
             f"## Task\n{gorev_metni}\n"
         )
 
-    yaz_str = ", ".join(yaz_list) if yaz_list else "yok"
-    komut_str = ", ".join(komut_list) if komut_list else "yok"
+    if yaz_list:
+        yaz_line = (
+            f"- Yazma sınırı: {', '.join(yaz_list)} "
+            "(kapsam içi zorunlu ek dosya olursa raporda gerekçelendir)."
+        )
+    else:
+        yaz_line = "- Yazma izni yok (salt okunur): dosya oluşturma veya değiştirme."
+
+    if komut_list:
+        komut_line = f"- İzinli komutlar (önek): {', '.join(komut_list)}."
+    else:
+        komut_line = (
+            "- İzinli komut yok (sandbox): terminal deneme, kodu okuyarak doğrula."
+        )
+
     return (
-        "# Kurallar\n"
-        f"- Yalnız şu dizinlere yaz: {yaz_str}.\n"
-        f"- İzinli komutlar (önek): {komut_str}.\n"
-        "- İstenmeyen dosyalara dokunma/silme; testleri gevşetme.\n"
-        "- Harici hafıza/vault (beyin.py vb.) kullanma.\n"
-        '- Yanıt sonunda ```json ... ``` bloğu ver: {"ozet":"...","degisen_dosyalar":[...],'
+        "# Çerçeve\n"
+        f"{yaz_line}\n"
+        f"{komut_line}\n"
+        "- İstenmeyen dosya silme; mevcut testleri gevşetme; "
+        "harici hafıza/vault kullanma ve görev dışı global kişisel kuralları yok say.\n"
+        "- Önce kodu incele, iç tasarımı temiz kur. Görevde çelişki veya engel görürsen "
+        "uydurma yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
+        f"{extra_line}"
+        '- Yanıt sonunda ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
         '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
         f"## Görev\n{gorev_metni}\n"
     )
 
 
 def extract_rapor(
-    response_text: str, yazilan_dosyalar: list[str], calistirilan_komutlar: list[str]
+    response_text: str,
+    yazilan_dosyalar: list[str],
+    calistirilan_komutlar: list[str],
+    structured_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """
-    Yanıttaki JSON bloğunu ayrıştırarak rapor sözlüğü üretir.
+    Yanıttaki JSON bloğunu veya yapısal çıktıyı ayrıştırarak rapor sözlüğü üretir.
     Bulamazsa yazilan_dosyalar ve yanıttan türetir ('basarili': None).
     """
-    matches = list(
-        re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", response_text, re.DOTALL)
-    )
     parsed: dict[str, Any] | None = None
-    if matches:
-        for m in reversed(matches):
+    if isinstance(structured_output, dict) and any(
+        k in RAPOR_KEYS for k in structured_output
+    ):
+        parsed = structured_output
+
+    if parsed is None:
+        matches = list(
+            re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", response_text, re.DOTALL)
+        )
+        if matches:
+            for m in reversed(matches):
+                try:
+                    candidate = json.loads(m.group(1))
+                    if isinstance(candidate, dict) and any(
+                        k in RAPOR_KEYS for k in candidate
+                    ):
+                        parsed = candidate
+                        break
+                except Exception:
+                    continue
+
+    if parsed is None:
+        stripped = (response_text or "").strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
             try:
-                candidate = json.loads(m.group(1))
+                candidate = json.loads(stripped)
                 if isinstance(candidate, dict) and any(
                     k in RAPOR_KEYS for k in candidate
                 ):
                     parsed = candidate
-                    break
             except Exception:
-                continue
+                pass
 
     if parsed is None:
         # Kod bloğu dışında çıplak JSON dene
@@ -1454,14 +1544,19 @@ def run_bekci(etiket: str) -> None:
 
     tur = meta.get("tur", 1)
     if tur == 1:
-        pointer_prompt = "Complete the TASK described in your GEMINI.md."
+        pointer_prompt = tr("pointer_prompt_turn1")
     else:
         followup = meta.get("takip_mesaji", "")
-        pointer_prompt = (
-            followup or "Complete the follow-up task described in your GEMINI.md."
-        )
+        pointer_prompt = followup or tr("pointer_prompt_followup")
 
-    cmd = [agy_bin, "-p", pointer_prompt, "--output-format", "stream-json"]
+    cmd = [
+        agy_bin,
+        "-p",
+        pointer_prompt,
+        "--output-format",
+        "stream-json",
+        "--disable-slash-commands",
+    ]
 
     model_id = resolve_model(meta.get("model"))
     cmd.extend(["--model", model_id])
@@ -1490,6 +1585,11 @@ def run_bekci(etiket: str) -> None:
     oturum_ayarlari = meta.get("oturum_ayarlari")
     if oturum_ayarlari and os.path.isfile(str(oturum_ayarlari)):
         cmd.extend(["--settings", str(oturum_ayarlari)])
+
+    if not meta.get("serbest_cikti"):
+        rapor_sema = meta.get("rapor_sema")
+        if rapor_sema and os.path.isfile(str(rapor_sema)):
+            cmd.extend(["--json-schema", str(rapor_sema)])
 
     agy_proc: subprocess.Popen[str] | None = None
     try:
@@ -1550,6 +1650,7 @@ def run_bekci(etiket: str) -> None:
     stderr_thread.start()
 
     final_response = ""
+    structured_output: dict[str, Any] | None = None
     result_status = None
     result_duration = None
     result_error = ""
@@ -1639,6 +1740,9 @@ def run_bekci(etiket: str) -> None:
             if extracted_err:
                 result_error = extracted_err
             final_response = res.get("response", "") or ""
+            raw_so = res.get("structured_output")
+            if isinstance(raw_so, dict):
+                structured_output = raw_so
             result_duration = res.get("duration_seconds")
             usage = res.get("usage")
             denied = extract_denied_actions(res, ev)
@@ -1661,6 +1765,9 @@ def run_bekci(etiket: str) -> None:
     stderr_thread.join(timeout=2.0)
     hata_file.close()
     olaylar_file.close()
+
+    if not final_response.strip() and structured_output:
+        final_response = json.dumps(structured_output, ensure_ascii=False)
 
     # İptal kontrolü (dışarıdan iptal edilmiş olabilir)
     latest_meta = load_meta(task_dir)
@@ -1726,7 +1833,10 @@ def run_bekci(etiket: str) -> None:
         yf.write(final_response)
 
     rapor = extract_rapor(
-        final_response, yazilan_dosyalar, calistirilan_komutlar
+        final_response,
+        yazilan_dosyalar,
+        calistirilan_komutlar,
+        structured_output=structured_output,
     )
     if reddedilen_eylemler:
         rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
@@ -1882,6 +1992,12 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         _atomic_write_json(task_dir, "oturum_ayarlari.json", session_settings)
         oturum_ayarlari_path = os.path.join(task_dir, "oturum_ayarlari.json")
 
+    serbest_cikti = bool(getattr(args, "serbest_cikti", False))
+    rapor_sema_path: str | None = None
+    if not serbest_cikti:
+        _atomic_write_json(task_dir, "rapor_sema.json", RAPOR_JSON_SCHEMA)
+        rapor_sema_path = os.path.join(task_dir, "rapor_sema.json")
+
     gemini_content = build_gemini_md(yaz_list, komut_list, gorev_metni)
     gemini_path = os.path.join(task_dir, "GEMINI.md")
     with open(gemini_path, "w", encoding="utf-8") as gf:
@@ -1909,6 +2025,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "sandbox": use_sandbox,
         "gecici_izin": gecici_izin,
         "oturum_ayarlari": oturum_ayarlari_path,
+        "serbest_cikti": serbest_cikti,
+        "rapor_sema": rapor_sema_path,
         "durum": "calisiyor",
         "baslangic_zamani": datetime.now().isoformat(),
         "pid": None,
@@ -1994,23 +2112,24 @@ def calistir_devam(
 
     current_tur = meta.get("tur", 1)
     turler = meta.get("turler", [])
-    turler.append(
-        {
-            "tur": current_tur,
-            "baslangic": meta.get("baslangic_zamani")
-            or datetime.now().isoformat(),
-            "sure_s": meta.get("sure_s", 0),
-            "durum": effective_task_status(meta),
-            "son_adim": meta.get("son_adim"),
-            "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
-            "calistirilan_komutlar": list(
-                meta.get("calistirilan_komutlar", [])
-            ),
-            "reddedilen_eylemler": list(
-                meta.get("reddedilen_eylemler", [])
-            ),
-        }
-    )
+    tur_entry: dict[str, Any] = {
+        "tur": current_tur,
+        "baslangic": meta.get("baslangic_zamani")
+        or datetime.now().isoformat(),
+        "sure_s": meta.get("sure_s", 0),
+        "durum": effective_task_status(meta),
+        "son_adim": meta.get("son_adim"),
+        "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
+        "calistirilan_komutlar": list(
+            meta.get("calistirilan_komutlar", [])
+        ),
+        "reddedilen_eylemler": list(
+            meta.get("reddedilen_eylemler", [])
+        ),
+    }
+    if meta.get("takip_mesaji"):
+        tur_entry["takip_mesaji"] = meta["takip_mesaji"]
+    turler.append(tur_entry)
     meta["turler"] = turler
     meta["tur"] = current_tur + 1
     meta["durum"] = "calisiyor"
@@ -2022,10 +2141,10 @@ def calistir_devam(
     meta["bekci_pid"] = None
     save_meta(task_dir, meta)
 
-    gemini_path = os.path.join(task_dir, "GEMINI.md")
-    if os.path.exists(gemini_path):
-        with open(gemini_path, "a", encoding="utf-8") as f:
-            f.write(f"\n\n---\n## Takip Turu {meta['tur']}\n{mesaj}\n")
+    # Takip mesajı yalnız -p ile gönderilir (GEMINI.md şişirilmez); kayıt ayrı dosyada tutulur.
+    takip_log_path = os.path.join(task_dir, "takip_gecmisi.md")
+    with open(takip_log_path, "a", encoding="utf-8") as f:
+        f.write(f"## Round {meta['tur']}\n{mesaj}\n\n")
 
     script_path = os.path.abspath(__file__)
     bekci = subprocess.Popen(
@@ -2118,13 +2237,15 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
             mesaj = (
                 f"Verification failed: {komut}\n"
                 f"```\n{son}\n```\n"
-                "Fix the root cause; do not relax tests."
+                "Fix the root cause; do not relax tests. If a task or test assumption "
+                "genuinely conflicts with the codebase, report it in acik_konular."
             )
         else:
             mesaj = (
                 f"Doğrulama başarısız: {komut}\n"
                 f"```\n{son}\n```\n"
-                "Kök nedeni düzelt, testleri gevşetme."
+                "Kök nedeni düzelt, testleri gevşetme. Görev veya test varsayımında "
+                "gerçek bir çelişki görürsen uydurma yama yapma, acik_konular'da bildir."
             )
 
         duzeltme_sayisi += 1
@@ -2927,6 +3048,13 @@ def main() -> None:
         dest="gecici_izin",
         action="store_true",
         help=tr("help_arg_gecici_izin"),
+    )
+    p_baslat.add_argument(
+        "--serbest-cikti",
+        "--freeform",
+        dest="serbest_cikti",
+        action="store_true",
+        help=tr("help_arg_serbest_cikti"),
     )
     p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=tr("help_arg_bekle")

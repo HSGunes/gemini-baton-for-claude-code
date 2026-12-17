@@ -26,9 +26,9 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Continue in context.** `devam` resumes the same Gemini conversation (`--conversation <id>`), so fixes keep the earlier context.
 - **Narrow write access.** Gemini may only write to the `--yaz` directories. Missing rules stop the run with exit code 2 before any tokens are spent; pass `--gecici-izin` (`--session-perms`) to grant task-scoped rules via `agy --settings` without modifying global `settings.json`.
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
-- **Context-friendly for Claude.** `rapor` prints a compact summary (including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
+- **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** A single Python 3.10+ file using only the standard library, with 70 tests that run against a fake `agy`.
+- **Zero dependencies.** A single Python 3.10+ file using only the standard library, with 74 tests that run against a fake `agy`.
 
 ## Measured cost
 
@@ -123,7 +123,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` |
 | `durum [<tag>]` | status | `--json` |
 | `rapor <tag>` | report | `--ham` (raw response) |
@@ -148,6 +148,7 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 | `AJAN_DIZIN` | `$XDG_STATE_HOME/ajan` or `~/.local/state/ajan` | Task state directory |
 | `AJAN_AYAR` | `~/.gemini/antigravity-cli/settings.json` | agy permissions file |
 | `AJAN_MODEL` | automatic | Default model alias or full model ID (overridden by `--model`) |
+| `AJAN_EK_KURAL` (`AJAN_EXTRA_RULES`) | empty | Optional extra rule line appended to each task's `GEMINI.md` frame |
 
 ## Permissions
 
