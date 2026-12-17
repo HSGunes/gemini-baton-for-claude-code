@@ -3,7 +3,7 @@ description: Bir uygulama veya inceleme işini Gemini alt ajanına devret (ajan)
 argument-hint: <amaç, ilgili yollar/kapsam, kabul ölçütleri veya doğrulama komutu>
 ---
 
-Şu işi `gemini-baton:ajan-yonetici` alt ajanına devret:
+Şu işi `baton-relay:ajan-yonetici` alt ajanına devret:
 
 $ARGUMENTS
 

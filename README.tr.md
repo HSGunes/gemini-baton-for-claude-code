@@ -3,7 +3,7 @@
 [![Tests](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml/badge.svg)](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Gemini Baton, kodlama işlerini Google'ın `agy` (Antigravity) CLI'ı üzerinden bir Gemini alt ajanına veren bir Claude Code eklentisidir. Plan ve son kontrol Claude'da kalır.
+Baton Relay (by HSGunes), kodlama işlerini Google'ın `agy` (Antigravity) CLI'ı üzerinden bir Gemini alt ajanına veren bağımsız bir Claude Code eklentisidir. Plan ve son kontrol Claude'da kalır.
 
 Claude görevi ve kabul ölçütlerini yazar. Gemini işi arka planda uygular, Claude da sonucu **senin** testlerinle sınar. Testler kalırsa hata aynı Gemini konuşmasına gönderilir ve orada düzeltilir. Token'ın büyük kısmını harcayan iş Claude kullanımından değil, Gemini kotandan düşer. Bir istem gönderip yanıtı okuyan tek seferlik köprülerden farkı şu: Baton yazma izni olan uzun görevleri yönetir. İzinleri baştan denetler, durumu saklar, konuşmayı sürdürür ve test → düzeltme döngüsünü çalıştırır.
 
@@ -15,7 +15,7 @@ Claude görevi ve kabul ölçütlerini yazar. Gemini işi arka planda uygular, C
 
 ```text
 Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testlerinle doğrular
-         └─▶ gemini-baton:ajan-yonetici   isteğe bağlı Sonnet alt ajanı, döngünün tamamını yürütür
+         └─▶ baton-relay:ajan-yonetici   isteğe bağlı Sonnet alt ajanı, döngünün tamamını yürütür
                └─▶ baton CLI ─▶ agy ─▶ Gemini   arka planda uygular
 ```
 
@@ -38,11 +38,11 @@ Bu deponun geliştirme oturumlarından tekil ölçümler:
 |---|---|---|
 | Otomatik model kataloğu özelliği (model: neon) | ~420k token, 716 s | ~48k token (Sonnet yönetici alt ajanı) |
 | Orkestratör modu özelliği (`--orkestra`) | ~459k token, 485 s | ~56k token (Sonnet yönetici alt ajanı) |
-| `/gemini-baton:devret` ile uçtan uca küçük düzeltme (model: hydrogen) | ~40k token, 36 s | ölçülmedi |
+| `/baton-relay:devret` ile uçtan uca küçük düzeltme (model: hydrogen) | ~40k token, 36 s | ölçülmedi |
 | Yukarıdaki demo (slugify düzeltmesi) | 41.611 token, 75,2 s | ölçülmedi |
 
 - Bunlar bu projenin kendi geliştirme oturumlarından alınan tekil ölçümlerdir, bir kıyaslama (benchmark) değildir; her görev farklıdır. Gemini sütunu `baton durum` token sayısıdır (girdi + çıktı; cache okumaları dahil değildir).
-- "Claude tarafı", `gemini-baton:ajan-yonetici` Sonnet alt ajanının bildirdiği toplam token sayısıdır (görevi yazma, bekleme, denetleme). Ana oturum yalnız kısa bir sonuç görür; ana oturumun kendi token'ları bu tabloda yer almaz. Son iki satırda Claude tarafı ölçülmedi.
+- "Claude tarafı", `baton-relay:ajan-yonetici` Sonnet alt ajanının bildirdiği toplam token sayısıdır (görevi yazma, bekleme, denetleme). Ana oturum yalnız kısa bir sonuç görür; ana oturumun kendi token'ları bu tabloda yer almaz. Son iki satırda Claude tarafı ölçülmedi.
 - Basit hesap: ilk iki görevde toplam token'ların yaklaşık %10–11'i Claude tarafında, yaklaşık %89–90'ı Gemini tarafındaydı (48/(420+48) ≈%10,3; 56/(459+56) ≈%10,9). İki sağlayıcıda token'lar aynı fiyat ya da kota birimi değildir; bu bir "para tasarrufu" iddiası değil, yalnız işin nereye kaydığının bir göstergesidir.
 
 ## Gereksinimler
@@ -56,12 +56,12 @@ Bu deponun geliştirme oturumlarından tekil ölçümler:
 
 ```bash
 claude plugin marketplace add HSGunes/gemini-baton-for-claude-code
-claude plugin install gemini-baton@gemini-baton
+claude plugin install baton-relay@baton-relay
 pipx install git+https://github.com/HSGunes/gemini-baton-for-claude-code
 baton --help
 ```
 
-Eklentinin kendisi yalnız Markdown'dır (`plugins/gemini-baton/` içinde skill, komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın.
+Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın.
 
 Sonra Gemini'nin projene yazmasına izin ver; bu her proje için bir kez yapılır ve önce agy'nin `settings.json` dosyasının yedeği alınır:
 
@@ -73,10 +73,10 @@ baton izin kontrol --yaz "$PWD" --izin-ekle
 Bu kural yoksa alt ajan `İZİN GEREKLİ` ile durur ve eklenmesi gereken kuralı tam olarak yazar; izni hiçbir zaman kendi başına eklemez. Claude Code'u yeniden başlattıktan sonra şunu yaz:
 
 ```text
-/gemini-baton:devret src/parser.py'ye girdi doğrulaması ekle; boş metin ValueError fırlatsın. Doğrulama: python3 -m pytest tests/test_parser.py
+/baton-relay:devret src/parser.py'ye girdi doğrulaması ekle; boş metin ValueError fırlatsın. Doğrulama: python3 -m pytest tests/test_parser.py
 ```
 
-Claude işi `gemini-baton:ajan-yonetici` alt ajanına verir. Alt ajan görev dosyasını yazar, Gemini'yi başlatır, bekler, testi kendisi çalıştırır ve `BAŞARILI`, `BAŞARISIZ` ya da `İZİN GEREKLİ` sonucunu değişen dosyalar ve test çıktısıyla birlikte döndürür.
+Claude işi `baton-relay:ajan-yonetici` alt ajanına verir. Alt ajan görev dosyasını yazar, Gemini'yi başlatır, bekler, testi kendisi çalıştırır ve `BAŞARILI`, `BAŞARISIZ` ya da `İZİN GEREKLİ` sonucunu değişen dosyalar ve test çıktısıyla birlikte döndürür.
 
 ## Kullanım
 
@@ -84,7 +84,7 @@ Claude işi `gemini-baton:ajan-yonetici` alt ajanına verir. Alt ajan görev dos
 
 | Ne yaparsın | Ne olur |
 |---|---|
-| `/gemini-baton:devret <iş>` | Alt ajan döngünün tamamını yürütür ve kısa, kanıtlı bir sonuç döndürür. |
+| `/baton-relay:devret <iş>` | Alt ajan döngünün tamamını yürütür ve kısa, kanıtlı bir sonuç döndürür. |
 | Claude'a "bunu Gemini'ye ver" dersin | `ajan` skill'i devreye girer ve Claude döngüyü kendisi yürütür. |
 | Birbirinden bağımsız birkaç iş verirsin | Claude bunları paralel başlatır. Skill, aynı dosyalara dokunan işleri aynı anda çalıştırmamasını söyler. |
 
@@ -172,7 +172,7 @@ git clone https://github.com/HSGunes/gemini-baton-for-claude-code.git
 cd gemini-baton-for-claude-code
 python3 -m pytest                    # sahte agy; gerçek CLI hiç çağrılmaz
 claude plugin validate --strict .
-claude plugin validate --strict plugins/gemini-baton
+claude plugin validate --strict plugins/baton-relay
 ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # klonu doğrudan kullan
 ```
 

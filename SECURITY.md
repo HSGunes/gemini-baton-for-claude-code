@@ -15,7 +15,7 @@ Please do **not** open a public GitHub issue for security reports.
 
 ## Permission Model Summary
 
-Gemini Baton validates `agy`'s allow-list (`settings.json`, overridable via `AJAN_AYAR`) before launching a task:
+Baton Relay validates `agy`'s allow-list (`settings.json`, overridable via `AJAN_AYAR`) before launching a task:
 
 - **Scoped write access (`--yaz` / `--write`):** Gemini may only write to directories passed via `--yaz`, which must be covered by `write_file(<path>)` allow rules in `settings.json`.
 - **Sandboxed by default (`--komut` / `--sandbox`):** When no `--komut` (`--allow-cmd`) prefixes are provided (or when `--sandbox` is set), `baton` launches `agy` with `--sandbox`, keeping terminal execution disabled. Permitted command prefixes require exact `command(<prefix>)` rules in `settings.json`.

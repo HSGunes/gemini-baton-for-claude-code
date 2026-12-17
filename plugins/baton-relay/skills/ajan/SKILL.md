@@ -7,7 +7,7 @@ description: Gemini alt ajanı (`baton`, eski adı `ajan`, `agy` CLI). Uygulama 
 
 `baton` CLI'si `PATH`'te olmalı. `command -v baton` boşsa kendin kurmaya çalışma; kullanıcıya https://github.com/HSGunes/gemini-baton-for-claude-code#quick-start adresini göster ve dur. **Claude planlar, hedef/sözleşme yazar, doğrular; Gemini (`agy` `stream-json`) uygular veya inceler.**
 
-Ana bağlamı korumak için `gemini-baton:ajan-yonetici` (veya `/gemini-baton:devret <iş>`) kullan; aşağısı elle akış içindir.
+Ana bağlamı korumak için `baton-relay:ajan-yonetici` (veya `/baton-relay:devret <iş>`) kullan; aşağısı elle akış içindir.
 
 ## Modeller
 - Varsayılan otomatik (kullanıcı istemedikçe `--model` verme); mevcut liste için `baton modeller`.

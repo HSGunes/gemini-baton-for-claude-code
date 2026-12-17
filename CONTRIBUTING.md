@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for your interest in contributing to Gemini Baton!
+Thank you for your interest in contributing to Baton Relay!
 
 ## Setup and Checks
 

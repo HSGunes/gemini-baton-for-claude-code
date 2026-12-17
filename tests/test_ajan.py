@@ -2093,7 +2093,7 @@ def test_skill_md_frontmatter_tr_ve_en_tetikleyiciler() -> None:
     ve istenen İngilizce tetikleyicileri tek satır geçerli YAML string olarak içermelidir.
     """
     skill_path = os.path.abspath(
-        os.path.join(os.path.dirname(__file__), "..", "plugins", "gemini-baton", "skills", "ajan", "SKILL.md")
+        os.path.join(os.path.dirname(__file__), "..", "plugins", "baton-relay", "skills", "ajan", "SKILL.md")
     )
     content = open(skill_path, "r", encoding="utf-8").read()
     lines = content.splitlines()
@@ -4298,16 +4298,30 @@ def test_build_gemini_md_ek_kural_ortam_degiskeni(
 
 
 def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
-    """Eklenti yönergeleri temel güvenlik kurallarını ve salt okunur / esnek görev akışını korumalıdır."""
+    """Eklenti yönergeleri temel güvenlik kurallarını, tutarlı eklenti adını ve salt okunur / esnek görev akışını korumalıdır."""
     repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    plugin_dir = os.path.join(repo_root, "plugins", "baton-relay")
+    plugin_meta = json.loads(
+        open(
+            os.path.join(plugin_dir, ".claude-plugin", "plugin.json"),
+            encoding="utf-8",
+        ).read()
+    )
     agent_md = open(
-        os.path.join(repo_root, "plugins", "gemini-baton", "agents", "ajan-yonetici.md"),
+        os.path.join(plugin_dir, "agents", "ajan-yonetici.md"),
         encoding="utf-8",
     ).read()
     skill_md = open(
-        os.path.join(repo_root, "plugins", "gemini-baton", "skills", "ajan", "SKILL.md"),
+        os.path.join(plugin_dir, "skills", "ajan", "SKILL.md"),
         encoding="utf-8",
     ).read()
+    devret_md = open(
+        os.path.join(plugin_dir, "commands", "devret.md"),
+        encoding="utf-8",
+    ).read()
+
+    assert plugin_meta["name"] == "baton-relay"
+    assert "gemini" not in plugin_meta["name"].lower()
 
     assert "model: sonnet" in agent_md
     assert "asla otomatik kullanma" in agent_md
@@ -4315,9 +4329,13 @@ def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
     assert "Salt okunur" in agent_md
     assert "acik_konular" in agent_md
 
+    assert "baton-relay:ajan-yonetici" in skill_md
+    assert "/baton-relay:devret" in skill_md
     assert "--serbest-cikti" in skill_md
     assert "salt okunur" in skill_md.lower()
     assert "acik_konular" in skill_md
+
+    assert "baton-relay:ajan-yonetici" in devret_md
 
 
 

@@ -1,5 +1,5 @@
 name: Bug report
-description: Report a bug or unexpected behavior in Gemini Baton.
+description: Report a bug or unexpected behavior in Baton Relay.
 labels:
   - bug
 body:

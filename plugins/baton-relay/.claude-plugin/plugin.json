@@ -1,8 +1,8 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
-  "name": "gemini-baton",
+  "name": "baton-relay",
   "version": "0.10.0",
-  "description": "Claude Code plans & verifies, Gemini (agy CLI) implements: a sub-agent orchestrator plugin. Requires the separately installed `baton` CLI and Google Antigravity `agy`. Start Gemini tasks in the background, wait, run your own tests, continue in the same conversation; saves Claude usage.",
+  "description": "Independent sub-agent handoff plugin by HSGunes: Claude Code plans & verifies while Gemini (via Google Antigravity agy CLI) implements. Requires the separately installed baton CLI and agy. Starts tasks in the background, waits, runs your own tests, and continues in the same conversation.",
   "author": {
     "name": "HSGunes",
     "url": "https://github.com/HSGunes"

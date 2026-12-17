@@ -1,16 +1,16 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
-  "name": "gemini-baton",
-  "description": "Gemini Baton for Claude Code: Claude plans & verifies, Gemini (agy) implements.",
+  "name": "baton-relay",
+  "description": "Baton Relay by HSGunes for Claude Code: Claude plans & verifies, Gemini (agy CLI) implements.",
   "owner": {
     "name": "HSGunes",
     "url": "https://github.com/HSGunes"
   },
   "plugins": [
     {
-      "name": "gemini-baton",
-      "description": "Claude Code plans & verifies, Gemini (agy CLI) implements: sub-agent orchestrator.",
-      "source": "./plugins/gemini-baton",
+      "name": "baton-relay",
+      "description": "Independent sub-agent handoff plugin by HSGunes: Claude plans & verifies, Gemini (agy CLI) implements.",
+      "source": "./plugins/baton-relay",
       "category": "productivity"
     }
   ]
