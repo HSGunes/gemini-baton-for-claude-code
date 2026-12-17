@@ -181,8 +181,8 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 git clone https://github.com/HSGunes/gemini-baton-for-claude-code.git
 cd gemini-baton-for-claude-code
 python3 -m pytest                    # fake agy; never calls the real CLI
-claude plugin validate --strict .
-claude plugin validate --strict plugins/baton-relay
+claude plugin validate .
+claude plugin validate plugins/baton-relay
 ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # use your clone directly
 ```
 

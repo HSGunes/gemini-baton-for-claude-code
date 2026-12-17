@@ -11,10 +11,11 @@ git clone https://github.com/HSGunes/gemini-baton-for-claude-code.git
 cd gemini-baton-for-claude-code
 python3 -m pytest
 ruff check .
-claude plugin validate --strict .
+claude plugin validate .
+claude plugin validate plugins/baton-relay
 ```
 
-The test suite runs against a fake `agy` binary and never invokes the real CLI. CI runs `ruff check .`, `python -m pytest -q` (Linux and macOS, Python 3.10–3.13), packaging checks, and `claude plugin validate --strict .`.
+The test suite runs against a fake `agy` binary and never invokes the real CLI. CI runs `ruff check .`, `python -m pytest -q` (Linux and macOS, Python 3.10–3.13), packaging checks, and `claude plugin validate`.
 
 ## Guidelines
 

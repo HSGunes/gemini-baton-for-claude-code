@@ -4322,6 +4322,15 @@ def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
 
     assert plugin_meta["name"] == "baton-relay"
     assert "gemini" not in plugin_meta["name"].lower()
+    for url_key in (
+        "documentationUrl",
+        "supportUrl",
+        "privacyPolicyUrl",
+        "termsOfServiceUrl",
+    ):
+        assert isinstance(plugin_meta.get(url_key), str)
+        assert plugin_meta[url_key].startswith("https://")
+    assert os.path.isfile(os.path.join(repo_root, "PRIVACY.md"))
 
     assert "model: sonnet" in agent_md
     assert "asla otomatik kullanma" in agent_md

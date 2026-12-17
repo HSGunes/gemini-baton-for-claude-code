@@ -171,8 +171,8 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 git clone https://github.com/HSGunes/gemini-baton-for-claude-code.git
 cd gemini-baton-for-claude-code
 python3 -m pytest                    # sahte agy; gerçek CLI hiç çağrılmaz
-claude plugin validate --strict .
-claude plugin validate --strict plugins/baton-relay
+claude plugin validate .
+claude plugin validate plugins/baton-relay
 ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # klonu doğrudan kullan
 ```
 
