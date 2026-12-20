@@ -28,7 +28,8 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** A single Python 3.10+ file using only the standard library, with 74 tests that run against a fake `agy`.
+- **Zero dependencies.** Python 3.10+ standard library only (`ajan.py` + `baton_kopru.py`), with 86 tests running against fake `agy`/`claude` binaries.
+- **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
 
@@ -86,6 +87,7 @@ Claude hands the task to the `baton-relay:ajan-yonetici` subagent. The subagent 
 | What you do | What happens |
 |---|---|
 | `/baton-relay:devret <task>` | The subagent runs the full loop and returns a short, evidence-backed result. |
+| `/baton-relay:incele <topic>` | Read-only second-opinion review, architecture evaluation or root-cause diagnosis by Gemini (no `--yaz`, optional `--freeform`). |
 | Ask Claude to "give this to Gemini" | The `ajan` skill triggers and Claude drives the loop itself. |
 | Ask for several independent tasks | Claude starts them in parallel. The skill tells Claude not to run tasks that touch the same files at the same time. |
 
@@ -123,10 +125,15 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--bekle` |
-| `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--bekle` |
+| `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
+| `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
+| `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
+| `pano yaz\|oku` | board set\|get | `<key> [<value>]`, `--yazar`, `--json` |
+| `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--json` (read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
+| `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG` |
 | `durum [<tag>]` | status | `--json` |
-| `rapor <tag>` | report | `--ham` (raw response) |
+| `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
 | `dogrula <tag>` | verify loop | `--test CMD`, `--tur N` (at most N fix rounds, default 3), `--cwd DIR`, `--zaman-asimi SECONDS` |
 | `izle <tag>` | follow the live event stream | |
@@ -134,6 +141,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `temizle` | delete old tasks | `--gun DAYS` (default 7) |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
+| `doktor` (`doctor`) | check Python, `agy`, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
@@ -149,6 +157,18 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 | `AJAN_AYAR` | `~/.gemini/antigravity-cli/settings.json` | agy permissions file |
 | `AJAN_MODEL` | automatic | Default model alias or full model ID (overridden by `--model`) |
 | `AJAN_EK_KURAL` (`AJAN_EXTRA_RULES`) | empty | Optional extra rule line appended to each task's `GEMINI.md` frame |
+| `AJAN_KOPRU` | on | Set `0` to disable the task-scoped MCP bridge by default on `baslat` |
+| `AJAN_KOPRU_DB` | `$AJAN_DIZIN/kopru.db` | Shared SQLite bridge database path |
+| `AJAN_CLAUDE` | `claude` | Path to the `claude` binary for reverse advisory (`baton claude` / `claude_danis`) |
+
+### Two-way MCP bridge (optional setup)
+
+Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
+
+```bash
+agy mcp add baton -- baton mcp --rol gemini
+claude mcp add -s user baton -- baton mcp --rol claude
+```
 
 ## Permissions
 

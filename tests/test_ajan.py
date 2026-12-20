@@ -293,6 +293,10 @@ def isolate_defaults(
     monkeypatch.delenv("AJAN_MODEL", raising=False)
     monkeypatch.delenv("AJAN_EK_KURAL", raising=False)
     monkeypatch.delenv("AJAN_EXTRA_RULES", raising=False)
+    monkeypatch.delenv("AJAN_KOPRU", raising=False)
+    monkeypatch.delenv("AJAN_KOPRU_DB", raising=False)
+    monkeypatch.delenv("BATON_DEPTH", raising=False)
+    monkeypatch.delenv("BATON_MAX_DEPTH", raising=False)
     monkeypatch.delenv("FAKE_AGY_MODELS", raising=False)
     monkeypatch.delenv("FAKE_AGY_MODELS_FAIL", raising=False)
     ajan._CATALOG_MEMO.clear()
@@ -4345,6 +4349,19 @@ def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
     assert "acik_konular" in skill_md
 
     assert "baton-relay:ajan-yonetici" in devret_md
+
+    incele_path = os.path.join(plugin_dir, "commands", "incele.md")
+    assert os.path.isfile(incele_path)
+    incele_md = open(incele_path, encoding="utf-8").read()
+    assert "baton-relay:ajan-yonetici" in incele_md
+    assert "--serbest-cikti" in incele_md
+    assert "./commands/devret.md" in plugin_meta["commands"]
+    assert "./commands/incele.md" in plugin_meta["commands"]
+
+    pyproject_txt = open(
+        os.path.join(repo_root, "pyproject.toml"), encoding="utf-8"
+    ).read()
+    assert f'version = "{plugin_meta["version"]}"' in pyproject_txt
 
 
 

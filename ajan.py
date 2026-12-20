@@ -20,6 +20,8 @@ import threading
 import time
 from typing import Any
 
+import baton_kopru
+
 # Kalite sırası elle belirlenir, isimden tahmin edilmez.
 PREFERRED_FAMILIES: list[str] = ["neon", "carbon", "hydrogen", "argon", "flash"]
 
@@ -127,6 +129,9 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_input_required": "Hata: Görev için -g/--gorev-dosyalari veya -m/--mesaj gereklidir.",
         "err_orkestra_ve_model": "Hata: --orkestra ve --model birlikte kullanılamaz. Belirli bir orkestratör için --model orkestra-<ek> kullanın.",
         "err_izin_bayraklari_cakisiyor": "Hata: --izin-ekle ve --gecici-izin birlikte kullanılamaz.",
+        "err_kopru_bayraklari_cakisiyor": "Hata: --kopru ve --kopru-yok birlikte kullanılamaz.",
+        "warn_parallel_write_overlap": "Uyarı: '{dizin}' yazma dizini çalışan '{aktif}' göreviyle örtüşüyor ({aktif_dizin}); aynı dosyalarda paralel çakışma olabilir.",
+        "err_recursion_blocked": "Hata: Özyineleme engellendi (BATON_DEPTH={depth} >= {max_depth}). Alt ajan yeni görev başlatamaz.",
         "err_task_running": "Hata: '{etiket}' etiketli görev şu anda canlı çalışıyor (PID: {pid}).",
         "err_task_not_running": "Hata: '{etiket}' etiketli görev çalışmıyor (durum: {durum}).",
         "err_invalid_etiket": "Hata: Geçersiz görev etiketi: '{etiket}'. Yalnız [A-Za-z0-9._-] karakterleri (1-64) kullanın; '.' veya '..' olamaz.",
@@ -137,6 +142,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_not_finished_verify": "Hata: Görev '{etiket}' henüz bitmemiş (canlı çalışıyor). Doğrulama için önce bitmesini bekleyin.",
         "err_task_not_verifiable": "Hata: Görev '{etiket}' doğrulanabilir durumda değil ({durum}). 'bitti', 'hata' ya da 'kayip' durumunda olmalı.",
         "step_waiting_bg": "arka plan görevi bekleniyor",
+        "step_waiting_answer": "SORU BEKLİYOR ({soru_id})",
         "pointer_prompt_turn1": "GEMINI.md içindeki görevi tamamla.",
         "pointer_prompt_followup": "Takip görevini tamamla.",
         "err_no_conv_id": "Hata: '{etiket}' görevinde conversation_id bulunamadı.",
@@ -149,6 +155,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "no_tasks_to_clean": "Temizlenecek görev bulunamadı.",
         "task_deleted": "Silindi: {entry}",
         "tasks_cleaned": "Toplam {cleaned} eski görev temizlendi.",
+        "bridge_cleaned": "Köprü veritabanından {mesaj} eski mesaj ve {soru} kapalı soru temizlendi.",
         "task_cancelled": "Görev '{etiket}' iptal edildi.",
         "all_permissions_present": "Tüm izinler mevcut.",
         "missing_permissions_detected": "Eksik izinler tespit edildi. settings.json dosyasına eklenmesi gereken kurallar:",
@@ -171,6 +178,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_tests": "\nÇalıştırılan Testler / Komutlar:",
         "report_open_issues": "\nAçık Konular:",
         "report_denied_actions": "\nReddedilen Eylemler (İzin):",
+        "report_bridge_questions": "\nKöprü Soruları:",
+        "report_bridge_messages": "\nKöprü Mesajları:",
         "report_error": "\nHata:\n  {err}",
         "hint_invalid_model": "Kullanılabilir modelleri görmek için: agy models; farklı model için --model (katalog ve takma adlar: baton modeller)",
         "hint_new_family": "Yeni Gemini ailesi: {aile}. Denemek için: --model {aile} ya da AJAN_MODEL={aile}",
@@ -194,6 +203,15 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "wait_lost": "[{etiket}] kayip (süreç yanıt vermiyor veya sonlandı)",
         "wait_cancelled": "[{etiket}] iptal edildi",
         "wait_other": "[{etiket}] {st} (tur: {tur})",
+        "wait_question": "[{etiket}] SORU ({soru_id}): {soru}",
+        "wait_question_ctx": "  Bağlam: {baglam}",
+        "wait_question_hint": '  Yanıtlamak için: baton yanitla {etiket} --soru-id {soru_id} -m "<yanıt>"',
+        "answer_sent": "[{etiket}] Soru yanıtlandı ({soru_id}).",
+        "err_no_pending_question": "Hata: '{etiket}' için bekleyen eşleşen soru bulunamadı.",
+        "msg_sent": "Mesaj gönderildi (#{id}: {gonderen} -> {alici}, kanal={kanal}).",
+        "no_messages": "Mesaj bulunamadı.",
+        "board_written": "Pano güncellendi: {anahtar}",
+        "board_empty": "Pano boş.",
         "headers": [
             "ETİKET",
             "MODEL",
@@ -218,6 +236,16 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_cmd_izin_kontrol": "İzinleri denetle",
         "help_cmd_dogrula": "Otomatik test ve düzeltme döngüsü ile görevi doğrula",
         "help_cmd_modeller": "Kullanılabilir modelleri ve takma adları listele",
+        "help_cmd_doktor": "Kurulum, izin ve MCP köprü sağlığını denetle",
+        "help_cmd_yanitla": "Çalışan görevden gelen canlı soruyu yanıtla",
+        "help_cmd_mesaj": "Claude ve Gemini arasında ortak mesaj otobüsü",
+        "help_cmd_mesaj_gonder": "Ortak mesaj otobüsüne mesaj gönder",
+        "help_cmd_mesaj_oku": "Ortak mesaj otobüsünden mesajları oku",
+        "help_cmd_pano": "Ortak koordinasyon panosu (anahtar/değer)",
+        "help_cmd_pano_yaz": "Panoya kayıt yaz veya güncelle",
+        "help_cmd_pano_oku": "Panodan kayıt oku",
+        "help_cmd_claude": "Salt-okunur başsız Claude'a (sonnet, plan modu) danış",
+        "help_cmd_mcp": "Claude/Gemini haberleşme köprüsü için stdio MCP sunucusunu çalıştır",
         "help_arg_etiket": "Görev etiketi",
         "help_arg_gorev_dosyalari": "Görev metnini içeren dosyalar",
         "help_arg_mesaj": "Görev metni",
@@ -233,6 +261,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_izin_ekle": "Eksik izinleri settings.json'a otomatik ekle",
         "help_arg_gecici_izin": "Eksik izinleri settings.json'a yazmadan yalnız bu görev oturumu için uygula (agy --settings)",
         "help_arg_serbest_cikti": "Yapısal JSON şema zorlamasını kapat (serbest Markdown yanıtı için)",
+        "help_arg_kopru": "Görev-kapsamlı canlı MCP haberleşme köprüsünü etkinleştir (varsayılan: açık)",
+        "help_arg_kopru_yok": "Görev-kapsamlı canlı MCP köprüsünü kapat",
         "help_arg_bekle": "Görev bitene kadar bekle",
         "help_arg_takip_mesaj": "Takip mesajı",
         "help_arg_json": "JSON formatında çıktı ver",
@@ -255,6 +285,9 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_input_required": "Error: Either -g/--gorev-dosyalari or -m/--mesaj is required for task.",
         "err_orkestra_ve_model": "Error: --orkestra and --model cannot be used together. For a specific orchestrator, use --model orkestra-<suffix>.",
         "err_izin_bayraklari_cakisiyor": "Error: --izin-ekle (--add-perms) and --gecici-izin (--session-perms) cannot be used together.",
+        "err_kopru_bayraklari_cakisiyor": "Error: --kopru (--bridge) and --kopru-yok (--no-bridge) cannot be used together.",
+        "warn_parallel_write_overlap": "Warning: write directory '{dizin}' overlaps with running task '{aktif}' ({aktif_dizin}); parallel edits to the same files may conflict.",
+        "err_recursion_blocked": "Error: Recursion blocked (BATON_DEPTH={depth} >= {max_depth}). A delegated sub-agent cannot launch another task.",
         "err_task_running": "Error: Task '{etiket}' is currently running (PID: {pid}).",
         "err_task_not_running": "Error: Task '{etiket}' is not running (status: {durum}).",
         "err_invalid_etiket": "Error: Invalid task tag: '{etiket}'. Only [A-Za-z0-9._-] characters (1-64) allowed; cannot be '.' or '..'.",
@@ -265,6 +298,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "err_task_not_finished_verify": "Error: Task '{etiket}' is not finished yet (currently running). Wait for completion before verification.",
         "err_task_not_verifiable": "Error: Task '{etiket}' is not in a verifiable state ({durum}). Status must be 'bitti', 'hata', or 'kayip'.",
         "step_waiting_bg": "waiting for background task",
+        "step_waiting_answer": "WAITING ANSWER ({soru_id})",
         "pointer_prompt_turn1": "Complete the task described in your GEMINI.md.",
         "pointer_prompt_followup": "Complete the follow-up task.",
         "err_no_conv_id": "Error: conversation_id not found in task '{etiket}'.",
@@ -277,6 +311,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "no_tasks_to_clean": "No tasks to clean.",
         "task_deleted": "Deleted: {entry}",
         "tasks_cleaned": "Total {cleaned} old tasks cleaned.",
+        "bridge_cleaned": "Cleaned {mesaj} old messages and {soru} closed questions from bridge DB.",
         "task_cancelled": "Task '{etiket}' cancelled.",
         "all_permissions_present": "All permissions present.",
         "missing_permissions_detected": "Missing permissions detected. Rules that need to be added to settings.json:",
@@ -299,6 +334,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "report_tests": "\nExecuted Tests / Commands:",
         "report_open_issues": "\nOpen Issues:",
         "report_denied_actions": "\nDenied Actions (Permissions):",
+        "report_bridge_questions": "\nBridge Questions:",
+        "report_bridge_messages": "\nBridge Messages:",
         "report_error": "\nError:\n  {err}",
         "hint_invalid_model": "Run 'agy models' to list available models; choose one with --model (or 'baton modeller' / 'baton models')",
         "hint_new_family": "New Gemini family: {aile}. Try with: --model {aile} or AJAN_MODEL={aile}",
@@ -322,6 +359,15 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "wait_lost": "[{etiket}] lost (process not responding or terminated)",
         "wait_cancelled": "[{etiket}] cancelled",
         "wait_other": "[{etiket}] {st} (round: {tur})",
+        "wait_question": "[{etiket}] QUESTION ({soru_id}): {soru}",
+        "wait_question_ctx": "  Context: {baglam}",
+        "wait_question_hint": '  Reply with: baton yanitla {etiket} --soru-id {soru_id} -m "<answer>"',
+        "answer_sent": "[{etiket}] Question answered ({soru_id}).",
+        "err_no_pending_question": "Error: No matching pending question found for '{etiket}'.",
+        "msg_sent": "Message sent (#{id}: {gonderen} -> {alici}, channel={kanal}).",
+        "no_messages": "No messages found.",
+        "board_written": "Board updated: {anahtar}",
+        "board_empty": "Board is empty.",
         "headers": [
             "TAG",
             "MODEL",
@@ -346,6 +392,16 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_cmd_izin_kontrol": "Check permissions",
         "help_cmd_dogrula": "Verify a task with an automated test-and-fix loop",
         "help_cmd_modeller": "List available models and aliases",
+        "help_cmd_doktor": "Check installation, permissions, and MCP bridge health",
+        "help_cmd_yanitla": "Answer a live question from a running task",
+        "help_cmd_mesaj": "Shared message bus between Claude and Gemini",
+        "help_cmd_mesaj_gonder": "Send a message to the shared bus",
+        "help_cmd_mesaj_oku": "Read messages from the shared bus",
+        "help_cmd_pano": "Shared coordination board (key/value)",
+        "help_cmd_pano_yaz": "Write or update a board entry",
+        "help_cmd_pano_oku": "Read board entries",
+        "help_cmd_claude": "Consult headless read-only Claude (sonnet, plan mode)",
+        "help_cmd_mcp": "Run stdio MCP server for the Claude/Gemini bridge",
         "help_arg_etiket": "Task tag",
         "help_arg_gorev_dosyalari": "Files containing the task description",
         "help_arg_mesaj": "Task description text",
@@ -361,6 +417,8 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_izin_ekle": "Automatically add missing permissions to settings.json",
         "help_arg_gecici_izin": "Grant missing permissions for this task session only via agy --settings without modifying settings.json",
         "help_arg_serbest_cikti": "Disable structured JSON schema enforcement (for free-form Markdown responses)",
+        "help_arg_kopru": "Enable task-scoped live MCP bridge (default: enabled)",
+        "help_arg_kopru_yok": "Disable task-scoped live MCP bridge",
         "help_arg_bekle": "Wait until the task finishes",
         "help_arg_takip_mesaj": "Follow-up message",
         "help_arg_json": "Output in JSON format",
@@ -1182,7 +1240,11 @@ def load_meta(task_dir: str) -> dict[str, Any] | None:
 
 
 def build_gemini_md(
-    yaz_list: list[str], komut_list: list[str], gorev_metni: str
+    yaz_list: list[str],
+    komut_list: list[str],
+    gorev_metni: str,
+    *,
+    kopru: bool = False,
 ) -> str:
     """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
     extra = get_extra_rules()
@@ -1205,6 +1267,14 @@ def build_gemini_md(
                 "verify by reading code."
             )
 
+        kopru_line = (
+            "- Peer bridge (MCP: baton_bridge): Check pano_oku/mesajlari_oku at start; "
+            "share interface/design updates via pano_yaz/mesaj_gonder; call claude_sor "
+            "instead of guessing on critical ambiguity.\n"
+            if kopru
+            else ""
+        )
+
         return (
             "# Frame\n"
             f"{yaz_line}\n"
@@ -1213,6 +1283,7 @@ def build_gemini_md(
             "do not use external memory/vault tools and ignore unrelated global personal rules.\n"
             "- Read the code first and choose a clean design. If the task conflicts with the codebase, "
             "report it in acik_konular instead of hacking around it (basarili: false if blocked).\n"
+            f"{kopru_line}"
             f"{extra_line}"
             '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
             '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
@@ -1234,6 +1305,14 @@ def build_gemini_md(
             "- İzinli komut yok (sandbox): terminal deneme, kodu okuyarak doğrula."
         )
 
+    kopru_line = (
+        "- Ortak köprü (MCP: baton_bridge): Başlarken pano_oku/mesajlari_oku ile ortağın "
+        "notlarına bak; önemli tasarım/arayüz değişikliğinde pano_yaz/mesaj_gonder ile "
+        "haber ver; kritik belirsizlikte uydurmak yerine claude_sor ile danış.\n"
+        if kopru
+        else ""
+    )
+
     return (
         "# Çerçeve\n"
         f"{yaz_line}\n"
@@ -1242,6 +1321,7 @@ def build_gemini_md(
         "harici hafıza/vault kullanma ve görev dışı global kişisel kuralları yok say.\n"
         "- Önce kodu incele, iç tasarımı temiz kur. Görevde çelişki veya engel görürsen "
         "uydurma yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
+        f"{kopru_line}"
         f"{extra_line}"
         '- Yanıt sonunda ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
         '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
@@ -1471,6 +1551,30 @@ def extract_dogrulama_ozet(cikti: str, limit: int = 5) -> str:
     return lines[-1] if lines else ""
 
 
+def extract_dogrulama_kesit(cikti: str) -> str:
+    """
+    Doğrulama çıktısından hem ilk hata bağlamını (FAILED/ERROR/AssertionError/Traceback)
+    hem de son özet satırlarını koruyan kompakt kesit döner.
+    """
+    lines = (cikti or "").splitlines()
+    if len(lines) <= 45:
+        return "\n".join(lines)
+    markers = ("FAILED", "ERROR", "ASSERTIONERROR", "TRACEBACK")
+    first_idx: int | None = None
+    for idx, line in enumerate(lines):
+        upper = line.upper()
+        if any(m in upper for m in markers):
+            first_idx = idx
+            break
+    tail_start = len(lines) - 30
+    if first_idx is not None and first_idx < tail_start:
+        head_start = max(0, first_idx - 2)
+        head_end = min(tail_start, first_idx + 13)
+        head = lines[head_start:head_end]
+        return "\n".join([*head, "...", *lines[tail_start:]])
+    return "\n".join(lines[-40:])
+
+
 def _decode_output(val: str | bytes | None) -> str:
     """subprocess çıktısını str'ye dönüştürür (bytes ise UTF-8 çözer)."""
     if val is None:
@@ -1591,11 +1695,15 @@ def run_bekci(etiket: str) -> None:
         if rapor_sema and os.path.isfile(str(rapor_sema)):
             cmd.extend(["--json-schema", str(rapor_sema)])
 
+    child_env = dict(os.environ)
+    child_env["BATON_DEPTH"] = str(baton_kopru.get_depth() + 1)
+
     agy_proc: subprocess.Popen[str] | None = None
     try:
         agy_proc = subprocess.Popen(
             cmd,
             cwd=calisma_dir,
+            env=child_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -1714,6 +1822,17 @@ def run_bekci(etiket: str) -> None:
                             meta["calistirilan_komutlar"] = calistirilan_komutlar
                         detail = cmd_str.split()[0] if cmd_str else ""
                         meta["son_adim"] = f"{tool_name} {detail}".strip()
+                    elif "mcp" in tool_name.lower():
+                        mcp_tool = (
+                            params.get("ToolName") or params.get("tool_name")
+                            if isinstance(params, dict)
+                            else None
+                        )
+                        meta["son_adim"] = (
+                            f"mcp {str(mcp_tool).strip()}"
+                            if mcp_tool and str(mcp_tool).strip()
+                            else tool_name
+                        )
                     else:
                         p = extract_file_path(params)
                         detail = os.path.basename(p) if p else ""
@@ -1848,6 +1967,9 @@ def run_bekci(etiket: str) -> None:
         rf.write("\n")
 
     save_meta(task_dir, meta)
+    baton_kopru.sorulari_iptal_et(
+        baton_kopru.get_kopru_db_path(state_root), etiket
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1862,10 +1984,47 @@ def _require_agy_binary() -> bool:
     return True
 
 
+def _find_parallel_write_overlaps(
+    state_root: str, current_etiket: str, yaz_list: list[str]
+) -> list[tuple[str, str, str]]:
+    """Diğer canlı görevlerle yazma dizini örtüşmelerini döner."""
+    if not yaz_list or not os.path.isdir(state_root):
+        return []
+    overlaps: list[tuple[str, str, str]] = []
+    for entry in sorted(os.listdir(state_root)):
+        if entry == current_etiket:
+            continue
+        tdir = os.path.join(state_root, entry)
+        if not os.path.isdir(tdir):
+            continue
+        meta = load_meta(tdir)
+        if not meta or meta.get("durum") != "calisiyor" or not gorev_canli(meta):
+            continue
+        active_yaz = meta.get("yaz", [])
+        if not isinstance(active_yaz, list):
+            continue
+        for yeni_d in yaz_list:
+            for aktif_d in active_yaz:
+                if not isinstance(aktif_d, str) or not aktif_d:
+                    continue
+                if path_covers(aktif_d, yeni_d) or path_covers(yeni_d, aktif_d):
+                    overlaps.append((entry, yeni_d, aktif_d))
+                    break
+    return overlaps
+
+
 def cmd_baslat(args: argparse.Namespace) -> None:
     etiket = args.etiket
     state_root = get_state_root()
     task_dir = require_task_dir(etiket, state_root)
+    depth = baton_kopru.get_depth()
+    max_depth = baton_kopru.get_max_depth()
+    if depth >= max_depth:
+        print(
+            tr("err_recursion_blocked", depth=depth, max_depth=max_depth),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if getattr(args, "orkestra", False):
         if args.model is not None:
             print(tr("err_orkestra_ve_model"), file=sys.stderr)
@@ -1875,6 +2034,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     gecici_izin = bool(getattr(args, "gecici_izin", False))
     if izin_ekle and gecici_izin:
         print(tr("err_izin_bayraklari_cakisiyor"), file=sys.stderr)
+        sys.exit(1)
+    kopru_flag = bool(getattr(args, "kopru", False))
+    kopru_yok_flag = bool(getattr(args, "kopru_yok", False))
+    if kopru_flag and kopru_yok_flag:
+        print(tr("err_kopru_bayraklari_cakisiyor"), file=sys.stderr)
         sys.exit(1)
     if not _require_agy_binary():
         sys.exit(1)
@@ -1982,6 +2146,19 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                 )
                 sys.exit(2)
 
+    for aktif_etiket, yeni_d, aktif_d in _find_parallel_write_overlaps(
+        state_root, etiket, yaz_list
+    ):
+        print(
+            tr(
+                "warn_parallel_write_overlap",
+                dizin=yeni_d,
+                aktif=aktif_etiket,
+                aktif_dizin=aktif_d,
+            ),
+            file=sys.stderr,
+        )
+
     # 4. Dizin ve GEMINI.md hazırlığı
     os.makedirs(task_dir, exist_ok=True)
     calisma_dir = os.path.join(task_dir, "calisma")
@@ -1998,7 +2175,26 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         _atomic_write_json(task_dir, "rapor_sema.json", RAPOR_JSON_SCHEMA)
         rapor_sema_path = os.path.join(task_dir, "rapor_sema.json")
 
-    gemini_content = build_gemini_md(yaz_list, komut_list, gorev_metni)
+    env_kopru_raw = os.environ.get("AJAN_KOPRU", "").strip().lower()
+    if kopru_flag:
+        use_kopru = True
+    elif kopru_yok_flag:
+        use_kopru = False
+    elif env_kopru_raw in ("0", "false", "no", "hayir"):
+        use_kopru = False
+    else:
+        use_kopru = True
+    if use_kopru:
+        baton_kopru.write_agy_bridge_plugin(
+            calisma_dir,
+            os.path.abspath(__file__),
+            etiket,
+            state_root,
+        )
+
+    gemini_content = build_gemini_md(
+        yaz_list, komut_list, gorev_metni, kopru=use_kopru
+    )
     gemini_path = os.path.join(task_dir, "GEMINI.md")
     with open(gemini_path, "w", encoding="utf-8") as gf:
         gf.write(gemini_content)
@@ -2027,6 +2223,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "oturum_ayarlari": oturum_ayarlari_path,
         "serbest_cikti": serbest_cikti,
         "rapor_sema": rapor_sema_path,
+        "kopru": use_kopru,
         "durum": "calisiyor",
         "baslangic_zamani": datetime.now().isoformat(),
         "pid": None,
@@ -2231,8 +2428,7 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         if duzeltme_sayisi >= max_duzeltme:
             break
 
-        lines = cikti.splitlines()
-        son = "\n".join(lines[-40:])
+        son = extract_dogrulama_kesit(cikti)
         if get_lang() == "en":
             mesaj = (
                 f"Verification failed: {komut}\n"
@@ -2287,6 +2483,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
                     etiketler.append(entry)
 
     items: list[dict[str, Any]] = []
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
     for etiket in etiketler:
         task_dir = os.path.join(state_root, etiket)
         meta = load_meta(task_dir)
@@ -2303,6 +2500,15 @@ def cmd_durum(args: argparse.Namespace) -> None:
         )
         yazilan_sayisi = len(meta.get("yazilan_dosyalar", []))
         son_adim = meta.get("son_adim") or "-"
+        bekleyen_sorular = (
+            baton_kopru.bekleyen_sorulari_getir(kopru_db, etiket=etiket)
+            if durum == "calisiyor"
+            else []
+        )
+        if bekleyen_sorular:
+            son_adim = tr(
+                "step_waiting_answer", soru_id=bekleyen_sorular[0]["id"]
+            )
         model = meta.get("model") or "-"
         tur = meta.get("tur", 1)
 
@@ -2317,20 +2523,21 @@ def cmd_durum(args: argparse.Namespace) -> None:
                 else:
                     dogrulama_sonucu = "✗"
 
-        items.append(
-            {
-                "etiket": etiket,
-                "model": model,
-                "durum": durum,
-                "dogrulama": dogrulama_sonucu,
-                "tur": tur,
-                "sure": sure,
-                "toplam_sure": meta.get("toplam_sure_s", sure),
-                "son_adim": son_adim,
-                "yazilan_dosya_sayisi": yazilan_sayisi,
-                "token": tokens,
-            }
-        )
+        item_entry: dict[str, Any] = {
+            "etiket": etiket,
+            "model": model,
+            "durum": durum,
+            "dogrulama": dogrulama_sonucu,
+            "tur": tur,
+            "sure": sure,
+            "toplam_sure": meta.get("toplam_sure_s", sure),
+            "son_adim": son_adim,
+            "yazilan_dosya_sayisi": yazilan_sayisi,
+            "token": tokens,
+        }
+        if bekleyen_sorular:
+            item_entry["bekleyen_soru"] = bekleyen_sorular[0]
+        items.append(item_entry)
 
     if args.json:
         if args.etiket:
@@ -2414,6 +2621,7 @@ def wait_for_tasks(
 
     start_wait = time.time()
     finished: dict[str, str] = {}
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
 
     while True:
         all_done = True
@@ -2441,6 +2649,29 @@ def wait_for_tasks(
                     else:
                         finished[etiket] = "kayip"
                 else:
+                    bekleyen = baton_kopru.bekleyen_sorulari_getir(
+                        kopru_db, etiket=etiket
+                    )
+                    if bekleyen:
+                        q = bekleyen[0]
+                        print(
+                            tr(
+                                "wait_question",
+                                etiket=etiket,
+                                soru_id=q["id"],
+                                soru=q["soru"],
+                            )
+                        )
+                        if q.get("baglam"):
+                            print(tr("wait_question_ctx", baglam=q["baglam"]))
+                        print(
+                            tr(
+                                "wait_question_hint",
+                                etiket=etiket,
+                                soru_id=q["id"],
+                            )
+                        )
+                        return 4
                     all_done = False
             else:
                 finished[etiket] = str(durum)
@@ -2545,18 +2776,52 @@ def cmd_rapor(args: argparse.Namespace) -> None:
         return
 
     meta = load_meta(task_dir)
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    kopru_sorulari = baton_kopru.sorulari_listele(
+        kopru_db, etiket=etiket, sadece_bekleyen=False
+    )
+    kopru_mesajlari = baton_kopru.mesajlari_oku(
+        kopru_db,
+        kanal=etiket,
+        sadece_okunmamis=False,
+        limit=10,
+        okundu_isaretle=False,
+    )
     rapor_path = os.path.join(task_dir, "rapor.json")
-    if not os.path.exists(rapor_path):
+    rapor: dict[str, Any] | None = None
+    if os.path.exists(rapor_path):
+        try:
+            with open(rapor_path, "r", encoding="utf-8") as f:
+                loaded_rapor = json.load(f)
+                if isinstance(loaded_rapor, dict):
+                    rapor = loaded_rapor
+        except Exception as e:
+            print(tr("err_report_read", err=e), file=sys.stderr)
+            sys.exit(1)
+
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {
+            "etiket": etiket,
+            "durum": effective_task_status(meta) if meta else None,
+            "tur": meta.get("tur", 1) if meta else None,
+            "model": meta.get("model") if meta else None,
+            "sure_s": meta.get("sure_s", 0.0) if meta else 0.0,
+            "rapor": rapor,
+            "reddedilen_eylemler": list(
+                (rapor or {}).get("reddedilen_eylemler")
+                or ((meta or {}).get("reddedilen_eylemler") or [])
+            ),
+            "hata": meta.get("hata") if meta else None,
+            "kopru_sorulari": kopru_sorulari,
+            "kopru_mesajlari": kopru_mesajlari,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    if rapor is None:
         print(tr("no_report_yet"))
         _print_report_error_details(task_dir, meta)
         return
-
-    try:
-        with open(rapor_path, "r", encoding="utf-8") as f:
-            rapor = json.load(f)
-    except Exception as e:
-        print(tr("err_report_read", err=e), file=sys.stderr)
-        sys.exit(1)
 
     basarili_val = rapor.get("basarili")
     if basarili_val is True:
@@ -2601,6 +2866,18 @@ def cmd_rapor(args: argparse.Namespace) -> None:
         print(tr("report_denied_actions"))
         for act in reddedilen:
             print(f"  - {act}")
+
+    if kopru_sorulari:
+        print(tr("report_bridge_questions"))
+        for q in kopru_sorulari:
+            yanit_txt = f" -> {q['yanit']}" if q.get("yanit") else ""
+            print(f"  - [{q['durum']}] {q['id']}: {q['soru']}{yanit_txt}")
+
+    if kopru_mesajlari:
+        print(tr("report_bridge_messages"))
+        for m in kopru_mesajlari:
+            konu_ek = f" [{m['konu']}]" if m.get("konu") else ""
+            print(f"  - {m['gonderen']} -> {m['alici']}{konu_ek}: {m['icerik']}")
 
     _print_report_error_details(task_dir, meta)
 
@@ -2759,6 +3036,9 @@ def cmd_iptal(args: argparse.Namespace) -> None:
     if final_meta.get("durum") != "iptal":
         final_meta["durum"] = "iptal"
         save_meta(task_dir, final_meta)
+    baton_kopru.sorulari_iptal_et(
+        baton_kopru.get_kopru_db_path(state_root), etiket
+    )
     print(tr("task_cancelled", etiket=etiket))
 
 
@@ -2791,6 +3071,16 @@ def cmd_temizle(args: argparse.Namespace) -> None:
         except Exception:
             pass
     print(tr("tasks_cleaned", cleaned=cleaned))
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    db_cleaned = baton_kopru.kopru_temizle(kopru_db, gun=gun)
+    if db_cleaned["mesaj"] or db_cleaned["soru"]:
+        print(
+            tr(
+                "bridge_cleaned",
+                mesaj=db_cleaned["mesaj"],
+                soru=db_cleaned["soru"],
+            )
+        )
 
 
 def cmd_izin_kontrol(args: argparse.Namespace) -> None:
@@ -2963,6 +3253,294 @@ def cmd_modeller(args: argparse.Namespace) -> None:
         print("  " + ", ".join(names))
 
 
+def cmd_yanitla(args: argparse.Namespace) -> None:
+    """Çalışan görevden gelen canlı soruyu yanıtlar."""
+    state_root = get_state_root()
+    etiket = args.etiket
+    require_task_dir(etiket, state_root)
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sonuc = baton_kopru.soru_yanitla(
+        db_path,
+        yanit=args.mesaj,
+        soru_id=getattr(args, "soru_id", "") or "",
+        etiket=etiket,
+        yanitlayan="claude",
+    )
+    if sonuc is None:
+        print(tr("err_no_pending_question", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    print(tr("answer_sent", etiket=etiket, soru_id=sonuc["id"]))
+
+
+def cmd_mesaj(args: argparse.Namespace) -> None:
+    """Ortak mesaj otobüsü (gonder / oku)."""
+    state_root = get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sub = args.mesaj_command
+    if sub in ("gonder", "send"):
+        res = baton_kopru.mesaj_gonder(
+            db_path,
+            gonderen=getattr(args, "kimden", "") or "claude",
+            alici=args.alici,
+            icerik=args.mesaj,
+            kanal=getattr(args, "kanal", "") or "genel",
+            konu=getattr(args, "konu", "") or "",
+        )
+        print(
+            tr(
+                "msg_sent",
+                id=res["id"],
+                gonderen=res["gonderen"],
+                alici=res["alici"],
+                kanal=res["kanal"],
+            )
+        )
+    elif sub in ("oku", "read"):
+        items = baton_kopru.mesajlari_oku(
+            db_path,
+            kanal=getattr(args, "kanal", "") or "",
+            alici=getattr(args, "alici", "") or "",
+            sadece_okunmamis=not bool(getattr(args, "tumu", False)),
+            limit=int(getattr(args, "limit", 20) or 20),
+            okundu_isaretle=not bool(getattr(args, "isaretleme", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print(tr("no_messages"))
+            return
+        for it in items:
+            konu_ek = f" [{it['konu']}]" if it["konu"] else ""
+            print(
+                f"#{it['id']} {it['zaman']} ({it['kanal']}) "
+                f"{it['gonderen']} -> {it['alici']}{konu_ek}: {it['icerik']}"
+            )
+
+
+def cmd_pano(args: argparse.Namespace) -> None:
+    """Ortak koordinasyon panosu (yaz / oku)."""
+    state_root = get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sub = args.pano_command
+    if sub in ("yaz", "set"):
+        try:
+            res = baton_kopru.pano_yaz(
+                db_path,
+                anahtar=args.anahtar,
+                deger=args.deger,
+                yazar=getattr(args, "yazar", "") or "claude",
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+        print(tr("board_written", anahtar=res["anahtar"]))
+    elif sub in ("oku", "get"):
+        items = baton_kopru.pano_oku(
+            db_path, anahtar=getattr(args, "anahtar", "") or ""
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print(tr("board_empty"))
+            return
+        for it in items:
+            print(f"{it['anahtar']} ({it['yazar']}, {it['guncelleme']}): {it['deger']}")
+
+
+def cmd_claude(args: argparse.Namespace) -> None:
+    """Ters yön: başsız salt-okunur Claude danışmanlığı (Gemini -> Claude)."""
+    state_root = get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sonuc = baton_kopru.claude_danis_calistir(
+        soru=args.mesaj,
+        baglam=getattr(args, "baglam", "") or "",
+        calisma_dizini=getattr(args, "dizin", "") or "",
+        model=getattr(args, "model", "") or "",
+        effort=getattr(args, "effort", "") or "",
+        oturum_id=getattr(args, "oturum_id", "") or "",
+        zaman_asimi=float(
+            getattr(args, "zaman_asimi", None)
+            or baton_kopru.DEFAULT_CLAUDE_TIMEOUT
+        ),
+        db_path=db_path,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(sonuc, indent=2, ensure_ascii=False))
+        sys.exit(0 if sonuc.get("basarili") else 1)
+    if not sonuc.get("basarili"):
+        print(sonuc.get("hata") or "Hata", file=sys.stderr)
+        sys.exit(1)
+    print(sonuc.get("yanit") or "")
+
+
+def _has_mcp_server(config_path: str, server_name: str = "baton") -> bool:
+    """JSON MCP yapılandırma dosyasında belirtilen sunucunun tanımlı olup olmadığını denetler."""
+    if not os.path.isfile(config_path):
+        return False
+    try:
+        with open(config_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return False
+        servers = data.get("mcpServers")
+        return isinstance(servers, dict) and server_name in servers
+    except Exception:
+        return False
+
+
+def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
+    """Kurulum, izin, önbellek ve MCP köprü sağlığını hızlı ve çevrimdışı denetler."""
+    py_ok = sys.version_info >= (3, 10)
+    py_ver = f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}"
+
+    agy_bin = get_agy_binary()
+    agy_path = shutil.which(agy_bin) if agy_bin else None
+    cache_path = os.path.join(state_root, MODELS_CACHE_FILENAME)
+    cache_data = _read_models_cache(cache_path)
+    model_count = len(cache_data["models"]) if cache_data else 0
+
+    claude_bin = baton_kopru.get_claude_binary()
+    claude_path = shutil.which(claude_bin) if claude_bin else None
+
+    settings_exists = os.path.isfile(settings_path)
+    settings_valid = True
+    allow_count = 0
+    settings_err = ""
+    if settings_exists:
+        try:
+            with open(settings_path, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                settings_valid = False
+                settings_err = "root is not an object"
+            else:
+                allow = loaded.get("permissions", {}).get("allow", [])
+                allow_count = len(allow) if isinstance(allow, list) else 0
+        except Exception as e:
+            settings_valid = False
+            settings_err = str(e)
+
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    db_exists = os.path.isfile(kopru_db)
+    pending_q = 0
+    unread_m = 0
+    if db_exists:
+        try:
+            pending_q = len(baton_kopru.bekleyen_sorulari_getir(kopru_db))
+            unread_m = len(
+                baton_kopru.mesajlari_oku(
+                    kopru_db,
+                    sadece_okunmamis=True,
+                    limit=200,
+                    okundu_isaretle=False,
+                )
+            )
+        except Exception:
+            pass
+
+    home = os.path.expanduser("~")
+    agy_mcp_paths = [
+        os.path.join(home, ".gemini", "antigravity-cli", "mcp_config.json"),
+        os.path.join(home, ".gemini", "config", "mcp_config.json"),
+    ]
+    mcp_agy_ok = any(_has_mcp_server(p, "baton") for p in agy_mcp_paths)
+    claude_cfg = os.path.join(home, ".claude.json")
+    mcp_claude_ok = _has_mcp_server(claude_cfg, "baton")
+
+    core_ok = bool(py_ok and agy_path and settings_valid)
+    return {
+        "ok": core_ok,
+        "python": {"ok": py_ok, "version": py_ver},
+        "agy": {
+            "ok": bool(agy_path),
+            "path": agy_path,
+            "cached_models": model_count,
+        },
+        "claude": {"ok": bool(claude_path), "path": claude_path},
+        "settings": {
+            "ok": settings_valid,
+            "exists": settings_exists,
+            "path": settings_path,
+            "allow_rules": allow_count,
+            "error": settings_err or None,
+        },
+        "kopru_db": {
+            "exists": db_exists,
+            "path": kopru_db,
+            "pending_questions": pending_q,
+            "unread_messages": unread_m,
+        },
+        "mcp_agy": {
+            "ok": mcp_agy_ok,
+            "hint": "agy mcp add baton -- baton mcp --rol gemini",
+        },
+        "mcp_claude": {
+            "ok": mcp_claude_ok,
+            "hint": "claude mcp add -s user baton -- baton mcp --rol claude",
+        },
+    }
+
+
+def cmd_doktor(args: argparse.Namespace) -> None:
+    """Kurulum, izin, önbellek ve MCP köprü sağlığını raporlar."""
+    state_root = get_state_root()
+    settings_path = get_settings_path()
+    report = run_doktor_checks(state_root, settings_path)
+    if getattr(args, "json", False):
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+        sys.exit(0 if report["ok"] else 1)
+
+    is_en = get_lang() == "en"
+    mark = lambda ok: "OK" if ok else "MISSING" if is_en else "EKSİK"
+
+    print(f"[{'OK' if report['python']['ok'] else 'ERR'}] python: {report['python']['version']}")
+    agy_info = report["agy"]
+    agy_tail = agy_info["path"] or (get_agy_binary() + " not found")
+    print(f"[{mark(agy_info['ok'])}] agy: {agy_tail} (cache: {agy_info['cached_models']})")
+    cl_info = report["claude"]
+    print(f"[{mark(cl_info['ok'])}] claude: {cl_info['path'] or 'not found'}")
+    st_info = report["settings"]
+    if st_info["ok"]:
+        st_lbl = "OK"
+        st_detail = f"{st_info['path']} ({st_info['allow_rules']} allow rules)" if is_en else f"{st_info['path']} ({st_info['allow_rules']} izin kuralı)"
+    else:
+        st_lbl = "ERR"
+        st_detail = f"{st_info['path']} (invalid JSON: {st_info['error']})"
+    print(f"[{st_lbl}] settings: {st_detail}")
+    db_info = report["kopru_db"]
+    if is_en:
+        print(
+            f"[{'OK' if db_info['exists'] else 'NEW'}] kopru_db: {db_info['path']} "
+            f"(pending questions: {db_info['pending_questions']}, unread: {db_info['unread_messages']})"
+        )
+    else:
+        print(
+            f"[{'OK' if db_info['exists'] else 'YENİ'}] kopru_db: {db_info['path']} "
+            f"(bekleyen soru: {db_info['pending_questions']}, okunmamış mesaj: {db_info['unread_messages']})"
+        )
+    for key in ("mcp_agy", "mcp_claude"):
+        info = report[key]
+        if info["ok"]:
+            print(f"[OK] {key}: registered" if is_en else f"[OK] {key}: kayıtlı")
+        else:
+            print(f"[{'OPT' if is_en else 'OPS'}] {key}: -> {info['hint']}")
+    sys.exit(0 if report["ok"] else 1)
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    """Stdio JSON-RPC 2.0 MCP sunucusunu başlatır."""
+    state_root = get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    baton_kopru.run_mcp_server(
+        db_path=db_path,
+        rol=getattr(args, "rol", "hepsi") or "hepsi",
+        etiket=getattr(args, "etiket", "") or "",
+        state_root=state_root,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Ana Giriş Noktası
 # ---------------------------------------------------------------------------
@@ -3057,6 +3635,20 @@ def main() -> None:
         help=tr("help_arg_serbest_cikti"),
     )
     p_baslat.add_argument(
+        "--kopru",
+        "--bridge",
+        dest="kopru",
+        action="store_true",
+        help=tr("help_arg_kopru"),
+    )
+    p_baslat.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=tr("help_arg_kopru_yok"),
+    )
+    p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=tr("help_arg_bekle")
     )
 
@@ -3118,6 +3710,9 @@ def main() -> None:
     p_rapor.add_argument("etiket", help=tr("help_arg_etiket"))
     p_rapor.add_argument(
         "--ham", "--raw", action="store_true", help=tr("help_arg_ham")
+    )
+    p_rapor.add_argument(
+        "--json", action="store_true", help=tr("help_arg_json")
     )
 
     # 6. izle
@@ -3233,6 +3828,148 @@ def main() -> None:
         "--json", action="store_true", help=tr("help_arg_json")
     )
 
+    # 12. yanitla
+    p_yanitla = subparsers.add_parser(
+        "yanitla",
+        aliases=["answer", "reply"],
+        help=tr("help_cmd_yanitla"),
+        description=tr("help_cmd_yanitla"),
+    )
+    p_yanitla.add_argument("etiket", help=tr("help_arg_etiket"))
+    p_yanitla.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=tr("help_arg_mesaj")
+    )
+    p_yanitla.add_argument(
+        "--soru-id", "--question-id", dest="soru_id", default=""
+    )
+
+    # 13. mesaj
+    p_mesaj = subparsers.add_parser(
+        "mesaj",
+        aliases=["msg"],
+        help=tr("help_cmd_mesaj"),
+        description=tr("help_cmd_mesaj"),
+    )
+    mesaj_sub = p_mesaj.add_subparsers(dest="mesaj_command", required=True)
+    p_mesaj_gonder = mesaj_sub.add_parser(
+        "gonder",
+        aliases=["send"],
+        help=tr("help_cmd_mesaj_gonder"),
+        description=tr("help_cmd_mesaj_gonder"),
+    )
+    p_mesaj_gonder.add_argument("--alici", "--to", dest="alici", required=True)
+    p_mesaj_gonder.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=tr("help_arg_mesaj")
+    )
+    p_mesaj_gonder.add_argument(
+        "--kanal", "--channel", dest="kanal", default="genel"
+    )
+    p_mesaj_gonder.add_argument("--konu", "--subject", dest="konu", default="")
+    p_mesaj_gonder.add_argument(
+        "--kimden", "--from", dest="kimden", default="claude"
+    )
+
+    p_mesaj_oku = mesaj_sub.add_parser(
+        "oku",
+        aliases=["read"],
+        help=tr("help_cmd_mesaj_oku"),
+        description=tr("help_cmd_mesaj_oku"),
+    )
+    p_mesaj_oku.add_argument("--kanal", "--channel", dest="kanal", default="")
+    p_mesaj_oku.add_argument("--alici", "--to", dest="alici", default="")
+    p_mesaj_oku.add_argument(
+        "--tumu", "--all", dest="tumu", action="store_true"
+    )
+    p_mesaj_oku.add_argument(
+        "--isaretleme", "--peek", dest="isaretleme", action="store_true"
+    )
+    p_mesaj_oku.add_argument("--limit", type=int, default=20)
+    p_mesaj_oku.add_argument(
+        "--json", action="store_true", help=tr("help_arg_json")
+    )
+
+    # 14. pano
+    p_pano = subparsers.add_parser(
+        "pano",
+        aliases=["board"],
+        help=tr("help_cmd_pano"),
+        description=tr("help_cmd_pano"),
+    )
+    pano_sub = p_pano.add_subparsers(dest="pano_command", required=True)
+    p_pano_yaz = pano_sub.add_parser(
+        "yaz",
+        aliases=["set"],
+        help=tr("help_cmd_pano_yaz"),
+        description=tr("help_cmd_pano_yaz"),
+    )
+    p_pano_yaz.add_argument("anahtar")
+    p_pano_yaz.add_argument("deger")
+    p_pano_yaz.add_argument("--yazar", "--author", dest="yazar", default="claude")
+
+    p_pano_oku = pano_sub.add_parser(
+        "oku",
+        aliases=["get"],
+        help=tr("help_cmd_pano_oku"),
+        description=tr("help_cmd_pano_oku"),
+    )
+    p_pano_oku.add_argument("anahtar", nargs="?", default="")
+    p_pano_oku.add_argument(
+        "--json", action="store_true", help=tr("help_arg_json")
+    )
+
+    # 15. claude (ters yön salt-okunur danışmanlık)
+    p_claude = subparsers.add_parser(
+        "claude",
+        help=tr("help_cmd_claude"),
+        description=tr("help_cmd_claude"),
+    )
+    p_claude.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=tr("help_arg_mesaj")
+    )
+    p_claude.add_argument("--baglam", "--context", dest="baglam", default="")
+    p_claude.add_argument("--dizin", "--dir", dest="dizin", default="")
+    p_claude.add_argument("--model", default="")
+    p_claude.add_argument("--effort", default="")
+    p_claude.add_argument(
+        "--oturum-id", "--session-id", dest="oturum_id", default=""
+    )
+    p_claude.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+    )
+    p_claude.add_argument(
+        "--json", action="store_true", help=tr("help_arg_json")
+    )
+
+    # 16. mcp (stdio MCP sunucusu)
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help=tr("help_cmd_mcp"),
+        description=tr("help_cmd_mcp"),
+    )
+    p_mcp.add_argument(
+        "--rol",
+        "--role",
+        dest="rol",
+        choices=["gemini", "claude", "hepsi"],
+        default="hepsi",
+    )
+    p_mcp.add_argument("--etiket", "--tag", dest="etiket", default="")
+
+    # 17. doktor
+    p_doktor = subparsers.add_parser(
+        "doktor",
+        aliases=["doctor"],
+        help=tr("help_cmd_doktor"),
+        description=tr("help_cmd_doktor"),
+    )
+    p_doktor.add_argument(
+        "--json", action="store_true", help=tr("help_arg_json")
+    )
+
     # Dahili bekçi
     p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
     p_bekci.add_argument("etiket", help=tr("help_arg_etiket"))
@@ -3260,6 +3997,17 @@ def main() -> None:
         "clean": cmd_temizle,
         "modeller": cmd_modeller,
         "models": cmd_modeller,
+        "yanitla": cmd_yanitla,
+        "answer": cmd_yanitla,
+        "reply": cmd_yanitla,
+        "mesaj": cmd_mesaj,
+        "msg": cmd_mesaj,
+        "pano": cmd_pano,
+        "board": cmd_pano,
+        "claude": cmd_claude,
+        "mcp": cmd_mcp,
+        "doktor": cmd_doktor,
+        "doctor": cmd_doktor,
     }
     if args.command in command_handlers:
         command_handlers[args.command](args)

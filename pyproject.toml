@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gemini-baton"
-version = "0.10.1"
+version = "0.11.0"
 description = "Lightweight Gemini (agy CLI) sub-agent orchestrator for Claude Code and automated workflows"
 readme = "README.md"
 license = { text = "MIT" }
@@ -16,7 +16,7 @@ baton = "ajan:main"
 ajan = "ajan:main"
 
 [tool.setuptools]
-py-modules = ["ajan"]
+py-modules = ["ajan", "baton_kopru"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

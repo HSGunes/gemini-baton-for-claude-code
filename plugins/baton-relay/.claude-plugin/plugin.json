@@ -1,8 +1,8 @@
 {
   "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
   "name": "baton-relay",
-  "version": "0.10.1",
-  "description": "Independent sub-agent handoff plugin by HSGunes: Claude Code plans & verifies while Gemini (via Google Antigravity agy CLI) implements. Requires the separately installed baton CLI and agy. Starts tasks in the background, waits, runs your own tests, and continues in the same conversation.",
+  "version": "0.11.0",
+  "description": "Independent peer handoff plugin by HSGunes: Claude Code and Gemini (via Google Antigravity agy CLI) collaborate in parallel over a local SQLite/MCP bridge (live Q&A, shared board/mailbox, read-only reviews). Requires the separately installed baton CLI and agy.",
   "author": {
     "name": "HSGunes",
     "url": "https://github.com/HSGunes"
@@ -23,7 +23,8 @@
     "./skills/ajan"
   ],
   "commands": [
-    "./commands/devret.md"
+    "./commands/devret.md",
+    "./commands/incele.md"
   ],
   "homepage": "https://github.com/HSGunes/gemini-baton-for-claude-code",
   "repository": "https://github.com/HSGunes/gemini-baton-for-claude-code",
