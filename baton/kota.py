@@ -13,7 +13,9 @@ from baton import ortam
 
 QUOTA_CACHE_FILENAME = ".kota_onbellek.json"
 QUOTA_CACHE_TTL = 60.0
+QUOTA_FAIL_COOLDOWN = 30.0
 DEFAULT_QUOTA_WARN_THRESHOLD = 0.10
+_FAILED_QUOTA_TS: dict[str, float] = {}
 
 
 def get_quota_warn_threshold() -> float:
@@ -76,14 +78,16 @@ def _parse_usage_payload(raw: dict[str, Any]) -> dict[str, Any] | None:
                     g_entry["5h"] = float(frac)
                     g_entry["5h_reset"] = reset_str
                     if "gemini" in name_low or "gemini" in b_name:
-                        gemini_5h = float(frac)
-                        gemini_5h_reset = reset_str
+                        if gemini_5h is None or float(frac) < gemini_5h:
+                            gemini_5h = float(frac)
+                            gemini_5h_reset = reset_str
                 elif is_weekly:
                     g_entry["weekly"] = float(frac)
                     g_entry["weekly_reset"] = reset_str
                     if "gemini" in name_low or "gemini" in b_name:
-                        gemini_weekly = float(frac)
-                        gemini_weekly_reset = reset_str
+                        if gemini_weekly is None or float(frac) < gemini_weekly:
+                            gemini_weekly = float(frac)
+                            gemini_weekly_reset = reset_str
         else:
             frac = grp.get("remaining_fraction", grp.get("remainingFraction"))
             if isinstance(frac, (int, float)) and not isinstance(frac, bool):
@@ -92,8 +96,9 @@ def _parse_usage_payload(raw: dict[str, Any]) -> dict[str, Any] | None:
                 g_entry["remaining_fraction"] = float(frac)
                 g_entry["reset_time"] = reset_str
                 if "gemini" in name_low and ("5h" in name_low or gemini_5h is None):
-                    gemini_5h = float(frac)
-                    gemini_5h_reset = reset_str
+                    if gemini_5h is None or float(frac) < gemini_5h:
+                        gemini_5h = float(frac)
+                        gemini_5h_reset = reset_str
         parsed_groups.append(g_entry)
 
     return {
@@ -130,7 +135,11 @@ def fetch_agy_quota(
     timeout: float = 5.0,
 ) -> dict[str, Any] | None:
     """Query `agy usage --json` with short cache; strictly fail-open (returns None on any error)."""
-    if os.environ.get("AJAN_KOTA_KAPALI", "").strip() in ("1", "true", "yes"):
+    if os.environ.get("AJAN_KOTA_KAPALI", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
         return None
     cache_path = (
         os.path.join(state_root, QUOTA_CACHE_FILENAME) if state_root else ""
@@ -143,7 +152,13 @@ def fetch_agy_quota(
         return None
 
     agy_bin = ortam.get_agy_binary()
+    fail_key = f"{state_root or ''}|{agy_bin}"
+    if not force:
+        last_fail = _FAILED_QUOTA_TS.get(fail_key)
+        if last_fail is not None and (time.time() - last_fail) < QUOTA_FAIL_COOLDOWN:
+            return None
     if not agy_bin or shutil.which(agy_bin) is None:
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     try:
         proc = subprocess.run(
@@ -155,18 +170,24 @@ def fetch_agy_quota(
             timeout=max(1.0, float(timeout)),
         )
     except Exception:
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     if proc.returncode != 0 or not (proc.stdout or "").strip():
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     try:
         raw = json.loads(proc.stdout.strip())
     except ValueError:
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     if not isinstance(raw, dict):
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     parsed = _parse_usage_payload(raw)
     if parsed is None:
+        _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
+    _FAILED_QUOTA_TS.pop(fail_key, None)
     if cache_path and state_root and os.path.isdir(state_root):
         try:
             ortam._atomic_write_json(

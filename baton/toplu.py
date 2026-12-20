@@ -57,7 +57,7 @@ def _as_str_list(val: Any) -> list[str]:
 
 
 def _normalize_task_item(
-    raw: Any, idx: int, *, plan_dir: str
+    raw: Any, idx: int, *, plan_dir: str, state_root: str = ""
 ) -> tuple[dict[str, Any] | None, list[str]]:
     errs: list[str] = []
     if not isinstance(raw, dict):
@@ -66,8 +66,11 @@ def _normalize_task_item(
     etiket = str(raw.get("etiket") or raw.get("tag") or "").strip()
     if not etiket:
         errs.append(f"Task #{idx + 1} is missing 'etiket'/'tag'.")
-    elif not ortam.validate_etiket(etiket):
-        errs.append(f"Invalid task tag: '{etiket}'.")
+    else:
+        try:
+            ortam.validate_etiket(etiket, state_root or None)
+        except ValueError as e:
+            errs.append(str(e))
 
     gorev = str(
         raw.get("gorev") or raw.get("prompt") or raw.get("message") or ""
@@ -91,6 +94,10 @@ def _normalize_task_item(
     if not gorev and not resolved_files:
         errs.append(
             f"Task '{etiket or idx + 1}' must specify 'gorev'/'prompt' or 'gorev_dosya'/'task_file'."
+        )
+    elif gorev and resolved_files:
+        errs.append(
+            f"Task '{etiket or idx + 1}' cannot specify both 'gorev'/'prompt' and 'gorev_dosya'/'task_file'."
         )
 
     def _resolve_dirs(vals: list[str]) -> list[str]:
@@ -171,7 +178,7 @@ def _normalize_task_item(
 
 
 def normalize_plan(
-    raw: dict[str, Any], *, plan_dir: str = ""
+    raw: dict[str, Any], *, plan_dir: str = "", state_root: str = ""
 ) -> tuple[dict[str, Any], list[str]]:
     """Normalize top-level plan fields and task list."""
     errs: list[str] = []
@@ -186,7 +193,9 @@ def normalize_plan(
 
     tasks: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_tasks):
-        t_obj, t_errs = _normalize_task_item(item, idx, plan_dir=plan_dir)
+        t_obj, t_errs = _normalize_task_item(
+            item, idx, plan_dir=plan_dir, state_root=state_root
+        )
         errs.extend(t_errs)
         if t_obj is not None:
             tasks.append(t_obj)
@@ -212,7 +221,7 @@ def validate_plan(
     plan: dict[str, Any], *, state_root: str, plan_dir: str = ""
 ) -> tuple[list[list[dict[str, Any]]], list[str], dict[str, Any]]:
     """Validate DAG (duplicates, missing/self deps, cycles) and produce Kahn topological waves."""
-    norm, errors = normalize_plan(plan, plan_dir=plan_dir)
+    norm, errors = normalize_plan(plan, plan_dir=plan_dir, state_root=state_root)
     tasks: list[dict[str, Any]] = norm["tasks"]
 
     by_tag: dict[str, dict[str, Any]] = {}
@@ -363,6 +372,26 @@ def _execute_single_task(
             pass
 
     rapor_ok = rapor_data.get("basarili")
+    is_live_question = proc.returncode == 4 or durum == "calisiyor"
+    if is_live_question:
+        return {
+            "etiket": etiket,
+            "basarili": False,
+            "durum": "soru_bekliyor" if proc.returncode == 4 else durum,
+            "cikis_kodu": proc.returncode,
+            "hata": (
+                "Task paused waiting for a live question (exit 4); answer with 'baton yanitla'."
+                if proc.returncode == 4
+                else "Task is still running."
+            ),
+            "dosyalar": [],
+            "denetim_yuksek": 0,
+            "denetim_temiz": True,
+            "dogrulama_ok": None,
+            "worktree_path": meta.get("worktree_path"),
+            "has_changes": False,
+        }
+
     run_ok = proc.returncode == 0 and durum == "bitti" and (rapor_ok is not False)
 
     changed_files: list[str] = []
@@ -384,6 +413,7 @@ def _execute_single_task(
             pass
 
     dogrulama_ok: bool | None = None
+    dogrulama_cikti: str | None = None
     dogrulama_komut = task.get("dogrulama_komutu") or ""
     if dogrulama_komut and run_ok:
         verify_cwd = (
@@ -394,11 +424,13 @@ def _execute_single_task(
         )
         if not os.path.isdir(verify_cwd):
             verify_cwd = os.getcwd()
-        v_res = bekci.run_dogrulama_komut(dogrulama_komut, cwd=verify_cwd)
-        dogrulama_ok = bool(v_res.get("basarili"))
+        v_rc, v_out = bekci.run_dogrulama_komut(dogrulama_komut, cwd=verify_cwd)
+        dogrulama_ok = v_rc == 0
+        if not dogrulama_ok and v_out:
+            dogrulama_cikti = v_out[:500]
 
     overall_ok = bool(run_ok and audit_high == 0 and (dogrulama_ok is not False))
-    return {
+    res_item: dict[str, Any] = {
         "etiket": etiket,
         "basarili": overall_ok,
         "durum": durum,
@@ -414,6 +446,9 @@ def _execute_single_task(
         "worktree_path": meta.get("worktree_path"),
         "has_changes": bool(diff_res and diff_res.get("has_changes")),
     }
+    if dogrulama_cikti is not None:
+        res_item["dogrulama_cikti"] = dogrulama_cikti
+    return res_item
 
 
 def run_batch_plan(

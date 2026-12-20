@@ -1,0 +1,34 @@
+{
+  "pano": {
+    "api_contract": "JSON responses use camelCase; return 400 on invalid input"
+  },
+  "gorevler": [
+    {
+      "etiket": "backend_api",
+      "gorev": "Implement the /v1/items validation handler and unit tests.",
+      "yaz": ["./src/api"],
+      "oku": ["./src"],
+      "komut": ["python3 -m pytest"],
+      "worktree": true,
+      "gecici_izin": true,
+      "dogrulama_komutu": "python3 -m pytest tests/test_api.py -q"
+    },
+    {
+      "etiket": "cli_client",
+      "gorev": "Add client helper calling /v1/items and handle 400 errors cleanly.",
+      "yaz": ["./src/client"],
+      "oku": ["./src"],
+      "worktree": true,
+      "gecici_izin": true
+    },
+    {
+      "etiket": "integration_docs",
+      "gorev": "Document /v1/items usage and error codes in docs/api.md.",
+      "yaz": ["./docs"],
+      "oku": ["./src"],
+      "worktree": true,
+      "gecici_izin": true,
+      "sonra": ["backend_api", "cli_client"]
+    }
+  ]
+}

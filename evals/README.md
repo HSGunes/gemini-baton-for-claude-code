@@ -15,9 +15,12 @@ This directory holds offline/CI behavioral eval cases for `plugins/baton-relay/`
 
 ## Running locally
 
+`claude plugin eval` requires `--eval-dir` to stay inside the plugin directory (it rejects `..` and absolute paths). Stage a clean temporary copy combining `plugins/baton-relay/` and `evals/` without touching the repository bundle:
+
 ```bash
-claude plugin eval ./plugins/baton-relay \
-  --eval-dir ../../evals \
-  --ablation none \
-  --no-publish
+TMP=$(mktemp -d)
+cp -R plugins/baton-relay/. "$TMP/"
+cp -R evals "$TMP/evals"
+claude plugin eval "$TMP" --ablation none --no-publish
+rm -rf "$TMP"
 ```

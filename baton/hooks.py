@@ -63,7 +63,7 @@ def _build_managed_entries(script_path: str) -> dict[str, dict[str, Any]]:
             ]
         },
         "SubagentStop": {
-            "matcher": "ajan-yonetici",
+            "matcher": "(?:baton-relay:)?ajan-yonetici",
             "hooks": [
                 {
                     "type": "command",
@@ -161,23 +161,26 @@ def install_hooks(
 ) -> dict[str, Any]:
     """Idempotently install Baton-managed hooks into a Claude Code settings JSON file."""
     eff_script = os.path.abspath(script_path or ortam.get_cli_entrypoint())
-    data = _read_settings_json(settings_path)
-    raw_hooks = data.get("hooks")
-    if raw_hooks is None:
-        hooks_map: dict[str, Any] = {}
-    elif isinstance(raw_hooks, dict):
-        hooks_map = dict(raw_hooks)
-    else:
-        raise ValueError(f"'hooks' field must be a JSON object: {settings_path}")
+    parent = os.path.dirname(os.path.abspath(settings_path))
+    os.makedirs(parent, exist_ok=True)
+    with ortam.file_lock(f"{settings_path}.lock"):
+        data = _read_settings_json(settings_path)
+        raw_hooks = data.get("hooks")
+        if raw_hooks is None:
+            hooks_map: dict[str, Any] = {}
+        elif isinstance(raw_hooks, dict):
+            hooks_map = dict(raw_hooks)
+        else:
+            raise ValueError(f"'hooks' field must be a JSON object: {settings_path}")
 
-    managed = _build_managed_entries(eff_script)
-    for event_name, entry in managed.items():
-        kept, _ = _strip_managed_from_event_list(hooks_map.get(event_name, []))
-        kept.append(entry)
-        hooks_map[event_name] = kept
+        managed = _build_managed_entries(eff_script)
+        for event_name, entry in managed.items():
+            kept, _ = _strip_managed_from_event_list(hooks_map.get(event_name, []))
+            kept.append(entry)
+            hooks_map[event_name] = kept
 
-    data["hooks"] = hooks_map
-    _atomic_write_settings(settings_path, data)
+        data["hooks"] = hooks_map
+        _atomic_write_settings(settings_path, data)
     return {
         "ok": True,
         "path": settings_path,
@@ -226,28 +229,31 @@ def remove_hooks(settings_path: str) -> dict[str, Any]:
     """Remove only Baton-managed hooks from settings_path; preserve all user hooks."""
     if not os.path.isfile(settings_path):
         return {"ok": True, "path": settings_path, "removed": 0}
-    data = _read_settings_json(settings_path)
-    raw_hooks = data.get("hooks")
-    if not isinstance(raw_hooks, dict):
-        return {"ok": True, "path": settings_path, "removed": 0}
+    with ortam.file_lock(f"{settings_path}.lock"):
+        if not os.path.isfile(settings_path):
+            return {"ok": True, "path": settings_path, "removed": 0}
+        data = _read_settings_json(settings_path)
+        raw_hooks = data.get("hooks")
+        if not isinstance(raw_hooks, dict):
+            return {"ok": True, "path": settings_path, "removed": 0}
 
-    hooks_map = dict(raw_hooks)
-    total_removed = 0
-    for event_name in list(hooks_map.keys()):
-        kept, cnt = _strip_managed_from_event_list(hooks_map.get(event_name))
-        total_removed += cnt
-        if cnt > 0:
-            if kept:
-                hooks_map[event_name] = kept
+        hooks_map = dict(raw_hooks)
+        total_removed = 0
+        for event_name in list(hooks_map.keys()):
+            kept, cnt = _strip_managed_from_event_list(hooks_map.get(event_name))
+            total_removed += cnt
+            if cnt > 0:
+                if kept:
+                    hooks_map[event_name] = kept
+                else:
+                    hooks_map.pop(event_name, None)
+
+        if total_removed > 0:
+            if hooks_map:
+                data["hooks"] = hooks_map
             else:
-                hooks_map.pop(event_name, None)
-
-    if total_removed > 0:
-        if hooks_map:
-            data["hooks"] = hooks_map
-        else:
-            data.pop("hooks", None)
-        _atomic_write_settings(settings_path, data)
+                data.pop("hooks", None)
+            _atomic_write_settings(settings_path, data)
     return {"ok": True, "path": settings_path, "removed": total_removed}
 
 
@@ -304,42 +310,54 @@ def _handle_session_start(state_root: str) -> tuple[int, str, str]:
     return 0, ("\n".join(lines) + "\n" if lines else ""), ""
 
 
-def _extract_tags_from_payload(payload_text: str, state_root: str) -> list[str]:
-    if not payload_text.strip():
-        return []
-    found: list[str] = []
+def _parse_hook_payload(payload_text: str) -> dict[str, Any] | None:
+    if not payload_text or not payload_text.strip():
+        return None
     try:
         obj = json.loads(payload_text)
+        return obj if isinstance(obj, dict) else None
     except ValueError:
-        obj = None
-    if isinstance(obj, dict):
-        for key in ("etiket", "tag", "task_tag"):
-            val = obj.get(key)
-            if isinstance(val, str) and val.strip():
-                found.append(val.strip())
-    if not found and os.path.isdir(state_root):
-        for entry in sorted(os.listdir(state_root)):
-            if _ARCHIVE_SUFFIX_RE.search(entry):
-                continue
-            if entry and entry in payload_text:
-                tdir = os.path.join(state_root, entry)
-                if os.path.isfile(os.path.join(tdir, "meta.json")):
-                    found.append(entry)
+        return None
+
+
+def _extract_tags_from_payload(
+    payload_obj: dict[str, Any] | None, state_root: str
+) -> list[str]:
+    if not isinstance(payload_obj, dict):
+        return []
+    found: list[str] = []
+    for key in ("etiket", "tag", "task_tag"):
+        val = payload_obj.get(key)
+        if not isinstance(val, str) or not val.strip():
+            continue
+        cand = val.strip()
+        try:
+            ortam.validate_etiket(cand, state_root)
+        except ValueError:
+            continue
+        if cand not in found:
+            found.append(cand)
     return found
 
 
 def _handle_subagent_stop(state_root: str, stdin_text: str) -> tuple[int, str, str]:
     if not os.path.isdir(state_root):
         return 0, "", ""
+    payload_obj = _parse_hook_payload(stdin_text)
+    if isinstance(payload_obj, dict) and payload_obj.get("stop_hook_active") is True:
+        return 0, "", ""
     now = time.time()
-    explicit_tags = _extract_tags_from_payload(stdin_text, state_root)
+    explicit_tags = _extract_tags_from_payload(payload_obj, state_root)
     candidates: list[tuple[str, str, dict[str, Any]]] = []
 
     if explicit_tags:
         for tag in explicit_tags:
-            tdir = os.path.join(state_root, tag)
+            try:
+                tdir = ortam.validate_etiket(tag, state_root)
+            except ValueError:
+                continue
             meta = ortam.load_meta(tdir) if os.path.isdir(tdir) else None
-            if meta:
+            if meta and ortam.effective_task_status(meta) != "calisiyor":
                 candidates.append((tag, tdir, meta))
     else:
         for entry in sorted(os.listdir(state_root)):

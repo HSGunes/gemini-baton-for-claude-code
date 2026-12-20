@@ -428,7 +428,10 @@ def format_stats(stats: dict[str, Any], *, show_errors: bool = False) -> str:
 
 
 def collect_dashboard_snapshot(
-    state_root: str, *, max_tasks: int = 20
+    state_root: str,
+    *,
+    max_tasks: int = 20,
+    quota_cache_only: bool = False,
 ) -> dict[str, Any]:
     """Collect a read-only snapshot of active/recent tasks, questions, and board."""
     kopru_db = baton_kopru.get_kopru_db_path(state_root)
@@ -491,7 +494,9 @@ def collect_dashboard_snapshot(
         key=lambda t: (0 if t["durum"] == "calisiyor" else 1, -t["ts"], t["etiket"])
     )
     aktif_sayisi = sum(1 for t in tasks if t["durum"] == "calisiyor")
-    quota_brief = kota.format_quota_brief(kota.fetch_agy_quota(state_root))
+    quota_brief = kota.format_quota_brief(
+        kota.fetch_agy_quota(state_root, cache_only=quota_cache_only)
+    )
     return {
         "zaman": datetime.now().strftime("%H:%M:%S"),
         "aktif": aktif_sayisi,
@@ -613,9 +618,18 @@ def watch_all_tasks(
         print(render_dashboard_frame(snap, use_ansi=use_ansi))
         return
     interval = max(0.2, float(aralik))
+    last_live_quota = 0.0
     try:
         while True:
-            snap = collect_dashboard_snapshot(state_root)
+            now_m = time.monotonic()
+            live_q = (last_live_quota == 0.0) or (
+                (now_m - last_live_quota) >= kota.QUOTA_CACHE_TTL
+            )
+            if live_q:
+                last_live_quota = now_m
+            snap = collect_dashboard_snapshot(
+                state_root, quota_cache_only=not live_q
+            )
             frame = render_dashboard_frame(snap, use_ansi=use_ansi)
             if use_ansi:
                 sys.stdout.write("\033[2J\033[H")

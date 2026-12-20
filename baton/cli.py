@@ -395,6 +395,28 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                 worktree.repair_worktree(
                     str(old_meta["worktree_repo_root"]), archived_wt
                 )
+                # Aynı worktree'yi devralmış kardeş görevlerin yollarını da güncelle
+                for sib in os.listdir(state_root):
+                    sib_dir = os.path.join(state_root, sib)
+                    if not os.path.isdir(sib_dir) or os.path.abspath(sib_dir) == os.path.abspath(archive_dir):
+                        continue
+                    sib_meta = ortam.load_meta(sib_dir)
+                    if not sib_meta:
+                        continue
+                    sib_wt = str(sib_meta.get("worktree_path") or "")
+                    if sib_wt and os.path.abspath(sib_wt) == old_wt:
+                        sib_meta["worktree_path"] = archived_wt
+                        sib_meta["yaz"] = worktree.remap_paths_to_worktree(
+                            [str(p) for p in (sib_meta.get("yaz") or [])],
+                            old_wt,
+                            archived_wt,
+                        )
+                        sib_meta["oku"] = worktree.remap_paths_to_worktree(
+                            [str(p) for p in (sib_meta.get("oku") or [])],
+                            old_wt,
+                            archived_wt,
+                        )
+                        ortam.save_meta(sib_dir, sib_meta)
 
     # 4. Dizin, isteğe bağlı worktree ve GEMINI.md hazırlığı
     os.makedirs(task_dir, exist_ok=True)
@@ -607,6 +629,13 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         if isinstance(last_cp, dict) and last_cp.get("sha"):
             initial_meta["aktif_checkpoint_sha"] = str(last_cp["sha"])
     ortam.save_meta(task_dir, initial_meta)
+
+    handoff_src_dir = getattr(args, "_handoff_src_dir", None)
+    if handoff_src_dir and os.path.isdir(str(handoff_src_dir)):
+        src_m = ortam.load_meta(str(handoff_src_dir))
+        if src_m is not None:
+            src_m["worktree_devredildi"] = etiket
+            ortam.save_meta(str(handoff_src_dir), src_m)
 
     # İsteğe bağlı fail-open kota ön uyarısı (sıcak önbellek 0ms; canlı sorgu AJAN_KOTA_KONTROL/AJAN_KOTA_UYARI ile)
     q_thresh = kota.get_quota_warn_threshold()
@@ -2011,15 +2040,33 @@ def cmd_iptal(args: argparse.Namespace) -> None:
         except Exception:
             pass
 
-    # 5 saniye boyunca sonlanmayı bekle
+    # 5 saniye boyunca sonlanmayı bekle (bekçi yeni pid yazdıysa onu da yakala)
     start_t = time.time()
     while time.time() - start_t < 5.0:
+        cur_m = ortam.load_meta(task_dir)
+        if cur_m and cur_m.get("pid") and cur_m.get("pid") != pid:
+            pid = cur_m.get("pid")
+            if pid and ortam.is_pid_alive(pid):
+                try:
+                    pgid = os.getpgid(pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGTERM)
+                    else:
+                        os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        os.kill(pid, signal.SIGTERM)
+                    except Exception:
+                        pass
         pid_alive = bool(pid and ortam.is_pid_alive(pid))
         bekci_alive = bool(bekci_pid and ortam.is_pid_alive(bekci_pid))
         if not pid_alive and not bekci_alive:
             break
         time.sleep(0.05)
     else:
+        cur_m = ortam.load_meta(task_dir)
+        if cur_m and cur_m.get("pid"):
+            pid = cur_m.get("pid")
         # Hala canlıysa SIGKILL
         if pid and ortam.is_pid_alive(pid):
             try:
@@ -2073,19 +2120,39 @@ def cmd_temizle(args: argparse.Namespace) -> None:
         try:
             mtime = os.path.getmtime(tdir)
             if mtime < cutoff:
+                wt_here = str(meta.get("worktree_path") or "").strip()
+                wt_abs = os.path.abspath(wt_here) if wt_here else ""
                 devredilen = str(meta.get("worktree_devredildi") or "").strip()
-                wt_transferred_alive = bool(
+                wt_referenced_elsewhere = bool(
                     devredilen
                     and os.path.isdir(os.path.join(state_root, devredilen))
                 )
+                if wt_abs and not wt_referenced_elsewhere:
+                    for other in os.listdir(state_root):
+                        if other == entry:
+                            continue
+                        odir = os.path.join(state_root, other)
+                        if not os.path.isdir(odir):
+                            continue
+                        ometa = ortam.load_meta(odir)
+                        if not ometa:
+                            continue
+                        owt = str(ometa.get("worktree_path") or "").strip()
+                        if owt and os.path.abspath(owt) == wt_abs:
+                            wt_referenced_elsewhere = True
+                            break
+                wt_inside_tdir = bool(
+                    wt_abs
+                    and wt_abs == os.path.join(os.path.abspath(tdir), "worktree")
+                )
                 if (
-                    meta.get("worktree_path")
+                    wt_here
                     and meta.get("worktree_repo_root")
-                    and not wt_transferred_alive
+                    and not wt_referenced_elsewhere
                 ):
                     worktree.remove_worktree(
                         str(meta["worktree_repo_root"]),
-                        str(meta["worktree_path"]),
+                        wt_here,
                         branch_name=str(meta.get("worktree_branch") or ""),
                         etiket=str(meta.get("etiket") or entry),
                     )
@@ -2100,16 +2167,30 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                         )
                     except Exception:
                         pass
-                if wt_transferred_alive:
-                    # Devredilen worktree alt dizini yeni görev tarafından kullanılıyor olabilir; yalnız üst dosyaları sil.
+                if wt_referenced_elsewhere and wt_inside_tdir:
+                    # Devredilen worktree alt dizini başka görev tarafından kullanılıyor; üst dosyaları silip minimal işaretçi bırak.
                     for item in os.listdir(tdir):
-                        if item == "worktree":
+                        if item in ("worktree", "meta.json"):
                             continue
                         p_item = os.path.join(tdir, item)
                         if os.path.isdir(p_item) and not os.path.islink(p_item):
                             shutil.rmtree(p_item)
                         else:
                             os.unlink(p_item)
+                    ortam.save_meta(
+                        tdir,
+                        {
+                            "etiket": str(meta.get("etiket") or entry),
+                            "durum": "devredildi",
+                            "worktree_path": wt_here,
+                            "worktree_repo_root": meta.get("worktree_repo_root"),
+                            "worktree_branch": meta.get("worktree_branch"),
+                            "worktree_devredildi": devredilen or None,
+                        },
+                    )
+                    if gun > 0:
+                        old_t = mtime
+                        os.utime(tdir, (old_t, old_t))
                 else:
                     shutil.rmtree(tdir)
                 print(mesajlar.tr("task_deleted", entry=entry))
@@ -2563,7 +2644,8 @@ def cmd_hook_internal(args: argparse.Namespace) -> None:
 def cmd_toplu(args: argparse.Namespace) -> None:
     """Bildirimsel paralel DAG görev planını (.json/.toml) doğrular ve çalıştırır."""
     state_root = ortam.get_state_root()
-    concurrency = int(getattr(args, "es_zamanli", 3) or 3)
+    raw_c = getattr(args, "es_zamanli", 3)
+    concurrency = 3 if raw_c is None else int(raw_c)
     if concurrency < 1:
         print("Error: --es-zamanli/--concurrency must be >= 1.", file=sys.stderr)
         sys.exit(1)
@@ -2629,6 +2711,7 @@ def cmd_claude(args: argparse.Namespace) -> None:
         db_path=db_path,
         max_budget_usd=getattr(args, "max_budget_usd", None),
         fallback_model=getattr(args, "fallback_model", "") or "",
+        oturum_kaydet=bool(getattr(args, "oturum_kaydet", False)),
     )
     if getattr(args, "json", False):
         print(json.dumps(sonuc, indent=2, ensure_ascii=False))
@@ -2778,6 +2861,7 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     src_wt = str(src_meta.get("worktree_path") or "")
     has_live_wt = bool(src_wt and os.path.isdir(src_wt))
     handoff_wt: dict[str, Any] | None = None
+    handoff_src_dir: str | None = None
     if has_live_wt:
         yaz_list = list(src_meta.get("yaz") or [])
         oku_list = list(src_meta.get("oku") or [])
@@ -2790,11 +2874,16 @@ def cmd_aktar(args: argparse.Namespace) -> None:
             "git_base_sha": src_meta.get("git_base_sha"),
             "checkpoints": list(src_meta.get("checkpoints") or []),
         }
-        src_meta["worktree_devredildi"] = new_tag
-        ortam.save_meta(src_dir, src_meta)
+        handoff_src_dir = src_dir
     elif src_meta.get("worktree_repo_root"):
         yaz_list = list(src_meta.get("orijinal_yaz") or [])
-        oku_list = list(src_meta.get("oku") or [])
+        raw_oku = list(src_meta.get("oku") or [])
+        if src_wt:
+            oku_list = worktree.remap_paths_to_worktree(
+                raw_oku, src_wt, str(src_meta["worktree_repo_root"])
+            )
+        else:
+            oku_list = raw_oku
     else:
         yaz_list = list(src_meta.get("yaz") or [])
         oku_list = list(src_meta.get("oku") or [])
@@ -2830,6 +2919,7 @@ def cmd_aktar(args: argparse.Namespace) -> None:
         bekle=bool(getattr(args, "bekle", False)),
         _devir_kaynak=etiket,
         _handoff_wt=handoff_wt,
+        _handoff_src_dir=handoff_src_dir,
         _force_readonly=force_readonly,
     )
     cmd_baslat(ns)
@@ -3584,6 +3674,13 @@ def main() -> None:
         dest="fallback_model",
         default="",
         help=mesajlar.tr("help_arg_fallback_model"),
+    )
+    p_claude.add_argument(
+        "--oturum-kaydet",
+        "--persist-session",
+        dest="oturum_kaydet",
+        action="store_true",
+        help=mesajlar.tr("help_arg_persist_session"),
     )
     p_claude.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")

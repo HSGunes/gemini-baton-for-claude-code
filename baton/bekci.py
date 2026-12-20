@@ -482,6 +482,12 @@ def run_bekci(etiket: str) -> None:
             ):
                 tt[k] = new_val
                 changed = True
+        io_fallback = int(tt.get("input_tokens", 0) or 0) + int(
+            tt.get("output_tokens", 0) or 0
+        )
+        if int(tt.get("total_tokens", 0) or 0) == 0 and io_fallback > 0:
+            tt["total_tokens"] = io_fallback
+            changed = True
         return changed
 
     yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))

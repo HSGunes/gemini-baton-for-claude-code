@@ -26,6 +26,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any, Iterator
@@ -37,6 +38,7 @@ DEFAULT_SORU_TIMEOUT = 180.0
 DEFAULT_CLAUDE_TIMEOUT = 120.0
 DEFAULT_MAX_DEPTH = 1
 MAX_MCP_CONTENT_LENGTH = 10_000_000
+MAX_SUBSCRIBED_URIS = 32
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
 _DB_INIT_LOCK = threading.Lock()
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
@@ -271,12 +273,16 @@ def _connect(db_path: str) -> sqlite3.Connection:
         os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(abs_db, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=10000")
-    with _DB_INIT_LOCK:
-        _enable_wal_safe(conn)
-        st = os.stat(abs_db)
-        _ensure_schema(conn, (abs_db, st.st_ino), force=True)
-    return conn
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        with _DB_INIT_LOCK:
+            _enable_wal_safe(conn)
+            st = os.stat(abs_db)
+            _ensure_schema(conn, (abs_db, st.st_ino), force=True)
+        return conn
+    except Exception:
+        conn.close()
+        raise
 
 
 def _is_safe_child_dir(state_root: str, tag: str) -> str | None:
@@ -1108,6 +1114,7 @@ def _infer_cwd_and_add_dirs(cleaned_files: list[str]) -> tuple[str | None, list[
                 seen.add(real_p)
                 parents.append(real_p)
     home_real = os.path.realpath(os.path.expanduser("~"))
+    tmp_real = os.path.realpath(tempfile.gettempdir())
     if parents:
         try:
             common = os.path.commonpath(parents)
@@ -1118,6 +1125,8 @@ def _infer_cwd_and_add_dirs(cleaned_files: list[str]) -> tuple[str | None, list[
             and os.path.isdir(common)
             and common != os.path.sep
             and common != home_real
+            and common != tmp_real
+            and common not in ("/private/tmp", "/private/var")
             and len([p for p in common.split(os.sep) if p]) > 1
         ):
             return common, []
@@ -1161,6 +1170,7 @@ def claude_danis_calistir(
     progress_interval: float = 2.0,
     max_budget_usd: float | None = None,
     fallback_model: str = "",
+    oturum_kaydet: bool = False,
 ) -> dict[str, Any]:
     """
     Başsız Claude Code (`claude -p`) ile salt-okunur (`--permission-mode plan`)
@@ -1275,7 +1285,7 @@ def claude_danis_calistir(
         cmd.extend(["--add-dir", ad])
     if oturum_id and oturum_id.strip():
         cmd.extend(["--resume", oturum_id.strip()])
-    else:
+    elif not oturum_kaydet:
         cmd.append("--no-session-persistence")
     if eff_budget is not None and float(eff_budget) > 0:
         cmd.extend(["--max-budget-usd", str(eff_budget)])
@@ -1437,6 +1447,7 @@ def claude_danis_calistir(
         "yanit": answer,
         "hata": None,
         "oturum_id": session_id,
+        "oturum_kalici": bool(oturum_kaydet or (oturum_id and oturum_id.strip())),
         "model": chosen_model,
         "cost_usd": cost_usd,
         "duration_ms": duration_ms,
@@ -1700,7 +1711,7 @@ def _build_mcp_tools(
             "outputSchema": {
                 "type": "object",
                 "properties": {
-                    "mesajlar": {"type": "array"},
+                    "mesajlar": {"type": "array", "items": {"type": "object"}},
                     "adet": {"type": "integer"},
                 },
             },
@@ -1760,7 +1771,7 @@ def _build_mcp_tools(
             "outputSchema": {
                 "type": "object",
                 "properties": {
-                    "kayitlar": {"type": "array"},
+                    "kayitlar": {"type": "array", "items": {"type": "object"}},
                     "adet": {"type": "integer"},
                 },
             },
@@ -1810,7 +1821,7 @@ def _build_mcp_tools(
             "outputSchema": {
                 "type": "object",
                 "properties": {
-                    "sorular": {"type": "array"},
+                    "sorular": {"type": "array", "items": {"type": "object"}},
                     "adet": {"type": "integer"},
                 },
             },
@@ -1897,12 +1908,13 @@ def _build_mcp_tools(
                     "etiket": {"type": "string"},
                     "is_worktree": {"type": "boolean"},
                     "has_changes": {"type": "boolean"},
-                    "files": {"type": "array"},
-                    "tracked_files": {"type": "array"},
-                    "untracked_files": {"type": "array"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "tracked_files": {"type": "array", "items": {"type": "string"}},
+                    "untracked_files": {"type": "array", "items": {"type": "string"}},
                     "stat": {"type": "string"},
                     "diff": {"type": "string"},
                     "kirpildi": {"type": "boolean"},
+                    "hata": {"type": ["string", "null"]},
                 },
             },
         },
@@ -1930,6 +1942,7 @@ def _build_mcp_tools(
                     "uyari_sayisi": {"type": "integer"},
                     "dosyalar": {"type": "array", "items": {"type": "string"}},
                     "bulgular": {"type": "array", "items": {"type": "object"}},
+                    "hata": {"type": ["string", "null"]},
                 },
             },
         },
@@ -2016,8 +2029,11 @@ def _build_mcp_tools(
                 "calisma_dizini": {"type": "string"},
                 "dosyalar": {"type": "array", "items": {"type": "string"}},
                 "oturum_id": {"type": "string"},
+                "oturum_kaydet": {"type": "boolean"},
                 "model": {"type": "string"},
                 "effort": {"type": "string"},
+                "max_budget_usd": {"type": "number"},
+                "fallback_model": {"type": "string"},
                 "zaman_asimi": {"type": "number"},
             },
             "required": ["soru"],
@@ -2029,6 +2045,7 @@ def _build_mcp_tools(
                 "yanit": {"type": "string"},
                 "hata": {"type": ["string", "null"]},
                 "oturum_id": {"type": ["string", "null"]},
+                "oturum_kalici": {"type": "boolean"},
                 "model": {"type": "string"},
                 "cost_usd": {"type": ["number", "null"]},
                 "duration_ms": {"type": "number"},
@@ -2581,6 +2598,11 @@ def handle_mcp_tool_call(
         )
         try:
             zaman_asimi = _safe_float(args.get("zaman_asimi"), DEFAULT_CLAUDE_TIMEOUT)
+            max_budget = (
+                _safe_float(args.get("max_budget_usd"), None)
+                if args.get("max_budget_usd") is not None
+                else None
+            )
         except ValueError as e:
             return {"hata": str(e)}, True
         sonuc = claude_danis_calistir(
@@ -2596,6 +2618,9 @@ def handle_mcp_tool_call(
             ),
             db_path=db_path,
             progress_cb=progress_cb,
+            max_budget_usd=max_budget,
+            fallback_model=str(args.get("fallback_model") or ""),
+            oturum_kaydet=bool(args.get("oturum_kaydet", False)),
         )
         return sonuc, not bool(sonuc.get("basarili"))
 
@@ -2942,23 +2967,40 @@ def _mcp_tasks_cancel(
         _ortam.save_meta(tdir, meta)
         pid = meta.get("pid")
         bekci_pid = meta.get("bekci_pid")
-        if pid and _ortam.is_pid_alive(pid):
+
+        def _sig_target(target_pid: Any, sig: int, use_pg: bool) -> None:
+            if not target_pid or not _ortam.is_pid_alive(target_pid):
+                return
             try:
-                pgid = os.getpgid(pid)
-                if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
-                    os.kill(pid, signal.SIGTERM)
+                if use_pg:
+                    pgid = os.getpgid(target_pid)
+                    if pgid != os.getpgrp():
+                        os.killpg(pgid, sig)
+                        return
+                os.kill(target_pid, sig)
             except Exception:
                 try:
-                    os.kill(pid, signal.SIGTERM)
+                    os.kill(target_pid, sig)
                 except Exception:
                     pass
-        if bekci_pid and _ortam.is_pid_alive(bekci_pid):
-            try:
-                os.kill(bekci_pid, signal.SIGTERM)
-            except Exception:
-                pass
+
+        _sig_target(pid, signal.SIGTERM, True)
+        _sig_target(bekci_pid, signal.SIGTERM, False)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            p_alive = bool(pid and _ortam.is_pid_alive(pid))
+            b_alive = bool(bekci_pid and _ortam.is_pid_alive(bekci_pid))
+            if not p_alive and not b_alive:
+                break
+            time.sleep(0.05)
+        else:
+            _sig_target(pid, signal.SIGKILL, True)
+            _sig_target(bekci_pid, signal.SIGKILL, False)
+        final_meta = _ortam.load_meta(tdir) or meta
+        if final_meta.get("durum") != "iptal":
+            final_meta["durum"] = "iptal"
+            _ortam.save_meta(tdir, final_meta)
+        meta = final_meta
         sorulari_iptal_et(db_path, tid)
     return _format_mcp_task(tid, meta), None
 
@@ -3157,11 +3199,14 @@ def handle_mcp_request(
 
     if method == "initialize":
         proto = str(params.get("protocolVersion") or "2025-11-25")
+        tasks_cap: dict[str, Any] = (
+            {"list": {}, "cancel": {}} if rol in ("claude", "hepsi") else {"list": {}}
+        )
         caps: dict[str, Any] = {
             "tools": {},
             "resources": {"subscribe": True},
             "prompts": {},
-            "tasks": {"list": {}, "cancel": {}},
+            "tasks": tasks_cap,
         }
         instructions = _t(
             "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
@@ -3292,7 +3337,14 @@ def handle_mcp_request(
                 },
             }
         if callable(subscribe_cb):
-            subscribe_cb(uri)
+            try:
+                subscribe_cb(uri)
+            except ValueError as e:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {"code": -32602, "message": str(e)},
+                }
         return {"jsonrpc": "2.0", "id": req_id, "result": {}}
 
     if method == "resources/unsubscribe":
@@ -3323,6 +3375,18 @@ def handle_mcp_request(
         return {"jsonrpc": "2.0", "id": req_id, "result": t_ok}
 
     if method == "tasks/cancel":
+        if rol not in ("claude", "hepsi"):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32602,
+                    "message": _t(
+                        "tasks/cancel yalnızca koordinatör rolüne (claude/hepsi) açıktır.",
+                        "tasks/cancel is restricted to coordinator roles (claude/hepsi).",
+                    ),
+                },
+            }
         t_ok, t_err = _mcp_tasks_cancel(
             eff_root, db_path, str(params.get("taskId") or "")
         )
@@ -3356,8 +3420,62 @@ def handle_mcp_request(
     }
 
 
+class _FdBufferedStream:
+    """Explicit-buffer binary reader over a raw POSIX fd so select() never misses buffered bytes."""
+
+    mode = "rb"
+
+    def __init__(self, fd: int) -> None:
+        self._fd = fd
+        self._buf = bytearray()
+        self._eof = False
+
+    def fileno(self) -> int:
+        return self._fd
+
+    def has_buffered(self) -> bool:
+        return bool(self._buf)
+
+    def _fill(self) -> bool:
+        if self._eof:
+            return False
+        chunk = os.read(self._fd, 4096)
+        if not chunk:
+            self._eof = True
+            return False
+        self._buf.extend(chunk)
+        return True
+
+    def readline(self) -> bytes:
+        while True:
+            idx = self._buf.find(b"\n")
+            if idx != -1:
+                out = bytes(self._buf[: idx + 1])
+                del self._buf[: idx + 1]
+                return out
+            if not self._fill():
+                out = bytes(self._buf)
+                self._buf.clear()
+                return out
+
+    def read(self, n: int = -1) -> bytes:
+        if n == 0:
+            return b""
+        if n < 0:
+            while self._fill():
+                pass
+            out = bytes(self._buf)
+            self._buf.clear()
+            return out
+        while len(self._buf) < n and self._fill():
+            pass
+        out = bytes(self._buf[:n])
+        del self._buf[:n]
+        return out
+
+
 def _is_binary_stream(stream: Any) -> bool:
-    return isinstance(stream, (io.RawIOBase, io.BufferedIOBase)) or (
+    return isinstance(stream, (io.RawIOBase, io.BufferedIOBase, _FdBufferedStream)) or (
         "b" in str(getattr(stream, "mode", ""))
     )
 
@@ -3481,7 +3599,15 @@ def run_mcp_server(
     resource_poll_interval: float = 0.5,
 ) -> None:
     """Stdio üzerinden JSON-RPC 2.0 MCP sunucusunu çalıştırır."""
-    in_stream = stdin if stdin is not None else sys.stdin
+    raw_in_stream = stdin if stdin is not None else sys.stdin
+    fd_stream: _FdBufferedStream | None = None
+    try:
+        cand_fd = raw_in_stream.fileno()
+        if isinstance(cand_fd, int) and cand_fd >= 0:
+            fd_stream = _FdBufferedStream(cand_fd)
+    except Exception:
+        fd_stream = None
+    in_stream: Any = fd_stream if fd_stream is not None else raw_in_stream
     out_stream = stdout if stdout is not None else sys.stdout
     eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
     write_lock = threading.Lock()
@@ -3510,33 +3636,38 @@ def run_mcp_server(
         res_started = True
 
         def _resource_loop() -> None:
+            nonlocal res_started
             poll_s = max(0.05, float(resource_poll_interval))
-            while not stop_channel.wait(poll_s):
-                with sub_lock:
-                    items = list(subscribed_uris.items())
-                for uri, prev_digest in items:
-                    try:
-                        new_digest = _resource_snapshot_digest(
-                            uri, db_path=db_path, eff_root=eff_root
-                        )
-                    except Exception:
-                        continue
-                    if new_digest != prev_digest:
-                        with sub_lock:
-                            if uri not in subscribed_uris:
-                                continue
-                            subscribed_uris[uri] = new_digest
+            try:
+                while not stop_channel.wait(poll_s):
+                    with sub_lock:
+                        items = list(subscribed_uris.items())
+                    for uri, prev_digest in items:
                         try:
-                            _emit_raw(
-                                {
-                                    "jsonrpc": "2.0",
-                                    "method": "notifications/resources/updated",
-                                    "params": {"uri": uri},
-                                },
-                                current_mode,
+                            new_digest = _resource_snapshot_digest(
+                                uri, db_path=db_path, eff_root=eff_root
                             )
                         except Exception:
-                            return
+                            continue
+                        if new_digest != prev_digest:
+                            with sub_lock:
+                                if subscribed_uris.get(uri) != prev_digest:
+                                    continue
+                                subscribed_uris[uri] = new_digest
+                            try:
+                                _emit_raw(
+                                    {
+                                        "jsonrpc": "2.0",
+                                        "method": "notifications/resources/updated",
+                                        "params": {"uri": uri},
+                                    },
+                                    current_mode,
+                                )
+                            except Exception:
+                                return
+            finally:
+                with sub_lock:
+                    res_started = False
 
         res_thread = threading.Thread(target=_resource_loop, daemon=True)
         res_thread.start()
@@ -3544,8 +3675,14 @@ def run_mcp_server(
     def _on_subscribe(uri: str) -> None:
         digest = _resource_snapshot_digest(uri, db_path=db_path, eff_root=eff_root)
         with sub_lock:
+            if uri not in subscribed_uris and len(subscribed_uris) >= MAX_SUBSCRIBED_URIS:
+                raise ValueError(
+                    f"Maximum subscribed resources limit reached ({MAX_SUBSCRIBED_URIS})."
+                )
             subscribed_uris[uri] = digest
-        _start_resource_poller_if_needed()
+            need_start = not res_started
+        if need_start:
+            _start_resource_poller_if_needed()
 
     def _on_unsubscribe(uri: str) -> None:
         with sub_lock:
@@ -3643,7 +3780,10 @@ def run_mcp_server(
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             return {"action": "timeout", "yanit": ""}
-                        if raw_fd is not None:
+                        if raw_fd is not None and not (
+                            isinstance(in_stream, _FdBufferedStream)
+                            and in_stream.has_buffered()
+                        ):
                             try:
                                 rlist, _, _ = select.select(
                                     [raw_fd], [], [], min(0.5, remaining)
