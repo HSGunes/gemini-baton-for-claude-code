@@ -38,6 +38,7 @@ DEFAULT_CLAUDE_TIMEOUT = 120.0
 DEFAULT_MAX_DEPTH = 1
 MAX_MCP_CONTENT_LENGTH = 10_000_000
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
+_DB_INIT_LOCK = threading.Lock()
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
 
 
@@ -206,6 +207,22 @@ def _ensure_schema(
         raise
 
 
+def _enable_wal_safe(conn: sqlite3.Connection) -> None:
+    """Enable WAL mode with brief retry; tolerate transient lock if another opener owns setup."""
+    for attempt in range(5):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            return
+        except sqlite3.OperationalError as e:
+            msg = str(e).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < 4:
+                time.sleep(0.025 * (attempt + 1))
+                continue
+            if "locked" in msg or "busy" in msg:
+                return
+            raise
+
+
 @contextmanager
 def _db_conn(
     db_path: str, *, write: bool = False
@@ -220,10 +237,15 @@ def _db_conn(
     conn.row_factory = sqlite3.Row
     try:
         conn.execute("PRAGMA busy_timeout=10000")
-        conn.execute("PRAGMA journal_mode=WAL")
         st = os.stat(abs_db)
         db_key = (abs_db, st.st_ino)
-        _ensure_schema(conn, db_key, force=not existed or st.st_size == 0)
+        if not existed or st.st_size == 0 or db_key not in _INITIALIZED_DBS:
+            with _DB_INIT_LOCK:
+                st = os.stat(abs_db)
+                db_key = (abs_db, st.st_ino)
+                if st.st_size == 0 or db_key not in _INITIALIZED_DBS:
+                    _enable_wal_safe(conn)
+                    _ensure_schema(conn, db_key, force=True)
         if write:
             conn.execute("BEGIN IMMEDIATE")
         try:
@@ -250,9 +272,10 @@ def _connect(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(abs_db, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=10000")
-    conn.execute("PRAGMA journal_mode=WAL")
-    st = os.stat(abs_db)
-    _ensure_schema(conn, (abs_db, st.st_ino), force=True)
+    with _DB_INIT_LOCK:
+        _enable_wal_safe(conn)
+        st = os.stat(abs_db)
+        _ensure_schema(conn, (abs_db, st.st_ino), force=True)
     return conn
 
 
