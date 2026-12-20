@@ -27,11 +27,33 @@ RAPOR_KEYS = frozenset(
 RAPOR_JSON_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "ozet": {"type": "string"},
-        "degisen_dosyalar": {"type": "array", "items": {"type": "string"}},
-        "calistirilan_testler": {"type": "array", "items": {"type": "string"}},
-        "acik_konular": {"type": "array", "items": {"type": "string"}},
-        "basarili": {"type": "boolean"},
+        "ozet": {
+            "type": "string",
+            "description": "Concise summary of the completed work and key outcome.",
+        },
+        "degisen_dosyalar": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "List of created or modified file paths.",
+        },
+        "calistirilan_testler": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Executed commands/tests with brief results.",
+        },
+        "acik_konular": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Open issues, assumptions, blockers, or follow-ups.",
+        },
+        "basarili": {
+            "type": "boolean",
+            "description": "True if the task goal succeeded; false if blocked or failed.",
+        },
+        "tasarim_notlari": {
+            "type": "string",
+            "description": "Optional brief design notes or tradeoffs.",
+        },
     },
     "required": [
         "ozet",
@@ -103,6 +125,8 @@ def build_gemini_md(
     worktree_path: str | None = None,
     worktree_branch: str | None = None,
     extra_rules: str | None = None,
+    serbest_cikti: bool = False,
+    peer_context: str = "",
 ) -> str:
     """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
     rule_lines: list[str] = []
@@ -112,6 +136,7 @@ def build_gemini_md(
             if clean and clean not in rule_lines:
                 rule_lines.append(clean)
     extra_line = "".join(f"- {ln}\n" for ln in rule_lines)
+    peer_clean = (peer_context or "").strip()
 
     if mesajlar.get_lang() == "en":
         if yaz_list:
@@ -138,12 +163,20 @@ def build_gemini_md(
         )
 
         kopru_line = (
-            "- Peer bridge (MCP: baton_bridge): Check pano_oku/mesajlari_oku at start; "
-            "share interface/design updates via pano_yaz/mesaj_gonder; call claude_sor "
-            "instead of guessing on critical ambiguity.\n"
+            "- Peer bridge (MCP: baton_bridge): Use on demand—share contract/design updates "
+            "via pano_yaz/mesaj_gonder, inspect sibling tasks with gorev_durumu/gorev_diff, "
+            "and call claude_sor instead of guessing on critical ambiguity.\n"
             if kopru
             else ""
         )
+
+        json_line = (
+            ""
+            if serbest_cikti
+            else '- End with JSON: {"ozet":"...","degisen_dosyalar":[...],'
+            '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n'
+        )
+        peer_block = f"\n## Peer Context\n{peer_clean}\n" if peer_clean else ""
 
         return (
             "# Frame\n"
@@ -156,8 +189,8 @@ def build_gemini_md(
             "report it in acik_konular instead of hacking around it (basarili: false if blocked).\n"
             f"{kopru_line}"
             f"{extra_line}"
-            '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
-            '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
+            f"{json_line}"
+            f"{peer_block}\n"
             f"## Task\n{gorev_metni}\n"
         )
 
@@ -184,12 +217,20 @@ def build_gemini_md(
     )
 
     kopru_line = (
-        "- Ortak köprü (MCP: baton_bridge): Başlarken pano_oku/mesajlari_oku ile ortağın "
-        "notlarına bak; önemli tasarım/arayüz değişikliğinde pano_yaz/mesaj_gonder ile "
-        "haber ver; kritik belirsizlikte uydurmak yerine claude_sor ile danış.\n"
+        "- Ortak köprü (MCP: baton_bridge): İhtiyaç olduğunda kullan—önemli arayüz/tasarım "
+        "güncellemesinde pano_yaz/mesaj_gonder, kardeş görevler için gorev_durumu/gorev_diff, "
+        "kritik belirsizlikte uydurmak yerine claude_sor çağır.\n"
         if kopru
         else ""
     )
+
+    json_line = (
+        ""
+        if serbest_cikti
+        else '- Yanıt sonunda JSON: {"ozet":"...","degisen_dosyalar":[...],'
+        '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n'
+    )
+    peer_block = f"\n## Ortak Bağlam\n{peer_clean}\n" if peer_clean else ""
 
     return (
         "# Çerçeve\n"
@@ -202,10 +243,41 @@ def build_gemini_md(
         "uydurma yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
         f"{kopru_line}"
         f"{extra_line}"
-        '- Yanıt sonunda ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
-        '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
+        f"{json_line}"
+        f"{peer_block}\n"
         f"## Görev\n{gorev_metni}\n"
     )
+
+
+def _paths_match(existing: str, candidate: str) -> bool:
+    if existing == candidate:
+        return True
+    e_norm = existing.replace("\\", "/").lstrip("./")
+    c_norm = candidate.replace("\\", "/").lstrip("./")
+    if e_norm == c_norm:
+        return True
+    try:
+        if os.path.realpath(existing) == os.path.realpath(candidate):
+            return True
+    except OSError:
+        pass
+    if e_norm and c_norm:
+        if c_norm.endswith("/" + e_norm) or e_norm.endswith("/" + c_norm):
+            return True
+    return False
+
+
+def _merge_observed_files(
+    reported: list[str], observed: list[str]
+) -> list[str]:
+    merged = list(reported)
+    for obs in observed:
+        if not obs:
+            continue
+        if any(_paths_match(str(r), obs) for r in merged):
+            continue
+        merged.append(obs)
+    return merged
 
 
 def extract_rapor(
@@ -213,6 +285,7 @@ def extract_rapor(
     yazilan_dosyalar: list[str],
     calistirilan_komutlar: list[str],
     structured_output: dict[str, Any] | None = None,
+    reconcile_observed: bool = False,
 ) -> dict[str, Any]:
     """
     Yanıttaki JSON bloğunu veya yapısal çıktıyı ayrıştırarak rapor sözlüğü üretir.
@@ -274,7 +347,18 @@ def extract_rapor(
 
         degisen_val = parsed.get("degisen_dosyalar")
         if degisen_val is None:
-            degisen_val = parsed.get("changed_files", list(yazilan_dosyalar))
+            degisen_val = parsed.get("changed_files")
+        if degisen_val is None or (
+            isinstance(degisen_val, list)
+            and len(degisen_val) == 0
+            and yazilan_dosyalar
+        ):
+            degisen_val = list(yazilan_dosyalar)
+        elif reconcile_observed and isinstance(degisen_val, list) and yazilan_dosyalar:
+            degisen_val = _merge_observed_files(
+                [str(x) for x in degisen_val],
+                [str(x) for x in yazilan_dosyalar],
+            )
 
         testler_val = parsed.get("calistirilan_testler")
         if testler_val is None:
@@ -292,13 +376,17 @@ def extract_rapor(
         if basarili_val is None and "basarili" not in parsed:
             basarili_val = True
 
-        return {
+        result_dict: dict[str, Any] = {
             "ozet": ozet_val,
             "degisen_dosyalar": degisen_val,
             "calistirilan_testler": testler_val,
             "acik_konular": acik_val,
             "basarili": basarili_val,
         }
+        tasarim_val = parsed.get("tasarim_notlari")
+        if isinstance(tasarim_val, str) and tasarim_val.strip():
+            result_dict["tasarim_notlari"] = tasarim_val.strip()
+        return result_dict
 
     return {
         "ozet": response_text.strip()[:300] if response_text else "",

@@ -462,7 +462,16 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             script_path,
             etiket,
             state_root,
+            proje=git_repo_root or "",
         )
+        peer_ctx = _build_peer_context_snapshot(
+            state_root,
+            baton_kopru.get_kopru_db_path(state_root),
+            etiket,
+            proje=git_repo_root or "",
+        )
+    else:
+        peer_ctx = ""
 
     gemini_content = rapor.build_gemini_md(
         effective_yaz_list,
@@ -472,6 +481,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         worktree_path=wt_path,
         worktree_branch=wt_branch,
         extra_rules=cfg_extra_rules,
+        serbest_cikti=serbest_cikti,
+        peer_context=peer_ctx,
     )
     gemini_path = os.path.join(task_dir, "GEMINI.md")
     with open(gemini_path, "w", encoding="utf-8") as gf:
@@ -1107,6 +1118,78 @@ def cmd_bekle(args: argparse.Namespace) -> None:
     sys.exit(code)
 
 
+def _build_peer_context_snapshot(
+    state_root: str,
+    db_path: str,
+    etiket: str,
+    *,
+    proje: str = "",
+    limit_chars: int = 1500,
+) -> str:
+    """Aktif kardeş görevler, proje kapsamlı pano ve okunmamış mesajlardan kısa bir ön bağlam üretir."""
+    lines: list[str] = []
+    if os.path.isdir(state_root):
+        siblings: list[str] = []
+        for name in sorted(os.listdir(state_root)):
+            if name == etiket:
+                continue
+            tdir = os.path.join(state_root, name)
+            if not os.path.isdir(tdir):
+                continue
+            meta = ortam.load_meta(tdir)
+            if (
+                not meta
+                or meta.get("durum") != "calisiyor"
+                or not ortam.gorev_canli(meta)
+            ):
+                continue
+            yaz_scope = (
+                ", ".join(str(p) for p in (meta.get("yaz") or [])) or "read-only"
+            )
+            siblings.append(f"  - {name}: {yaz_scope}")
+        if siblings:
+            lines.append(
+                "Active sibling tasks:"
+                if mesajlar.get_lang() == "en"
+                else "Aktif kardeş görevler:"
+            )
+            lines.extend(siblings[:6])
+
+    board_entries = baton_kopru.pano_oku(db_path, proje=proje)[:10]
+    if board_entries:
+        lines.append(
+            "Shared board:" if mesajlar.get_lang() == "en" else "Ortak pano:"
+        )
+        for entry in board_entries:
+            val = str(entry.get("deger") or "").replace("\n", " ")[:120]
+            lines.append(f"  - {entry['anahtar']}: {val}")
+
+    unread = baton_kopru.mesajlari_oku(
+        db_path,
+        alici=["gemini", f"gemini:{etiket}"],
+        sadece_okunmamis=True,
+        limit=5,
+        okundu_isaretle=False,
+        okuyucu=f"gemini:{etiket}",
+    )
+    if unread:
+        lines.append(
+            "Unread messages:"
+            if mesajlar.get_lang() == "en"
+            else "Okunmamış mesajlar:"
+        )
+        for msg in unread:
+            body = str(msg.get("icerik") or "").replace("\n", " ")[:160]
+            lines.append(f"  - {msg['gonderen']}: {body}")
+
+    if not lines:
+        return ""
+    text = "\n".join(lines)
+    if len(text) > limit_chars:
+        text = text[: max(100, limit_chars - 3)].rstrip() + "..."
+    return text
+
+
 def _print_report_error_details(
     task_dir: str, meta: dict[str, Any] | None
 ) -> None:
@@ -1186,6 +1269,52 @@ def cmd_rapor(args: argparse.Namespace) -> None:
         _print_report_error_details(task_dir, meta)
         return
 
+    if (
+        meta
+        and meta.get("serbest_cikti")
+        and rapor_data.get("basarili") is None
+    ):
+        yanit_path = os.path.join(task_dir, "yanit.md")
+        free_text = ""
+        if os.path.isfile(yanit_path):
+            with open(yanit_path, "r", encoding="utf-8") as f:
+                free_text = f.read().strip()
+        print(mesajlar.tr("report_title", etiket=etiket))
+        if meta.get("worktree_path"):
+            print(
+                mesajlar.tr(
+                    "report_worktree",
+                    path=meta["worktree_path"],
+                    branch=meta.get("worktree_branch") or "-",
+                )
+            )
+        print()
+        print(free_text or str(rapor_data.get("ozet", "-")))
+        degisen = rapor_data.get("degisen_dosyalar", [])
+        if degisen:
+            print(mesajlar.tr("report_changed_files"))
+            for d in degisen:
+                print(f"  - {d}")
+        reddedilen = rapor_data.get("reddedilen_eylemler") or meta.get(
+            "reddedilen_eylemler"
+        )
+        if reddedilen:
+            print(mesajlar.tr("report_denied_actions"))
+            for act in reddedilen:
+                print(f"  - {act}")
+        if kopru_sorulari:
+            print(mesajlar.tr("report_bridge_questions"))
+            for q in kopru_sorulari:
+                yanit_txt = f" -> {q['yanit']}" if q.get("yanit") else ""
+                print(f"  - [{q['durum']}] {q['id']}: {q['soru']}{yanit_txt}")
+        if kopru_mesajlari:
+            print(mesajlar.tr("report_bridge_messages"))
+            for m in kopru_mesajlari:
+                konu_ek = f" [{m['konu']}]" if m.get("konu") else ""
+                print(f"  - {m['gonderen']} -> {m['alici']}{konu_ek}: {m['icerik']}")
+        _print_report_error_details(task_dir, meta)
+        return
+
     basarili_val = rapor_data.get("basarili")
     if basarili_val is True:
         basarili_str = mesajlar.tr("yes")
@@ -1229,6 +1358,11 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             print(f"  - {a}")
     else:
         print(mesajlar.tr("none_item"))
+
+    tasarim = str(rapor_data.get("tasarim_notlari") or "").strip()
+    if tasarim:
+        print(mesajlar.tr("report_design_notes"))
+        print(f"  {tasarim}")
 
     reddedilen = rapor_data.get("reddedilen_eylemler")
     if not reddedilen and isinstance(meta, dict):
@@ -1627,12 +1761,17 @@ def cmd_temizle(args: argparse.Namespace) -> None:
     print(mesajlar.tr("tasks_cleaned", cleaned=cleaned))
     kopru_db = baton_kopru.get_kopru_db_path(state_root)
     db_cleaned = baton_kopru.kopru_temizle(kopru_db, gun=gun)
-    if db_cleaned["mesaj"] or db_cleaned["soru"]:
+    if (
+        db_cleaned["mesaj"]
+        or db_cleaned["soru"]
+        or db_cleaned.get("pano", 0)
+    ):
         print(
             mesajlar.tr(
                 "bridge_cleaned",
                 mesaj=db_cleaned["mesaj"],
                 soru=db_cleaned["soru"],
+                pano=db_cleaned.get("pano", 0),
             )
         )
 
@@ -1878,7 +2017,7 @@ def cmd_mesaj(args: argparse.Namespace) -> None:
 
 
 def cmd_pano(args: argparse.Namespace) -> None:
-    """Ortak koordinasyon panosu (yaz / oku)."""
+    """Ortak koordinasyon panosu (yaz / oku / sil)."""
     state_root = ortam.get_state_root()
     db_path = baton_kopru.get_kopru_db_path(state_root)
     sub = args.pano_command
@@ -1889,6 +2028,7 @@ def cmd_pano(args: argparse.Namespace) -> None:
                 anahtar=args.anahtar,
                 deger=args.deger,
                 yazar=getattr(args, "yazar", "") or "claude",
+                proje=getattr(args, "proje", "") or "",
             )
         except ValueError as e:
             print(str(e), file=sys.stderr)
@@ -1896,7 +2036,9 @@ def cmd_pano(args: argparse.Namespace) -> None:
         print(mesajlar.tr("board_written", anahtar=res["anahtar"]))
     elif sub in ("oku", "get"):
         items = baton_kopru.pano_oku(
-            db_path, anahtar=getattr(args, "anahtar", "") or ""
+            db_path,
+            anahtar=getattr(args, "anahtar", "") or "",
+            proje=getattr(args, "proje", "") or "",
         )
         if getattr(args, "json", False):
             print(json.dumps(items, indent=2, ensure_ascii=False))
@@ -1905,9 +2047,28 @@ def cmd_pano(args: argparse.Namespace) -> None:
             print(mesajlar.tr("board_empty"))
             return
         for it in items:
-            print(
-                f"{it['anahtar']} ({it['yazar']}, {it['guncelleme']}): {it['deger']}"
+            proje_ek = (
+                f" [{os.path.basename(it['proje'].rstrip('/')) or it['proje']}]"
+                if it.get("proje")
+                else ""
             )
+            print(
+                f"{it['anahtar']}{proje_ek} ({it['yazar']}, {it['guncelleme']}): {it['deger']}"
+            )
+    elif sub in ("sil", "del", "rm", "delete"):
+        try:
+            res = baton_kopru.pano_sil(db_path, anahtar=args.anahtar)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+        if res["silindi"]:
+            print(mesajlar.tr("board_deleted", anahtar=res["anahtar"]))
+        else:
+            print(
+                mesajlar.tr("board_not_found", anahtar=res["anahtar"]),
+                file=sys.stderr,
+            )
+            sys.exit(1)
 
 
 def cmd_claude(args: argparse.Namespace) -> None:
@@ -2461,6 +2622,13 @@ def main() -> None:
     p_pano_yaz.add_argument("anahtar")
     p_pano_yaz.add_argument("deger")
     p_pano_yaz.add_argument("--yazar", "--author", dest="yazar", default="claude")
+    p_pano_yaz.add_argument(
+        "--proje",
+        "--project",
+        dest="proje",
+        default="",
+        help=mesajlar.tr("help_arg_pano_proje"),
+    )
 
     p_pano_oku = pano_sub.add_parser(
         "oku",
@@ -2470,8 +2638,23 @@ def main() -> None:
     )
     p_pano_oku.add_argument("anahtar", nargs="?", default="")
     p_pano_oku.add_argument(
+        "--proje",
+        "--project",
+        dest="proje",
+        default="",
+        help=mesajlar.tr("help_arg_pano_proje"),
+    )
+    p_pano_oku.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
+
+    p_pano_sil = pano_sub.add_parser(
+        "sil",
+        aliases=["del", "rm", "delete"],
+        help=mesajlar.tr("help_cmd_pano_sil"),
+        description=mesajlar.tr("help_cmd_pano_sil"),
+    )
+    p_pano_sil.add_argument("anahtar")
 
     # 15. claude (ters yön salt-okunur danışmanlık)
     p_claude = subparsers.add_parser(

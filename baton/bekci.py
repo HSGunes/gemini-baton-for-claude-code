@@ -611,6 +611,7 @@ def run_bekci(etiket: str) -> None:
         yazilan_dosyalar,
         calistirilan_komutlar,
         structured_output=structured_output,
+        reconcile_observed=True,
     )
     if reddedilen_eylemler:
         parsed_rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)

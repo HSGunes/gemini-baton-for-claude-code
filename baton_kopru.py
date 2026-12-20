@@ -21,8 +21,10 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Iterator
+from urllib.parse import unquote
 import uuid
 
 DEFAULT_MAX_SORU = 8
@@ -39,6 +41,10 @@ def _now_iso() -> str:
 
 def get_lang() -> str:
     return "en" if os.environ.get("AJAN_DIL", "").strip().lower() == "en" else "tr"
+
+
+def _t(tr_text: str, en_text: str) -> str:
+    return en_text if get_lang() == "en" else tr_text
 
 
 def get_depth() -> int:
@@ -134,7 +140,8 @@ CREATE TABLE IF NOT EXISTS pano (
     anahtar TEXT PRIMARY KEY,
     deger TEXT NOT NULL,
     yazar TEXT NOT NULL,
-    guncelleme TEXT NOT NULL
+    guncelleme TEXT NOT NULL,
+    proje TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -150,6 +157,16 @@ def _ensure_schema(
             clean = stmt.strip()
             if clean:
                 conn.execute(clean)
+        cols = {
+            str(r[1]) for r in conn.execute("PRAGMA table_info(pano)").fetchall()
+        }
+        if "proje" not in cols:
+            conn.execute(
+                "ALTER TABLE pano ADD COLUMN proje TEXT NOT NULL DEFAULT ''"
+            )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pano_proje ON pano (proje, anahtar)"
+        )
         conn.execute("COMMIT")
         _INITIALIZED_DBS.add(db_key)
     except Exception:
@@ -236,6 +253,7 @@ def mesaj_gonder(
     icerik: str,
     kanal: str = "genel",
     konu: str = "",
+    okundu: bool = False,
 ) -> dict[str, Any]:
     """Ortak mesaj otobüsüne yeni mesaj yazar."""
     zaman = _now_iso()
@@ -244,14 +262,15 @@ def mesaj_gonder(
     alici_val = (alici or "hepsi").strip() or "hepsi"
     konu_val = (konu or "").strip()
     icerik_val = str(icerik)
+    okundu_int = 1 if okundu else 0
 
     with _db_conn(db_path, write=True) as conn:
         cur = conn.execute(
             """
             INSERT INTO mesajlar (kanal, gonderen, alici, konu, icerik, okundu, zaman)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
-            (kanal_val, gonderen_val, alici_val, konu_val, icerik_val, zaman),
+            (kanal_val, gonderen_val, alici_val, konu_val, icerik_val, okundu_int, zaman),
         )
         msg_id = int(cur.lastrowid or 0)
 
@@ -262,7 +281,7 @@ def mesaj_gonder(
         "alici": alici_val,
         "konu": konu_val,
         "icerik": icerik_val,
-        "okundu": False,
+        "okundu": bool(okundu),
         "zaman": zaman,
     }
 
@@ -364,47 +383,76 @@ def mesajlari_oku(
 
 
 def pano_yaz(
-    db_path: str, anahtar: str, deger: str, yazar: str = "bilinmiyor"
+    db_path: str,
+    anahtar: str,
+    deger: str,
+    yazar: str = "bilinmiyor",
+    proje: str = "",
 ) -> dict[str, Any]:
     """Ortak koordinasyon panosuna anahtar/değer yazar veya günceller."""
     key = anahtar.strip()
     if not key:
-        raise ValueError("Anahtar boş olamaz.")
+        raise ValueError(_t("Anahtar boş olamaz.", "Key cannot be empty."))
     zaman = _now_iso()
     yazar_val = (yazar or "bilinmiyor").strip() or "bilinmiyor"
+    proje_val = (proje or "").strip()
     with _db_conn(db_path, write=True) as conn:
         conn.execute(
             """
-            INSERT INTO pano (anahtar, deger, yazar, guncelleme)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO pano (anahtar, deger, yazar, guncelleme, proje)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(anahtar) DO UPDATE SET
                 deger = excluded.deger,
                 yazar = excluded.yazar,
-                guncelleme = excluded.guncelleme
+                guncelleme = excluded.guncelleme,
+                proje = CASE WHEN excluded.proje != '' THEN excluded.proje ELSE pano.proje END
             """,
-            (key, str(deger), yazar_val, zaman),
+            (key, str(deger), yazar_val, zaman, proje_val),
         )
+        row = conn.execute(
+            "SELECT proje FROM pano WHERE anahtar = ?",
+            (key,),
+        ).fetchone()
+        saved_proje = str(row["proje"] or "") if row else proje_val
     return {
         "anahtar": key,
         "deger": str(deger),
         "yazar": yazar_val,
         "guncelleme": zaman,
+        "proje": saved_proje,
     }
 
 
-def pano_oku(db_path: str, anahtar: str = "") -> list[dict[str, Any]]:
+def pano_oku(
+    db_path: str, anahtar: str = "", proje: str = ""
+) -> list[dict[str, Any]]:
     """Ortak panodan tek bir anahtarı veya tüm kayıtları okur."""
     if not os.path.isfile(db_path):
         return []
+    key = (anahtar or "").strip()
+    proje_val = (proje or "").strip()
     with _db_conn(db_path) as conn:
-        if anahtar and anahtar.strip():
+        if key:
+            if proje_val:
+                rows = conn.execute(
+                    "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
+                    "WHERE anahtar = ? AND (proje = ? OR proje = '')",
+                    (key, proje_val),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano WHERE anahtar = ?",
+                    (key,),
+                ).fetchall()
+        elif proje_val:
             rows = conn.execute(
-                "SELECT anahtar, deger, yazar, guncelleme FROM pano WHERE anahtar = ?",
-                (anahtar.strip(),),
+                "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
+                "WHERE proje IN (?, '') ORDER BY anahtar ASC",
+                (proje_val,),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT anahtar, deger, yazar, guncelleme FROM pano ORDER BY anahtar ASC"
+                "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano ORDER BY anahtar ASC"
             ).fetchall()
     return [
         {
@@ -412,9 +460,22 @@ def pano_oku(db_path: str, anahtar: str = "") -> list[dict[str, Any]]:
             "deger": str(r["deger"]),
             "yazar": str(r["yazar"]),
             "guncelleme": str(r["guncelleme"]),
+            "proje": str(r["proje"] or ""),
         }
         for r in rows
     ]
+
+
+def pano_sil(db_path: str, anahtar: str) -> dict[str, Any]:
+    """Ortak panodan belirtilen anahtarı siler."""
+    key = (anahtar or "").strip()
+    if not key:
+        raise ValueError(_t("Anahtar boş olamaz.", "Key cannot be empty."))
+    if not os.path.isfile(db_path):
+        return {"anahtar": key, "silindi": False}
+    with _db_conn(db_path, write=True) as conn:
+        cur = conn.execute("DELETE FROM pano WHERE anahtar = ?", (key,))
+        return {"anahtar": key, "silindi": int(cur.rowcount or 0) > 0}
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +606,8 @@ def soru_bekle(
     soru_id: str,
     zaman_asimi: float | None = None,
     poll_interval: float = 0.25,
+    progress_cb: Any = None,
+    progress_interval: float = 5.0,
 ) -> dict[str, Any]:
     """Açılmış bir sorunun yanıtlanmasını bekler; zaman aşımında durum='zaman_asimi'."""
     timeout = (
@@ -553,6 +616,9 @@ def soru_bekle(
         else get_default_soru_timeout()
     )
     deadline = time.time() + timeout
+    t0 = time.monotonic()
+    last_prog = t0
+    prog_step = max(0.05, float(progress_interval))
     while True:
         with _db_conn(db_path) as conn:
             row = conn.execute(
@@ -581,6 +647,21 @@ def soru_bekle(
                 return _row_to_soru(row_after)
             return {"id": soru_id, "durum": "zaman_asimi", "yanit": None}
 
+        now_mono = time.monotonic()
+        if callable(progress_cb) and (now_mono - last_prog) >= prog_step:
+            last_prog = now_mono
+            try:
+                progress_cb(
+                    round(now_mono - t0, 2),
+                    float(timeout),
+                    _t(
+                        "Koordinatör yanıtı bekleniyor...",
+                        "Waiting for coordinator answer...",
+                    ),
+                )
+            except Exception:
+                pass
+
         time.sleep(min(poll_interval, max(0.05, deadline - time.time())))
 
 
@@ -593,6 +674,8 @@ def soru_ac_ve_bekle(
     gonderen: str = "gemini",
     max_soru: int | None = None,
     poll_interval: float = 0.25,
+    progress_cb: Any = None,
+    progress_interval: float = 5.0,
 ) -> dict[str, Any]:
     """Soru açar ve koordinatör yanıtı gelene (veya zaman aşımına) kadar bekler."""
     acilan = soru_ac(
@@ -610,6 +693,8 @@ def soru_ac_ve_bekle(
         soru_id=acilan["id"],
         zaman_asimi=zaman_asimi,
         poll_interval=poll_interval,
+        progress_cb=progress_cb,
+        progress_interval=progress_interval,
     )
     if sonuc.get("durum") == "zaman_asimi":
         sonuc["mesaj"] = (
@@ -724,13 +809,19 @@ def sorulari_iptal_et(db_path: str, etiket: str) -> int:
         return int(cur.rowcount or 0)
 
 
-def kopru_temizle(db_path: str, gun: int = 7) -> dict[str, int]:
-    """Belirtilen günden eski okunmuş mesajları ve kapanmış soruları siler."""
+def kopru_temizle(
+    db_path: str, gun: int = 7, pano_gun: int | None = None
+) -> dict[str, int]:
+    """Belirtilen günden eski okunmuş mesajları, kapanmış soruları ve pano kayıtlarını siler."""
     if not os.path.isfile(db_path):
-        return {"mesaj": 0, "soru": 0}
+        return {"mesaj": 0, "soru": 0, "pano": 0}
     cutoff_iso = (datetime.now() - timedelta(days=max(0, int(gun)))).isoformat(
         timespec="seconds"
     )
+    eff_pano_gun = gun if pano_gun is None else pano_gun
+    pano_cutoff_iso = (
+        datetime.now() - timedelta(days=max(0, int(eff_pano_gun)))
+    ).isoformat(timespec="seconds")
     with _db_conn(db_path, write=True) as conn:
         cur_m = conn.execute(
             "DELETE FROM mesajlar WHERE okundu = 1 AND zaman < ?",
@@ -743,9 +834,14 @@ def kopru_temizle(db_path: str, gun: int = 7) -> dict[str, int]:
             "DELETE FROM sorular WHERE durum != 'bekliyor' AND sorulma_zamani < ?",
             (cutoff_iso,),
         )
+        cur_p = conn.execute(
+            "DELETE FROM pano WHERE guncelleme < ?",
+            (pano_cutoff_iso,),
+        )
         return {
             "mesaj": int(cur_m.rowcount or 0),
             "soru": int(cur_s.rowcount or 0),
+            "pano": int(cur_p.rowcount or 0),
         }
 
 
@@ -851,6 +947,25 @@ def get_claude_binary() -> str:
     return os.environ.get("AJAN_CLAUDE", "claude")
 
 
+def _infer_cwd_from_files(cleaned_files: list[str]) -> str:
+    """Dosya listesinden Read/Grep/Glob araçları için uygun ortak çalışma dizinini çıkarır."""
+    parents: list[str] = []
+    for raw in cleaned_files:
+        cand = os.path.abspath(os.path.expanduser(raw))
+        if os.path.isdir(cand):
+            parents.append(cand)
+        elif os.path.exists(cand):
+            parents.append(os.path.dirname(cand) or os.getcwd())
+    if parents:
+        try:
+            common = os.path.commonpath(parents)
+            if os.path.isdir(common):
+                return common
+        except ValueError:
+            pass
+    return os.getcwd()
+
+
 def claude_danis_calistir(
     soru: str,
     baglam: str = "",
@@ -861,6 +976,8 @@ def claude_danis_calistir(
     dosyalar: list[str] | None = None,
     zaman_asimi: float = DEFAULT_CLAUDE_TIMEOUT,
     db_path: str | None = None,
+    progress_cb: Any = None,
+    progress_interval: float = 2.0,
 ) -> dict[str, Any]:
     """
     Başsız Claude Code (`claude -p`) ile salt-okunur (`--permission-mode plan`)
@@ -887,6 +1004,10 @@ def claude_danis_calistir(
         )
         return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
 
+    cleaned_files = [
+        str(d).strip() for d in (dosyalar or []) if str(d).strip()
+    ]
+
     cwd: str | None = None
     if calisma_dizini and calisma_dizini.strip():
         cand = os.path.abspath(os.path.expanduser(calisma_dizini.strip()))
@@ -898,6 +1019,8 @@ def claude_danis_calistir(
             )
             return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
         cwd = cand
+    elif cleaned_files:
+        cwd = _infer_cwd_from_files(cleaned_files)
 
     chosen_model = (
         model.strip()
@@ -911,21 +1034,21 @@ def claude_danis_calistir(
     )
 
     prompt_parts = [
-        "Peer engineering consultation via the user's local baton bridge (read-only mode). "
-        "Please provide a concise, direct, evidence-based technical answer."
-        if get_lang() == "en"
-        else "Kullanıcının yerel baton köprüsü üzerinden paralel çalışan mühendislik ortağından "
-        "(Gemini) salt-okunur teknik danışma. Kısa, doğrudan ve kanıta dayalı yanıt ver."
-    ]
-    cleaned_files = [
-        str(d).strip() for d in (dosyalar or []) if str(d).strip()
+        _t(
+            "Kullanıcının yerel baton köprüsü üzerinden paralel çalışan mühendislik ortağından "
+            "(Gemini) salt-okunur teknik danışma. Kısa, doğrudan ve kanıta dayalı yanıt ver.",
+            "Peer engineering consultation via the user's local baton bridge (read-only mode). "
+            "Please provide a concise, direct, evidence-based technical answer.",
+        )
     ]
     if cleaned_files:
-        label = "Related files" if get_lang() == "en" else "İlgili dosyalar"
+        label = _t("İlgili dosyalar", "Related files")
         prompt_parts.append(f"{label}: {', '.join(cleaned_files)}")
     if baglam and baglam.strip():
-        prompt_parts.append(f"Bağlam:\n{baglam.strip()}")
-    prompt_parts.append(f"Soru:\n{soru.strip()}")
+        ctx_label = _t("Bağlam", "Context")
+        prompt_parts.append(f"{ctx_label}:\n{baglam.strip()}")
+    q_label = _t("Soru", "Question")
+    prompt_parts.append(f"{q_label}:\n{soru.strip()}")
     full_prompt = "\n\n".join(prompt_parts)
 
     cmd = [
@@ -949,18 +1072,84 @@ def claude_danis_calistir(
 
     child_env = dict(os.environ)
     child_env["BATON_DEPTH"] = str(depth + 1)
+    eff_timeout = max(5.0, float(zaman_asimi))
+    t0 = time.monotonic()
+
+    returncode = 0
+    stdout_text = ""
+    stderr_text = ""
 
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=cwd,
-            env=child_env,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max(5.0, float(zaman_asimi)),
-        )
+        if callable(progress_cb):
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                env=child_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            comm_result: dict[str, str] = {"out": "", "err": ""}
+            done_evt = threading.Event()
+
+            def _reader() -> None:
+                try:
+                    out, err = proc.communicate()
+                    comm_result["out"] = out or ""
+                    comm_result["err"] = err or ""
+                finally:
+                    done_evt.set()
+
+            reader_thread = threading.Thread(target=_reader, daemon=True)
+            reader_thread.start()
+            deadline = t0 + eff_timeout
+            prog_step = max(0.05, float(progress_interval))
+            timed_out = False
+            while not done_evt.is_set():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    timed_out = True
+                    try:
+                        proc.kill()
+                    except OSError:
+                        pass
+                    reader_thread.join(timeout=2.0)
+                    break
+                if done_evt.wait(min(prog_step, remaining)):
+                    break
+                try:
+                    progress_cb(
+                        round(time.monotonic() - t0, 2),
+                        eff_timeout,
+                        _t(
+                            "Claude danışmanlığı bekleniyor...",
+                            "Waiting for Claude consultation...",
+                        ),
+                    )
+                except Exception:
+                    pass
+            if timed_out:
+                raise subprocess.TimeoutExpired(cmd, eff_timeout)
+            reader_thread.join(timeout=2.0)
+            returncode = proc.returncode if proc.returncode is not None else 1
+            stdout_text = comm_result["out"]
+            stderr_text = comm_result["err"]
+        else:
+            run_proc = subprocess.run(
+                cmd,
+                cwd=cwd,
+                env=child_env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=eff_timeout,
+            )
+            returncode = run_proc.returncode
+            stdout_text = run_proc.stdout or ""
+            stderr_text = run_proc.stderr or ""
     except subprocess.TimeoutExpired:
         err = (
             f"Claude advisory call timed out ({zaman_asimi}s)."
@@ -971,7 +1160,7 @@ def claude_danis_calistir(
     except OSError as e:
         return {"basarili": False, "yanit": "", "hata": str(e), "oturum_id": None}
 
-    raw_out = (proc.stdout or "").strip()
+    raw_out = stdout_text.strip()
     parsed: dict[str, Any] | None = None
     if raw_out:
         try:
@@ -981,17 +1170,27 @@ def claude_danis_calistir(
         except ValueError:
             parsed = None
 
-    if proc.returncode != 0 or (parsed and parsed.get("is_error")):
+    elapsed_ms = round((time.monotonic() - t0) * 1000)
+    cost_usd = parsed.get("total_cost_usd") if parsed else None
+    duration_ms = (
+        parsed.get("duration_ms")
+        if (parsed and parsed.get("duration_ms") is not None)
+        else elapsed_ms
+    )
+
+    if returncode != 0 or (parsed and parsed.get("is_error")):
         err_detail = (
             str(parsed.get("result") or "")
             if parsed
-            else (proc.stderr or raw_out or f"exit code {proc.returncode}").strip()
+            else (stderr_text or raw_out or f"exit code {returncode}").strip()
         )
         return {
             "basarili": False,
             "yanit": "",
             "hata": err_detail[:600],
             "oturum_id": parsed.get("session_id") if parsed else None,
+            "cost_usd": cost_usd,
+            "duration_ms": duration_ms,
         }
 
     answer = (
@@ -1010,6 +1209,7 @@ def claude_danis_calistir(
                 konu="claude_danis",
                 icerik=soru.strip(),
                 kanal="claude-danis",
+                okundu=True,
             )
             mesaj_gonder(
                 db_path,
@@ -1018,6 +1218,7 @@ def claude_danis_calistir(
                 konu="claude_danis_yanit",
                 icerik=answer,
                 kanal="claude-danis",
+                okundu=True,
             )
         except Exception:
             pass
@@ -1028,6 +1229,8 @@ def claude_danis_calistir(
         "hata": None,
         "oturum_id": session_id,
         "model": chosen_model,
+        "cost_usd": cost_usd,
+        "duration_ms": duration_ms,
     }
 
 
@@ -1039,6 +1242,8 @@ def write_agy_bridge_plugin(
     script_path: str,
     etiket: str,
     state_root: str,
+    *,
+    proje: str = "",
 ) -> str:
     """
     Görev çalışma dizininde (`calisma/.agents/plugins/baton/`) görev-kapsamlı
@@ -1060,6 +1265,8 @@ def write_agy_bridge_plugin(
         "BATON_DEPTH": str(get_depth() + 1),
         "BATON_CANLI_KOORDINATOR": "1",
     }
+    if proje and proje.strip():
+        env_map["BATON_PROJE"] = proje.strip()
     for pass_var in (
         "AJAN_KOPRU_DB",
         "BATON_MAX_SORU",
@@ -1093,42 +1300,177 @@ def write_agy_bridge_plugin(
 
 
 # ---------------------------------------------------------------------------
+# Salt-okunur diff / denetim yardımcıları (tembel baton import)
+# ---------------------------------------------------------------------------
+def _load_task_meta(state_root: str, etiket: str) -> tuple[str, dict[str, Any]] | None:
+    et = (etiket or "").strip()
+    tdir = _is_safe_child_dir(state_root, et)
+    if tdir is None or not os.path.isdir(tdir):
+        return None
+    meta_path = os.path.join(tdir, "meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            return None
+        return tdir, loaded
+    except Exception:
+        return None
+
+
+def gorev_diff_oku(
+    state_root: str,
+    etiket: str,
+    *,
+    stat_only: bool = True,
+    maks_karakter: int = 12000,
+) -> dict[str, Any] | None:
+    """Belirli bir görevin git diff çıktısını salt-okunur ve boyut-sınırlı döner."""
+    et = (etiket or "").strip()
+    loaded = _load_task_meta(state_root, et)
+    if loaded is None:
+        return None
+    tdir, meta = loaded
+    from baton import worktree as _wt
+
+    res = _wt.collect_task_diff(meta, tdir, stat_only=stat_only)
+    if res.get("error"):
+        return {
+            "etiket": et,
+            "hata": _t(
+                f"'{et}' görevi bir git deposuna bağlı değil.",
+                f"Task '{et}' is not linked to a git repository.",
+            ),
+        }
+    cap = max(500, min(100_000, int(maks_karakter)))
+    raw_diff = "" if stat_only else str(res.get("diff") or "")
+    kirpildi = len(raw_diff) > cap
+    diff_text = raw_diff[:cap] if kirpildi else raw_diff
+    files_list = list(res.get("files") or [])
+    untracked_list = list(res.get("untracked") or [])
+    untracked_set = set(untracked_list)
+    tracked_list = [f for f in files_list if f not in untracked_set]
+    return {
+        "etiket": et,
+        "is_worktree": bool(res.get("is_worktree")),
+        "has_changes": bool(res.get("has_changes")),
+        "files": files_list,
+        "tracked_files": tracked_list,
+        "untracked_files": untracked_list,
+        "stat": str(res.get("stat") or ""),
+        "diff": diff_text,
+        "kirpildi": kirpildi,
+    }
+
+
+def gorev_denetle_oku(state_root: str, etiket: str) -> dict[str, Any] | None:
+    """Belirli bir görevin diff'ini pasif statik denetleyici ile inceler."""
+    et = (etiket or "").strip()
+    loaded = _load_task_meta(state_root, et)
+    if loaded is None:
+        return None
+    tdir, meta = loaded
+    from baton import denetle as _denetle
+    from baton import worktree as _wt
+
+    diff_res = _wt.collect_task_diff(meta, tdir, stat_only=False)
+    if diff_res.get("error"):
+        return {
+            "etiket": et,
+            "hata": _t(
+                f"'{et}' görevi bir git deposuna bağlı değil.",
+                f"Task '{et}' is not linked to a git repository.",
+            ),
+        }
+    audit_res = _denetle.audit_task_diff(meta, diff_res)
+    return {"etiket": et, **audit_res}
+
+
+# ---------------------------------------------------------------------------
 # Sıfır Bağımlılıklı Stdio MCP Sunucusu (JSON-RPC 2.0)
 # ---------------------------------------------------------------------------
-def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
+def _tool_annotations(
+    *,
+    read_only: bool = False,
+    destructive: bool = False,
+    idempotent: bool = False,
+    open_world: bool = False,
+) -> dict[str, bool]:
+    return {
+        "readOnlyHint": read_only,
+        "destructiveHint": destructive,
+        "idempotentHint": idempotent,
+        "openWorldHint": open_world,
+    }
+
+
+def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
     common: list[dict[str, Any]] = [
         {
             "name": "mesaj_gonder",
-            "description": (
-                "Ortak Claude-Gemini mesaj otobüsüne mesaj gönderir."
+            "description": _t(
+                "Ortak Claude-Gemini mesaj otobüsüne mesaj gönderir.",
+                "Send a message on the shared Claude-Gemini message bus.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=False, destructive=False, idempotent=False, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "alici": {
                         "type": "string",
-                        "description": "Hedef ajan: 'claude', 'gemini', 'hepsi' veya 'gemini:<etiket>'.",
+                        "description": _t(
+                            "Hedef ajan: 'claude', 'gemini', 'hepsi' veya 'gemini:<etiket>'.",
+                            "Recipient: 'claude', 'gemini', 'hepsi', or 'gemini:<tag>'.",
+                        ),
                     },
                     "icerik": {
                         "type": "string",
-                        "description": "Mesaj içeriği.",
+                        "description": _t("Mesaj içeriği.", "Message content."),
                     },
                     "kanal": {
                         "type": "string",
-                        "description": "İsteğe bağlı kanal veya görev etiketi (varsayılan: aktif etiket veya 'genel').",
+                        "description": _t(
+                            "İsteğe bağlı kanal veya görev etiketi (varsayılan: aktif etiket veya 'genel').",
+                            "Optional channel or task tag (default: active tag or 'genel').",
+                        ),
                     },
                     "konu": {
                         "type": "string",
-                        "description": "İsteğe bağlı kısa konu başlığı.",
+                        "description": _t(
+                            "İsteğe bağlı kısa konu başlığı.",
+                            "Optional short subject.",
+                        ),
                     },
                 },
                 "required": ["alici", "icerik"],
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "kanal": {"type": "string"},
+                    "gonderen": {"type": "string"},
+                    "alici": {"type": "string"},
+                    "konu": {"type": "string"},
+                    "icerik": {"type": "string"},
+                    "okundu": {"type": "boolean"},
+                    "zaman": {"type": "string"},
+                    "yeni_mesajlar": {"type": "array"},
+                },
+            },
         },
         {
             "name": "mesajlari_oku",
-            "description": (
-                "Ortak mesaj otobüsünden bekleyen veya son mesajları okur."
+            "description": _t(
+                "Ortak mesaj otobüsünden bekleyen veya son mesajları okur.",
+                "Read pending or recent messages from the shared message bus.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=False, destructive=False, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
@@ -1136,40 +1478,110 @@ def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
                     "kanal": {"type": "string"},
                     "alici": {"type": "string"},
                     "sadece_okunmamis": {"type": "boolean"},
+                    "okundu_isaretle": {"type": "boolean"},
                     "limit": {"type": "integer"},
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "mesajlar": {"type": "array"},
+                    "adet": {"type": "integer"},
                 },
             },
         },
         {
             "name": "pano_yaz",
-            "description": (
-                "Ortak koordinasyon panosuna bir karar, durum veya sözleşme notu yazar."
+            "description": _t(
+                "Ortak koordinasyon panosuna bir karar, durum veya sözleşme notu yazar.",
+                "Write or update a decision, status, or contract note on the shared board.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=False, destructive=False, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "anahtar": {"type": "string"},
                     "deger": {"type": "string"},
+                    "proje": {
+                        "type": "string",
+                        "description": _t(
+                            "İsteğe bağlı proje kapsamı (varsayılan: BATON_PROJE veya global).",
+                            "Optional project scope (default: BATON_PROJE or global).",
+                        ),
+                    },
                 },
                 "required": ["anahtar", "deger"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "anahtar": {"type": "string"},
+                    "deger": {"type": "string"},
+                    "yazar": {"type": "string"},
+                    "guncelleme": {"type": "string"},
+                    "proje": {"type": "string"},
+                    "yeni_mesajlar": {"type": "array"},
+                },
             },
         },
         {
             "name": "pano_oku",
-            "description": (
-                "Ortak koordinasyon panosundaki tek bir anahtarı veya tüm kayıtları okur."
+            "description": _t(
+                "Ortak koordinasyon panosundaki tek bir anahtarı veya tüm kayıtları okur.",
+                "Read one key or all entries from the shared coordination board.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "anahtar": {"type": "string"},
+                    "proje": {"type": "string"},
+                },
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "kayitlar": {"type": "array"},
+                    "adet": {"type": "integer"},
+                },
+            },
+        },
+        {
+            "name": "pano_sil",
+            "description": _t(
+                "Ortak koordinasyon panosundan belirtilen anahtarı siler.",
+                "Delete an entry by key from the shared coordination board.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=False, destructive=True, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "anahtar": {"type": "string"},
                 },
+                "required": ["anahtar"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "anahtar": {"type": "string"},
+                    "silindi": {"type": "boolean"},
+                },
             },
         },
         {
             "name": "sorulari_listele",
-            "description": (
-                "Canlı soru-cevap kuyruğundaki bekleyen veya tüm soruları listeler."
+            "description": _t(
+                "Canlı soru-cevap kuyruğundaki bekleyen veya tüm soruları listeler.",
+                "List pending or all questions in the live Q&A queue.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
@@ -1178,12 +1590,23 @@ def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
                     "sadece_bekleyen": {"type": "boolean"},
                 },
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "sorular": {"type": "array"},
+                    "adet": {"type": "integer"},
+                },
+            },
         },
         {
             "name": "gorev_durumu",
-            "description": (
+            "description": _t(
                 "Aktif veya tamamlanmış baton görevlerinin durumunu, yazma kapsamını "
-                "ve dokunulan dosyalarını salt-okunur listeler (paralel çakışmayı önlemek için)."
+                "ve dokunulan dosyalarını salt-okunur listeler (paralel çakışmayı önlemek için).",
+                "List active or completed baton tasks, write scopes, and touched files read-only.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
@@ -1191,11 +1614,23 @@ def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
                     "etiket": {"type": "string"},
                 },
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "gorevler": {"type": "array"},
+                    "adet": {"type": "integer"},
+                    "yeni_mesajlar": {"type": "array"},
+                },
+            },
         },
         {
             "name": "gorev_raporu",
-            "description": (
-                "Belirli bir baton görevinin özet raporunu ve köprü kayıtlarını salt-okunur döner."
+            "description": _t(
+                "Belirli bir baton görevinin özet raporunu ve köprü kayıtlarını salt-okunur döner.",
+                "Return the summary report and bridge records for a baton task read-only.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
@@ -1204,60 +1639,175 @@ def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
                 },
                 "required": ["etiket"],
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "etiket": {"type": "string"},
+                    "durum": {"type": ["string", "null"]},
+                    "tur": {"type": "integer"},
+                    "sure_s": {"type": "number"},
+                    "rapor": {"type": ["object", "null"]},
+                    "reddedilen_eylemler": {"type": "array"},
+                    "kopru_sorulari": {"type": "array"},
+                    "kopru_mesajlari": {"type": "array"},
+                },
+            },
+        },
+        {
+            "name": "gorev_diff",
+            "description": _t(
+                "Bir baton görevinin git diff özetini veya kırpılmış tam diff çıktısını salt-okunur döner.",
+                "Return a baton task's git diff summary (default stat_only=true) or truncated patch read-only.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "etiket": {"type": "string"},
+                    "stat_only": {"type": "boolean"},
+                    "maks_karakter": {"type": "integer"},
+                },
+                "required": ["etiket"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "etiket": {"type": "string"},
+                    "is_worktree": {"type": "boolean"},
+                    "has_changes": {"type": "boolean"},
+                    "files": {"type": "array"},
+                    "tracked_files": {"type": "array"},
+                    "untracked_files": {"type": "array"},
+                    "stat": {"type": "string"},
+                    "diff": {"type": "string"},
+                    "kirpildi": {"type": "boolean"},
+                },
+            },
+        },
+        {
+            "name": "gorev_denetle",
+            "description": _t(
+                "Bir baton görevinin diff çıktısını test gevşetme, kapsam ihlali, silme ve gizli anahtar açısından statik denetler.",
+                "Statically audit a baton task diff for relaxed tests, scope violations, deletions, and secrets.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=True, destructive=False, idempotent=True, open_world=False
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "etiket": {"type": "string"},
+                },
+                "required": ["etiket"],
+            },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "etiket": {"type": "string"},
+                    "temiz": {"type": "boolean"},
+                    "bulgular": {"type": "array"},
+                },
+            },
         },
     ]
 
-    gemini_tools: list[dict[str, Any]] = [
-        {
-            "name": "claude_sor",
-            "description": (
-                "Çalışma anında kritik bir belirsizlikte koordinatör Claude'a canlı soru sorar "
-                "ve yanıt gelene kadar bekler (oturumu kapatmadan devam etmek için)."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "soru": {
-                        "type": "string",
-                        "description": "Kısa ve net soru.",
-                    },
-                    "baglam": {
-                        "type": "string",
-                        "description": "İlgili dosya/satır veya seçenekler (isteğe bağlı).",
-                    },
-                    "zaman_asimi": {
-                        "type": "number",
-                        "description": "Bekleme süresi saniye (varsayılan 180).",
-                    },
+    claude_sor_tool: dict[str, Any] = {
+        "name": "claude_sor",
+        "description": _t(
+            "Çalışma anında kritik bir belirsizlikte koordinatör Claude'a canlı soru sorar "
+            "ve yanıt gelene kadar bekler (oturumu kapatmadan devam etmek için).",
+            "Ask the coordinating Claude a live question on critical ambiguity and wait "
+            "for the reply without ending the session.",
+        ),
+        "annotations": _tool_annotations(
+            read_only=False, destructive=False, idempotent=False, open_world=False
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "soru": {
+                    "type": "string",
+                    "description": _t("Kısa ve net soru.", "Short, clear question."),
                 },
-                "required": ["soru"],
+                "baglam": {
+                    "type": "string",
+                    "description": _t(
+                        "İlgili dosya/satır veya seçenekler (isteğe bağlı).",
+                        "Relevant file/line or options (optional).",
+                    ),
+                },
+                "zaman_asimi": {
+                    "type": "number",
+                    "description": _t(
+                        "Bekleme süresi saniye (varsayılan 180).",
+                        "Wait timeout in seconds (default 180).",
+                    ),
+                },
+            },
+            "required": ["soru"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string"},
+                "etiket": {"type": "string"},
+                "durum": {"type": "string"},
+                "yanit": {"type": ["string", "null"]},
+                "mesaj": {"type": "string"},
             },
         },
-        {
-            "name": "claude_danis",
-            "description": (
-                "Bağımsız (üst düzey) oturumda salt-okunur başsız Claude'a (sonnet, plan modu) "
-                "mimari veya kod inceleme sorusu sorar. Alt ajan derinliğinde (BATON_DEPTH>=1) kapalıdır."
-            ),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "soru": {"type": "string"},
-                    "baglam": {"type": "string"},
-                    "calisma_dizini": {"type": "string"},
-                    "dosyalar": {"type": "array", "items": {"type": "string"}},
-                    "oturum_id": {"type": "string"},
-                },
-                "required": ["soru"],
+    }
+
+    claude_danis_tool: dict[str, Any] = {
+        "name": "claude_danis",
+        "description": _t(
+            "Bağımsız (üst düzey) oturumda salt-okunur başsız Claude'a (sonnet, plan modu) "
+            "mimari veya kod inceleme sorusu sorar. Alt ajan derinliğinde (BATON_DEPTH>=1) kapalıdır.",
+            "Consult headless read-only Claude (sonnet, plan mode) for architecture or review "
+            "questions from a top-level session. Disabled at delegated depth (BATON_DEPTH>=1).",
+        ),
+        "annotations": _tool_annotations(
+            read_only=True, destructive=False, idempotent=False, open_world=True
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "soru": {"type": "string"},
+                "baglam": {"type": "string"},
+                "calisma_dizini": {"type": "string"},
+                "dosyalar": {"type": "array", "items": {"type": "string"}},
+                "oturum_id": {"type": "string"},
+                "model": {"type": "string"},
+                "effort": {"type": "string"},
+                "zaman_asimi": {"type": "number"},
+            },
+            "required": ["soru"],
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "basarili": {"type": "boolean"},
+                "yanit": {"type": "string"},
+                "hata": {"type": ["string", "null"]},
+                "oturum_id": {"type": ["string", "null"]},
+                "model": {"type": "string"},
+                "cost_usd": {"type": ["number", "null"]},
+                "duration_ms": {"type": "number"},
             },
         },
-    ]
+    }
 
     claude_tools: list[dict[str, Any]] = [
         {
             "name": "soru_yanitla",
-            "description": (
-                "Çalışan Gemini görevinden gelen bekleyen soruyu yanıtlayarak ajanı hemen devam ettirir."
+            "description": _t(
+                "Çalışan Gemini görevinden gelen bekleyen soruyu yanıtlayarak ajanı hemen devam ettirir.",
+                "Answer a pending question from a running Gemini task so it resumes immediately.",
+            ),
+            "annotations": _tool_annotations(
+                read_only=False, destructive=False, idempotent=False, open_world=False
             ),
             "inputSchema": {
                 "type": "object",
@@ -1268,14 +1818,51 @@ def _build_mcp_tools(rol: str) -> list[dict[str, Any]]:
                 },
                 "required": ["yanit"],
             },
+            "outputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "etiket": {"type": "string"},
+                    "durum": {"type": "string"},
+                    "yanit": {"type": ["string", "null"]},
+                },
+            },
         },
     ]
 
     if rol == "gemini":
-        return common + gemini_tools
+        active_gemini: list[dict[str, Any]] = []
+        has_live_coord = (
+            os.environ.get("BATON_CANLI_KOORDINATOR") == "1"
+            or bool(etiket and etiket.strip())
+        )
+        if has_live_coord:
+            active_gemini.append(claude_sor_tool)
+        if get_depth() < get_max_depth():
+            active_gemini.append(claude_danis_tool)
+        return common + active_gemini
     if rol == "claude":
         return common + claude_tools
-    return common + gemini_tools + claude_tools
+    return common + [claude_sor_tool, claude_danis_tool] + claude_tools
+
+
+def _peek_peer_messages(
+    db_path: str, rol: str, etiket: str, sender: str, limit: int = 5
+) -> list[dict[str, Any]]:
+    if rol not in ("gemini", "claude") or not os.path.isfile(db_path):
+        return []
+    targets: str | list[str] = (
+        [rol, f"{rol}:{etiket}"] if (etiket and etiket.strip()) else rol
+    )
+    items = mesajlari_oku(
+        db_path,
+        alici=targets,
+        sadece_okunmamis=True,
+        limit=limit,
+        okundu_isaretle=False,
+        okuyucu=sender,
+    )
+    return [m for m in items if m.get("gonderen") != sender]
 
 
 def handle_mcp_tool_call(
@@ -1286,24 +1873,41 @@ def handle_mcp_tool_call(
     rol: str = "hepsi",
     etiket: str = "",
     state_root: str | None = None,
+    progress_cb: Any = None,
 ) -> tuple[dict[str, Any], bool]:
     """MCP araç çağrısını işler; (sonuç_sözlüğü, is_error) döner."""
     args = arguments if isinstance(arguments, dict) else {}
     sender = f"{rol}:{etiket}" if (etiket and rol in ("gemini", "claude")) else rol
-    allowed_tools = {t["name"] for t in _build_mcp_tools(rol)}
+    allowed_tools = {t["name"] for t in _build_mcp_tools(rol, etiket=etiket)}
     if tool_name not in allowed_tools:
-        return {"hata": f"Rol '{rol}' için yetkisiz araç: {tool_name}"}, True
+        return {
+            "hata": _t(
+                f"Rol '{rol}' için yetkisiz veya bağlam dışı araç: {tool_name}",
+                f"Tool '{tool_name}' is not authorized or available in this context for role '{rol}'.",
+            )
+        }, True
+
+    eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
+    default_proje = os.environ.get("BATON_PROJE", "").strip()
 
     if tool_name == "mesaj_gonder":
         alici = str(args.get("alici") or "").strip()
         icerik = str(args.get("icerik") or "")
         if not alici or not icerik.strip():
-            return {"hata": "alici ve icerik zorunludur."}, True
+            return {
+                "hata": _t(
+                    "alici ve icerik zorunludur.",
+                    "alici and icerik are required.",
+                )
+            }, True
         kanal = str(args.get("kanal") or etiket or "genel")
         konu = str(args.get("konu") or "")
         res = mesaj_gonder(
             db_path, gonderen=sender, alici=alici, icerik=icerik, kanal=kanal, konu=konu
         )
+        unread = _peek_peer_messages(db_path, rol, etiket, sender)
+        if unread:
+            res["yeni_mesajlar"] = unread
         return res, False
 
     if tool_name == "mesajlari_oku":
@@ -1333,14 +1937,32 @@ def handle_mcp_tool_call(
     if tool_name == "pano_yaz":
         anahtar = str(args.get("anahtar") or "").strip()
         if not anahtar:
-            return {"hata": "anahtar zorunludur."}, True
+            return {
+                "hata": _t("anahtar zorunludur.", "anahtar is required.")
+            }, True
         deger = str(args.get("deger") or "")
-        return pano_yaz(db_path, anahtar=anahtar, deger=deger, yazar=sender), False
+        proje = str(args.get("proje") or default_proje).strip()
+        res = pano_yaz(
+            db_path, anahtar=anahtar, deger=deger, yazar=sender, proje=proje
+        )
+        unread = _peek_peer_messages(db_path, rol, etiket, sender)
+        if unread:
+            res["yeni_mesajlar"] = unread
+        return res, False
 
     if tool_name == "pano_oku":
         anahtar = str(args.get("anahtar") or "")
-        kayitlar = pano_oku(db_path, anahtar=anahtar)
+        proje = str(args.get("proje") or default_proje).strip()
+        kayitlar = pano_oku(db_path, anahtar=anahtar, proje=proje)
         return {"kayitlar": kayitlar, "adet": len(kayitlar)}, False
+
+    if tool_name == "pano_sil":
+        anahtar = str(args.get("anahtar") or "").strip()
+        if not anahtar:
+            return {
+                "hata": _t("anahtar zorunludur.", "anahtar is required.")
+            }, True
+        return pano_sil(db_path, anahtar=anahtar), False
 
     if tool_name == "sorulari_listele":
         et = str(args.get("etiket") or "")
@@ -1351,25 +1973,63 @@ def handle_mcp_tool_call(
         return {"sorular": items, "adet": len(items)}, False
 
     if tool_name == "gorev_durumu":
-        eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
         et = str(args.get("etiket") or "")
         items = gorev_durumu_ozetle(eff_root, db_path, etiket=et)
-        return {"gorevler": items, "adet": len(items)}, False
+        res = {"gorevler": items, "adet": len(items)}
+        unread = _peek_peer_messages(db_path, rol, etiket, sender)
+        if unread:
+            res["yeni_mesajlar"] = unread
+        return res, False
 
     if tool_name == "gorev_raporu":
-        eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
         et = str(args.get("etiket") or "").strip()
         if not et:
-            return {"hata": "etiket zorunludur."}, True
+            return {
+                "hata": _t("etiket zorunludur.", "etiket is required.")
+            }, True
         rep = gorev_raporu_oku(eff_root, db_path, et)
         if rep is None:
-            return {"hata": f"Görev bulunamadı: {et}"}, True
+            return {
+                "hata": _t(f"Görev bulunamadı: {et}", f"Task not found: {et}")
+            }, True
         return rep, False
+
+    if tool_name == "gorev_diff":
+        et = str(args.get("etiket") or "").strip()
+        if not et:
+            return {
+                "hata": _t("etiket zorunludur.", "etiket is required.")
+            }, True
+        stat_only = bool(args.get("stat_only", True))
+        maks_karakter = int(args.get("maks_karakter", 12000) or 12000)
+        diff_out = gorev_diff_oku(
+            eff_root, et, stat_only=stat_only, maks_karakter=maks_karakter
+        )
+        if diff_out is None:
+            return {
+                "hata": _t(f"Görev bulunamadı: {et}", f"Task not found: {et}")
+            }, True
+        return diff_out, bool(diff_out.get("hata"))
+
+    if tool_name == "gorev_denetle":
+        et = str(args.get("etiket") or "").strip()
+        if not et:
+            return {
+                "hata": _t("etiket zorunludur.", "etiket is required.")
+            }, True
+        audit_out = gorev_denetle_oku(eff_root, et)
+        if audit_out is None:
+            return {
+                "hata": _t(f"Görev bulunamadı: {et}", f"Task not found: {et}")
+            }, True
+        return audit_out, bool(audit_out.get("hata"))
 
     if tool_name == "claude_sor":
         soru = str(args.get("soru") or "").strip()
         if not soru:
-            return {"hata": "soru zorunludur."}, True
+            return {
+                "hata": _t("soru zorunludur.", "soru is required.")
+            }, True
         baglam = str(args.get("baglam") or "")
         zaman_asimi = args.get("zaman_asimi")
         et = etiket or str(args.get("etiket") or "genel")
@@ -1380,6 +2040,7 @@ def handle_mcp_tool_call(
             baglam=baglam,
             zaman_asimi=float(zaman_asimi) if zaman_asimi is not None else None,
             gonderen="gemini",
+            progress_cb=progress_cb,
         )
         is_err = sonuc.get("durum") == "limit_asildi"
         return sonuc, is_err
@@ -1387,7 +2048,9 @@ def handle_mcp_tool_call(
     if tool_name == "soru_yanitla":
         yanit = str(args.get("yanit") or "").strip()
         if not yanit:
-            return {"hata": "yanit zorunludur."}, True
+            return {
+                "hata": _t("yanit zorunludur.", "yanit is required.")
+            }, True
         soru_id = str(args.get("soru_id") or "")
         et = str(args.get("etiket") or "")
         sonuc = soru_yanitla(
@@ -1398,30 +2061,400 @@ def handle_mcp_tool_call(
             yanitlayan="claude",
         )
         if sonuc is None:
-            return {"hata": "Bekleyen eşleşen soru bulunamadı."}, True
+            return {
+                "hata": _t(
+                    "Bekleyen eşleşen soru bulunamadı.",
+                    "No matching pending question found.",
+                )
+            }, True
         return sonuc, False
 
     if tool_name == "claude_danis":
         soru = str(args.get("soru") or "").strip()
         if not soru:
-            return {"hata": "soru zorunludur."}, True
+            return {
+                "hata": _t("soru zorunludur.", "soru is required.")
+            }, True
         raw_dosyalar = args.get("dosyalar")
         dosyalar = (
             [str(d) for d in raw_dosyalar if isinstance(d, str)]
             if isinstance(raw_dosyalar, list)
             else None
         )
+        zaman_asimi = args.get("zaman_asimi")
         sonuc = claude_danis_calistir(
             soru=soru,
             baglam=str(args.get("baglam") or ""),
             calisma_dizini=str(args.get("calisma_dizini") or ""),
+            model=str(args.get("model") or ""),
+            effort=str(args.get("effort") or ""),
             oturum_id=str(args.get("oturum_id") or ""),
             dosyalar=dosyalar,
+            zaman_asimi=(
+                float(zaman_asimi)
+                if zaman_asimi is not None
+                else DEFAULT_CLAUDE_TIMEOUT
+            ),
             db_path=db_path,
+            progress_cb=progress_cb,
         )
         return sonuc, not bool(sonuc.get("basarili"))
 
-    return {"hata": f"Bilinmeyen araç: {tool_name}"}, True
+    return {
+        "hata": _t(
+            f"Bilinmeyen araç: {tool_name}", f"Unknown tool: {tool_name}"
+        )
+    }, True
+
+
+# ---------------------------------------------------------------------------
+# MCP Resources & Prompts
+# ---------------------------------------------------------------------------
+def _build_mcp_resources() -> list[dict[str, Any]]:
+    return [
+        {
+            "uri": "baton://tasks",
+            "name": "tasks",
+            "description": _t(
+                "Aktif ve tamamlanmış baton görevlerinin özeti.",
+                "Summary of active and completed baton tasks.",
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "baton://board",
+            "name": "board",
+            "description": _t(
+                "Ortak koordinasyon panosu kayıtları (proje kapsamına göre filtrelenir).",
+                "Shared coordination board entries (scoped by BATON_PROJE when set).",
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uri": "baton://questions/pending",
+            "name": "pending-questions",
+            "description": _t(
+                "Çalışan görevlerden gelen bekleyen canlı sorular.",
+                "Pending live questions from running tasks.",
+            ),
+            "mimeType": "application/json",
+        },
+    ]
+
+
+def _build_mcp_resource_templates() -> list[dict[str, Any]]:
+    return [
+        {
+            "uriTemplate": "baton://tasks/{etiket}/report",
+            "name": "task-report",
+            "description": _t(
+                "Bir baton görevinin JSON raporu ve köprü kayıtları.",
+                "JSON report and bridge records for a baton task.",
+            ),
+            "mimeType": "application/json",
+        },
+        {
+            "uriTemplate": "baton://tasks/{etiket}/diff",
+            "name": "task-diff",
+            "description": _t(
+                "Bir baton görevinin salt-okunur git diff çıktısı.",
+                "Read-only git diff output for a baton task.",
+            ),
+            "mimeType": "text/plain",
+        },
+    ]
+
+
+def _read_mcp_resource(
+    uri: str, *, db_path: str, eff_root: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    clean_uri = (uri or "").strip()
+    if clean_uri == "baton://tasks":
+        items = gorev_durumu_ozetle(eff_root, db_path)
+        return {
+            "contents": [
+                {
+                    "uri": clean_uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(items, ensure_ascii=False),
+                }
+            ]
+        }, None
+    if clean_uri == "baton://board":
+        proje = os.environ.get("BATON_PROJE", "").strip()
+        items = pano_oku(db_path, proje=proje)
+        return {
+            "contents": [
+                {
+                    "uri": clean_uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(items, ensure_ascii=False),
+                }
+            ]
+        }, None
+    if clean_uri == "baton://questions/pending":
+        items = bekleyen_sorulari_getir(db_path)
+        return {
+            "contents": [
+                {
+                    "uri": clean_uri,
+                    "mimeType": "application/json",
+                    "text": json.dumps(items, ensure_ascii=False),
+                }
+            ]
+        }, None
+
+    prefix = "baton://tasks/"
+    if clean_uri.startswith(prefix):
+        rest = clean_uri[len(prefix) :]
+        for suffix in ("/report", "/diff"):
+            if rest.endswith(suffix):
+                raw_tag = rest[: -len(suffix)]
+                tag = unquote(raw_tag)
+                if (
+                    not tag
+                    or "/" in tag
+                    or "\\" in tag
+                    or _is_safe_child_dir(eff_root, tag) is None
+                ):
+                    return None, {
+                        "code": -32602,
+                        "message": _t(
+                            f"Geçersiz görev etiketi URI içinde: {raw_tag}",
+                            f"Invalid task tag in URI: {raw_tag}",
+                        ),
+                    }
+                if suffix == "/report":
+                    rep = gorev_raporu_oku(eff_root, db_path, tag)
+                    if rep is None:
+                        return None, {
+                            "code": -32002,
+                            "message": _t(
+                                f"Görev bulunamadı: {tag}",
+                                f"Task not found: {tag}",
+                            ),
+                        }
+                    return {
+                        "contents": [
+                            {
+                                "uri": clean_uri,
+                                "mimeType": "application/json",
+                                "text": json.dumps(rep, ensure_ascii=False),
+                            }
+                        ]
+                    }, None
+                diff_out = gorev_diff_oku(
+                    eff_root, tag, stat_only=False, maks_karakter=32000
+                )
+                if diff_out is None:
+                    return None, {
+                        "code": -32002,
+                        "message": _t(
+                            f"Görev bulunamadı: {tag}",
+                            f"Task not found: {tag}",
+                        ),
+                    }
+                if diff_out.get("hata"):
+                    text_val = str(diff_out["hata"])
+                else:
+                    text_val = str(diff_out.get("diff") or diff_out.get("stat") or "")
+                    if diff_out.get("kirpildi"):
+                        text_val += _t(
+                            "\n... [kırpıldı]\n", "\n... [truncated]\n"
+                        )
+                return {
+                    "contents": [
+                        {
+                            "uri": clean_uri,
+                            "mimeType": "text/plain",
+                            "text": text_val,
+                        }
+                    ]
+                }, None
+        decoded_rest = unquote(rest)
+        if ".." in decoded_rest or "\\" in decoded_rest:
+            return None, {
+                "code": -32602,
+                "message": _t(
+                    f"Geçersiz kaynak URI: {clean_uri}",
+                    f"Invalid resource URI: {clean_uri}",
+                ),
+            }
+
+    return None, {
+        "code": -32002,
+        "message": _t(
+            f"Kaynak bulunamadı: {clean_uri}",
+            f"Resource not found: {clean_uri}",
+        ),
+    }
+
+
+def _build_mcp_prompts() -> list[dict[str, Any]]:
+    return [
+        {
+            "name": "adversarial-diff-review",
+            "description": _t(
+                "Bir baton görevinin diff çıktısını şüpheci, kanıt odaklı olarak inceler.",
+                "Perform a skeptical, evidence-first review of a baton task diff.",
+            ),
+            "arguments": [
+                {
+                    "name": "etiket",
+                    "description": _t("İncelenecek görev etiketi.", "Task tag to review."),
+                    "required": True,
+                },
+                {
+                    "name": "focus",
+                    "description": _t("İsteğe bağlı odak alanı.", "Optional focus area."),
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "task-brief",
+            "description": _t(
+                "Yeni bir baton görevi için net, kapsamlı ama modeli boğmayan görev metni üretir.",
+                "Draft a crisp, scoped baton task brief without over-constraining the model.",
+            ),
+            "arguments": [
+                {
+                    "name": "hedef",
+                    "description": _t("Görevin hedefi.", "Task objective."),
+                    "required": True,
+                },
+                {
+                    "name": "kapsam",
+                    "description": _t("İsteğe bağlı dosya/dizin kapsamı.", "Optional file/dir scope."),
+                    "required": False,
+                },
+                {
+                    "name": "kriterler",
+                    "description": _t("İsteğe bağlı kabul ölçütleri.", "Optional acceptance criteria."),
+                    "required": False,
+                },
+            ],
+        },
+        {
+            "name": "handoff-summary",
+            "description": _t(
+                "Tamamlanan veya yarım kalan bir görevden diğer ajana devir özeti oluşturur.",
+                "Generate a peer handoff summary from a finished or paused baton task.",
+            ),
+            "arguments": [
+                {
+                    "name": "etiket",
+                    "description": _t("Görev etiketi.", "Task tag."),
+                    "required": True,
+                },
+            ],
+        },
+    ]
+
+
+def _get_mcp_prompt(
+    name: str, arguments: dict[str, Any]
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    args = arguments if isinstance(arguments, dict) else {}
+    if name == "adversarial-diff-review":
+        et = str(args.get("etiket") or "").strip()
+        if not et:
+            return None, {
+                "code": -32602,
+                "message": _t(
+                    "adversarial-diff-review için 'etiket' zorunludur.",
+                    "'etiket' is required for adversarial-diff-review.",
+                ),
+            }
+        focus = str(args.get("focus") or "").strip()
+        focus_line = (
+            _t(f"\nOdak alanı: {focus}", f"\nFocus area: {focus}") if focus else ""
+        )
+        text = _t(
+            f"'{et}' görevinin diff ve raporunu gorev_diff (stat_only=false), gorev_denetle ve "
+            "gorev_raporu araçlarıyla incele. Hata, test gevşetme, kapsam dışı değişiklik, "
+            "gizli anahtar ve eksik sınır durumlarını dosya/satır kanıtıyla raporla."
+            f"{focus_line}",
+            f"Review task '{et}' using gorev_diff (stat_only=false), gorev_denetle, and "
+            "gorev_raporu. Report bugs, relaxed tests, scope creep, secrets, and missing edge "
+            f"cases with file/line evidence.{focus_line}",
+        )
+        return {
+            "description": _t(
+                f"'{et}' için karşıt diff incelemesi",
+                f"Adversarial diff review for '{et}'",
+            ),
+            "messages": [
+                {"role": "user", "content": {"type": "text", "text": text}}
+            ],
+        }, None
+
+    if name == "task-brief":
+        hedef = str(args.get("hedef") or "").strip()
+        if not hedef:
+            return None, {
+                "code": -32602,
+                "message": _t(
+                    "task-brief için 'hedef' zorunludur.",
+                    "'hedef' is required for task-brief.",
+                ),
+            }
+        kapsam = str(args.get("kapsam") or "").strip()
+        kriterler = str(args.get("kriterler") or "").strip()
+        extra = ""
+        if kapsam:
+            extra += _t(f"\nKapsam: {kapsam}", f"\nScope: {kapsam}")
+        if kriterler:
+            extra += _t(
+                f"\nKabul ölçütleri: {kriterler}",
+                f"\nAcceptance criteria: {kriterler}",
+            )
+        text = _t(
+            f"Aşağıdaki hedef için kısa ve net bir baton görev dosyası hazırla:\nHedef: {hedef}"
+            f"{extra}\nİç tasarım kararlarını ajana bırak; yalnız kapsam, sözleşme ve doğrulama "
+            "ölçütünü belirt.",
+            f"Write a concise, clear baton task brief for:\nObjective: {hedef}"
+            f"{extra}\nLeave internal design decisions to the agent; specify scope, contracts, "
+            "and verification criteria only.",
+        )
+        return {
+            "description": _t("Baton görev özeti şablonu", "Baton task brief template"),
+            "messages": [
+                {"role": "user", "content": {"type": "text", "text": text}}
+            ],
+        }, None
+
+    if name == "handoff-summary":
+        et = str(args.get("etiket") or "").strip()
+        if not et:
+            return None, {
+                "code": -32602,
+                "message": _t(
+                    "handoff-summary için 'etiket' zorunludur.",
+                    "'etiket' is required for handoff-summary.",
+                ),
+            }
+        text = _t(
+            f"'{et}' görevini gorev_raporu ve gorev_diff (stat_only=true) ile okuyup diğer "
+            "ortak için kısa bir devir özeti çıkar: ne tamamlandı, hangi dosyalar değişti, "
+            "açık riskler ve bir sonraki somut adım.",
+            f"Read task '{et}' via gorev_raporu and gorev_diff (stat_only=true) and write a "
+            "concise peer handoff summary: completed work, changed files, open risks, and next step.",
+        )
+        return {
+            "description": _t(
+                f"'{et}' için devir özeti",
+                f"Handoff summary for '{et}'",
+            ),
+            "messages": [
+                {"role": "user", "content": {"type": "text", "text": text}}
+            ],
+        }, None
+
+    return None, {
+        "code": -32602,
+        "message": _t(f"Bilinmeyen prompt: {name}", f"Unknown prompt: {name}"),
+    }
 
 
 def handle_mcp_request(
@@ -1431,11 +2464,13 @@ def handle_mcp_request(
     rol: str = "hepsi",
     etiket: str = "",
     state_root: str | None = None,
+    notify_cb: Any = None,
 ) -> dict[str, Any] | None:
     """Tek bir JSON-RPC 2.0 isteğini işler; bildirimse None döner."""
     req_id = req.get("id")
     method = req.get("method")
     params = req.get("params") if isinstance(req.get("params"), dict) else {}
+    eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
 
     if method == "notifications/initialized" or (
         isinstance(method, str) and method.startswith("notifications/")
@@ -1443,14 +2478,22 @@ def handle_mcp_request(
         return None
 
     if method == "initialize":
-        proto = str(params.get("protocolVersion") or "2024-11-05")
+        proto = str(params.get("protocolVersion") or "2025-11-25")
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": proto,
-                "capabilities": {"tools": {}},
+                "capabilities": {
+                    "tools": {},
+                    "resources": {},
+                    "prompts": {},
+                },
                 "serverInfo": {"name": "baton-bridge", "version": "0.11.0"},
+                "instructions": _t(
+                    "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
+                    "Baton bridge provides local task, board, message, live Q&A, diff, and static audit access between Claude and Gemini.",
+                ),
             },
         }
 
@@ -1461,12 +2504,39 @@ def handle_mcp_request(
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"tools": _build_mcp_tools(rol)},
+            "result": {"tools": _build_mcp_tools(rol, etiket=etiket)},
         }
 
     if method == "tools/call":
         t_name = str(params.get("name") or "")
         t_args = params.get("arguments")
+        meta = params.get("_meta")
+        progress_token = (
+            meta.get("progressToken") if isinstance(meta, dict) else None
+        )
+        progress_cb = None
+        if progress_token is not None and callable(notify_cb):
+
+            def _emit_progress(
+                progress: float, total: float | None, message: str
+            ) -> None:
+                p_params: dict[str, Any] = {
+                    "progressToken": progress_token,
+                    "progress": progress,
+                    "message": message,
+                }
+                if total is not None:
+                    p_params["total"] = total
+                notify_cb(
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "notifications/progress",
+                        "params": p_params,
+                    }
+                )
+
+            progress_cb = _emit_progress
+
         payload, is_err = handle_mcp_tool_call(
             t_name,
             t_args if isinstance(t_args, dict) else {},
@@ -1474,20 +2544,60 @@ def handle_mcp_request(
             rol=rol,
             etiket=etiket,
             state_root=state_root,
+            progress_cb=progress_cb,
         )
+        result_obj: dict[str, Any] = {
+            "content": [
+                {
+                    "type": "text",
+                    "text": json.dumps(payload, ensure_ascii=False),
+                }
+            ],
+            "isError": is_err,
+        }
+        if not is_err:
+            result_obj["structuredContent"] = payload
+        return {"jsonrpc": "2.0", "id": req_id, "result": result_obj}
+
+    if method == "resources/list":
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(payload, ensure_ascii=False),
-                    }
-                ],
-                "isError": is_err,
-            },
+            "result": {"resources": _build_mcp_resources()},
         }
+
+    if method == "resources/templates/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"resourceTemplates": _build_mcp_resource_templates()},
+        }
+
+    if method == "resources/read":
+        uri = str(params.get("uri") or "")
+        res_ok, res_err = _read_mcp_resource(
+            uri, db_path=db_path, eff_root=eff_root
+        )
+        if res_err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": res_err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": res_ok}
+
+    if method == "prompts/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"prompts": _build_mcp_prompts()},
+        }
+
+    if method == "prompts/get":
+        p_name = str(params.get("name") or "")
+        p_args = params.get("arguments")
+        p_ok, p_err = _get_mcp_prompt(
+            p_name, p_args if isinstance(p_args, dict) else {}
+        )
+        if p_err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": p_err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": p_ok}
 
     if req_id is None:
         return None
@@ -1622,17 +2732,25 @@ def run_mcp_server(
     """Stdio üzerinden JSON-RPC 2.0 MCP sunucusunu çalıştırır."""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
+    write_lock = threading.Lock()
 
     while True:
         req, mode = _read_mcp_message_ex(in_stream)
         if req is None:
             break
+
+        def _notify(msg: dict[str, Any], _mode: str = mode) -> None:
+            with write_lock:
+                _write_mcp_message(out_stream, msg, _mode)
+
         resp = handle_mcp_request(
             req,
             db_path=db_path,
             rol=rol,
             etiket=etiket,
             state_root=state_root,
+            notify_cb=_notify,
         )
         if resp is not None:
-            _write_mcp_message(out_stream, resp, mode)
+            with write_lock:
+                _write_mcp_message(out_stream, resp, mode)

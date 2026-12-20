@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 100 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 106 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -129,7 +129,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
-| `pano yaz\|oku` | board set\|get | `<key> [<value>]`, `--yazar`, `--json` |
+| `pano yaz\|oku\|sil` | board set\|get\|del | `<key> [<value>]`, `--proje` (`--project`), `--yazar`, `--json` |
 | `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--json` (read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
 | `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG` |
 | `durum [<tag>]` | status | `--json` |
@@ -169,7 +169,7 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 
 ### Two-way MCP bridge (optional setup)
 
-Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
+Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). Tools are role- and context-aware (with `annotations`, `outputSchema`/`structuredContent`, and `notifications/progress` when requested), alongside read-only MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`), Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`), `gorev_diff`, `gorev_denetle`, and `pano_sil`. To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
 
 ```bash
 agy mcp add baton -- baton mcp --rol gemini
