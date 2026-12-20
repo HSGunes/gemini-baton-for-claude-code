@@ -1,6 +1,6 @@
 # Privacy Policy — Baton Relay by HSGunes
 
-**Last updated:** 2026-12-18
+**Last updated:** 2026-12-21
 
 ## Summary
 
@@ -15,7 +15,9 @@ Baton Relay (`baton-relay` Claude Code plugin and companion `baton` CLI) is an i
 When you run tasks, `baton` writes local state files on your machine:
 
 - Task metadata, event streams, reports, and optional task-scoped settings under `$AJAN_DIZIN` (default `$XDG_STATE_HOME/ajan` or `~/.local/state/ajan`).
+- Local SQLite bridge database (`$AJAN_DIZIN/kopru.db`) storing task-scoped messages, shared board notes, and live Q&A records on your machine only.
 - Task brief Markdown files written by Claude under `<project>/.ajan/`.
+- When you explicitly run `baton hooks install`, Baton adds managed lifecycle hook entries to `.claude/settings.local.json` (`--scope project`) or `~/.claude/settings.json` (`--scope user`), which can be cleanly removed at any time via `baton hooks remove`.
 
 You have full control over these files and can remove old tasks with `baton temizle` or delete those directories at any time.
 

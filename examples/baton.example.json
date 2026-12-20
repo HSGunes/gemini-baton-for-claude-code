@@ -1,0 +1,13 @@
+{
+  "model": "neon-medium",
+  "sure": "30m",
+  "hareketsiz_sure": 360,
+  "maks_token": 500000,
+  "worktree": true,
+  "kopru": true,
+  "dogrulama_komutu": "python3 -m pytest -q",
+  "ek_kural": "Keep changes minimal and preserve existing public API contracts.",
+  "yaz": ["src", "tests"],
+  "oku": ["docs"],
+  "komut": ["python3 -m pytest"]
+}

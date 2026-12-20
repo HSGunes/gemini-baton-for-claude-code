@@ -9,7 +9,7 @@
   "plugins": [
     {
       "name": "baton-relay",
-      "description": "Independent sub-agent handoff plugin by HSGunes: Claude plans & verifies, Gemini (agy CLI) implements.",
+      "description": "Independent sub-agent handoff & local MCP bridge plugin by HSGunes: Claude plans & verifies, Gemini (agy CLI) implements in isolated worktrees.",
       "source": "./plugins/baton-relay",
       "category": "productivity"
     }

@@ -28,7 +28,8 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`).
 - **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Tek Python 3.10+ dosyası, yalnız standart kütüphane. 74 test sahte bir `agy` ile çalışır.
+- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). 130 test sahte `agy`/`claude` ile çalışır.
+- **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
 
 ## Ölçülmüş maliyet
 
@@ -85,6 +86,9 @@ Claude işi `baton-relay:ajan-yonetici` alt ajanına verir. Alt ajan görev dosy
 | Ne yaparsın | Ne olur |
 |---|---|
 | `/baton-relay:devret <iş>` | Alt ajan döngünün tamamını yürütür ve kısa, kanıtlı bir sonuç döndürür. |
+| `/baton-relay:incele <konu>` | Salt-okunur ikinci göz inceleme, mimari değerlendirme veya kök neden teşhisi (`--yaz` yok, gerekirse `--serbest-cikti`). |
+| `/baton-relay:karsit-incele [ref\|etiket]` | `baton incele --rapor` ile şüpheci, kanıt odaklı salt-okunur karşıt diff incelemesi. |
+| `/baton-relay:durum` | Son görevlerin, takılma bayraklarının, bekleyen soruların ve ortak panonun kısa özeti. |
 | Claude'a "bunu Gemini'ye ver" dersin | `ajan` skill'i devreye girer ve Claude döngüyü kendisi yürütür. |
 | Birbirinden bağımsız birkaç iş verirsin | Claude bunları paralel başlatır. Skill, aynı dosyalara dokunan işleri aynı anda çalıştırmamasını söyler. |
 
@@ -113,21 +117,39 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--bekle` |
-| `bekle [<etiket>...]` | `--zaman-asimi SANİYE` |
-| `durum [<etiket>]` | `--json` |
-| `rapor <etiket>` | `--ham` (ham yanıt) |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
+| `bekle [<etiket>...]` | `--zaman-asimi SANİYE` (çıkış `4`: çalışan görevden canlı soru geldi) |
+| `yanitla <etiket>` (`answer`, `reply`) | `-m METİN` (zorunlu), `--soru-id ID` |
+| `yonlendir <etiket>` (`steer`) | `-m METİN` (çalışan göreve tur-içi yönlendirme mesajı; `--canli-girdi` ile NDJSON stdin'e veya MCP'ye iletilir) |
+| `mesaj gonder\|oku` (`msg send\|read`) | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
+| `pano yaz\|oku\|sil` (`board set\|get\|del`) | `<anahtar> [<deger>]`, `--proje` (`--project`), `--yazar`, `--json` |
+| `claude` | `-m SORU`, `--baglam`, `--dizin`, `--model` (varsayılan `sonnet`), `--effort` (`low`), `--oturum-id`, `--oturum-kaydet` (`--persist-session`), `--max-budget-usd`, `--fallback-model`, `--json` (sertleştirilmiş salt-okunur `plan` modu + prompt-cache iyileştirmesi; `BATON_DEPTH>=1` iken kilitli) |
+| `mcp` | `--rol gemini\|claude\|hepsi`, `--etiket ETIKET`, `--channel` (deneysel Claude Code channel push; `resources/subscribe` ve `tasks/*` destekli; stdio JSON-RPC 2.0) |
+| `aktar <etiket>` (`handoff`) | `--yeni-etiket ETIKET`, `--model`, `--effort`, `--maks-token N`, `-m NOT`, `--bekle` (oturum devri / kota kurtarma) |
+| `durum [<etiket>]` | `--aktif`, `--son N`, `--tumu`, `--json` |
+| `rapor <etiket>` | `--ham` (ham yanıt), `--json` (yapısal rapor + köprü kayıtları) |
+| `diff <etiket>` | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
+| `geri-al <etiket>` (`rollback`) | `--tur N` (`--round N`), `--json` (worktree'yi tur checkpoint'ine geri al) |
+| `incele` (`review`) | `--base REF`, `--gorev ETIKET`, `--odak METİN`, `--etiket ETIKET`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (salt-okunur karşıt diff incelemesi) |
+| `denetle <etiket>` (`audit`) | `--siki` (`--strict`), `--json` (test gevşetme, kapsam, silme, maskeli gizli anahtar) |
+| `uygula <etiket>` (`apply`) | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
+| `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (thinking/cache isabet oranı ve hata dökümü dahil) |
 | `devam <etiket>` | `-m METİN` (zorunlu), `--bekle` |
-| `dogrula <etiket>` | `--test KOMUT`, `--tur N` (en fazla N düzeltme turu, varsayılan 3), `--cwd DİZİN`, `--zaman-asimi SANİYE` |
-| `izle <etiket>` | canlı olay akışı |
+| `dogrula <etiket>` | `--test KOMUT` (`.baton.json` içinde varsa isteğe bağlı), `--tur N` (varsayılan 3), `--cwd DİZİN` (varsayılan görev worktree'si), `--zaman-asimi SANİYE` |
+| `izle [<etiket>]` | canlı olay akışı veya kontrol kulesi (`--tumu`/`--all`, `--aralik`, `--tek-kare`/`--once`, `--claude-ajanlari`/`--with-claude`) |
 | `iptal <etiket>` | çalışan görevi durdurur: SIGTERM, 5 sn sonra SIGKILL (çalışmıyorsa çıkış 1) |
-| `temizle` | `--gun GÜN` (varsayılan 7) |
+| `temizle` | `--gun GÜN` (varsayılan 7; eski worktree, agy konuşmaları ve köprü kayıtlarını temizler; `--agy-temizleme`) |
+| `sikistir <etiket>` (`compact`) | bitmiş görevin `agy` oturumunu sıkıştırır (`conversations compact`) |
+| `hooks install\|status\|remove` | dizin politikasına uyumlu Claude Code kanca yöneticisi (`--scope project\|user`, `--dizin`, `--json`) |
+| `toplu <plan>` (`batch`) | bildirimsel paralel DAG yürütücü ve çakışma matrisi (`--es-zamanli N`, `--sunucu`, `--onizle`, `--json`) |
+| `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | paylaşımlı yerel `agy server` yaşam döngüsü (`--json`) |
 | `izin kontrol` | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | `--yenile` (`--refresh`), `--json` |
+| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB ve MCP kayıt sağlığı (`--json`) |
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
 
-Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-high`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `carbon` → `hydrogen` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. soneksiz `gemini-pro-orchestrator` için `orkestra-carbon`, `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez.
+Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-high`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. soneksiz `gemini-pro-orchestrator` için `orkestra-carbon`, `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez.
 
 ## Yapılandırma
 
@@ -139,6 +161,23 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 | `AJAN_AYAR` | `~/.gemini/antigravity-cli/settings.json` | agy izin dosyası |
 | `AJAN_MODEL` | otomatik | Varsayılan model takma adı ya da tam kimlik (`--model` bunu ezer) |
 | `AJAN_EK_KURAL` (`AJAN_EXTRA_RULES`) | boş | Her görevin `GEMINI.md` çerçevesine eklenecek isteğe bağlı ek kural satırı |
+| `AJAN_KOPRU` | açık | `0` ise `baslat` çağrılarında görev-kapsamlı MCP köprüsü varsayılan kapalı olur |
+| `AJAN_KOPRU_DB` | `$AJAN_DIZIN/kopru.db` | Paylaşımlı SQLite köprü veritabanı yolu |
+| `AJAN_CLAUDE` | `claude` | Ters yön `baton claude` / `claude_danis` için `claude` ikilisi yolu |
+| `AJAN_YAPILANDIRMA` (`AJAN_CONFIG`) | otomatik | `.baton.json` proje ayar dosyası yolu (`0` otomatik aramayı kapatır) |
+| `AJAN_TAKILMA_SURESI` | `180` | `durum` / `izle --tumu` içinde `TAKILI?` uyarısı için hareketsizlik eşiği (saniye) |
+| `AJAN_KOTA_UYARI` / `AJAN_KOTA_KONTROL` / `AJAN_KOTA_KAPALI` | `0.10` / kapalı / kapalı | Gemini 5s düşük kota eşiği, `baslat` canlı kota sorgusu veya kota denetimini kapatma (`1`) |
+| `AJAN_GEMINI_HOOKS` | `1` | Görev-kapsamlı `.agents/plugins/baton/hooks.json` (`PreToolUse`/`Stop`) üretimi (`0` kapatır) |
+| `AJAN_SUNUCU` / `AJAN_CANLI_GIRDI` | kapalı | `baslat` için varsayılan `--sunucu` (paylaşımlı `agy server`) / `--canli-girdi` (NDJSON yönlendirme) |
+
+### İki yönlü MCP köprüsü (isteğe bağlı kurulum)
+
+Görev-kapsamlı canlı soru-cevap varsayılan açıktır ve global ayar gerektirmez: `baton baslat` yalnız o görevin `calisma/.agents/plugins/baton/` dizinine geçici MCP bağlantısı kurar (`--kopru-yok` / `--no-bridge` ile kapatılır). Araçlar rol ve bağlam duyarlıdır (`annotations`, `outputSchema`/`structuredContent` ve istendiğinde `notifications/progress` destekli); ayrıca salt-okunur MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`), Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`), `gorev_diff`, `gorev_denetle` ve `pano_sil` sunulur. Etkileşimli Claude Code ve `agy` oturumlarının ortak pano/mesaj kutusunu, görev durumunu ve ters yön danışmanlığı doğrudan kullanması için bir kez kaydedin (`baton doktor` ile doğrulayın):
+
+```bash
+agy mcp add baton -- baton mcp --rol gemini
+claude mcp add -s user baton -- baton mcp --rol claude
+```
 
 ## İzinler
 
