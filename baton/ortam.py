@@ -1,0 +1,283 @@
+"""Environment paths, atomic JSON persistence, task validation, and PID tracking."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+from typing import Any
+
+from baton import izinler, mesajlar
+
+ETIKET_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+
+
+def get_state_root() -> str:
+    """Durum dizini kökünü döner ($AJAN_DIZIN, $XDG_STATE_HOME/ajan veya ~/.local/state/ajan)."""
+    if "AJAN_DIZIN" in os.environ:
+        return os.path.abspath(os.path.expanduser(os.environ["AJAN_DIZIN"]))
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    if xdg_state:
+        return os.path.abspath(os.path.join(os.path.expanduser(xdg_state), "ajan"))
+    return os.path.abspath(os.path.expanduser("~/.local/state/ajan"))
+
+
+def get_settings_path() -> str:
+    """Gemini settings.json yolunu döner ($AJAN_AYAR veya varsayılan ~/.gemini/antigravity-cli/settings.json)."""
+    return os.path.abspath(
+        os.path.expanduser(
+            os.environ.get(
+                "AJAN_AYAR",
+                os.path.expanduser("~/.gemini/antigravity-cli/settings.json"),
+            )
+        )
+    )
+
+
+def get_agy_binary() -> str:
+    """agy çalıştırılabilir ikilisinin yolunu döner ($AJAN_AGY veya agy)."""
+    return os.environ.get("AJAN_AGY", "agy")
+
+
+def get_extra_rules() -> str:
+    """İsteğe bağlı ek ajan kurallarını döner ($AJAN_EK_KURAL veya $AJAN_EXTRA_RULES)."""
+    return (
+        os.environ.get("AJAN_EK_KURAL")
+        or os.environ.get("AJAN_EXTRA_RULES")
+        or ""
+    ).strip()
+
+
+def get_cli_entrypoint() -> str:
+    """Alt süreçler (_bekci, MCP köprü) için ajan.py giriş betiği yolunu döner."""
+    candidate = os.path.abspath(
+        os.path.join(os.path.dirname(__file__), "..", "ajan.py")
+    )
+    if os.path.isfile(candidate):
+        return candidate
+    return os.path.abspath(sys.argv[0])
+
+
+def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
+    """JSON verisini benzersiz geçici dosya üzerinden atomik olarak yazar."""
+    os.makedirs(target_dir, exist_ok=True)
+    target_path = os.path.join(target_dir, filename)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=f"{filename}.{os.getpid()}.", suffix=".tmp", dir=target_dir
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def is_pid_alive(pid: int | None) -> bool:
+    """Verilen PID'nin canlı olup olmadığını kontrol eder."""
+    if not pid or pid <= 0:
+        return False
+    try:
+        wpid, _ = os.waitpid(pid, os.WNOHANG)
+        if wpid == pid:
+            return False
+    except ChildProcessError:
+        pass
+    except OSError:
+        pass
+
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+    stat_path = f"/proc/{pid}/stat"
+    try:
+        with open(stat_path, "r", encoding="utf-8", errors="replace") as f:
+            stat_data = f.read()
+        rparen = stat_data.rfind(")")
+        if rparen != -1:
+            after = stat_data[rparen + 1 :].lstrip()
+            if after and after[0] in ("Z", "X"):
+                return False
+    except OSError:
+        pass
+    return True
+
+
+def gorev_canli(meta: dict[str, Any] | None) -> bool:
+    """Görev süreci canlı mı: bekçi (agy'yi başlatan) VEYA agy canlıysa.
+
+    baslat meta'yı yazıp bekçiyi başlatır; agy pid'i bekçi tarafından birkaç an sonra yazılır.
+    Yalnız pid'e bakmak bu arada görevi "kayip" sayıyordu (yarış).
+    """
+    if not meta:
+        return False
+    return is_pid_alive(meta.get("bekci_pid")) or is_pid_alive(meta.get("pid"))
+
+
+def effective_task_status(meta: dict[str, Any]) -> str:
+    """Görevin etkin durumunu döner; süreci ölü 'calisiyor' görevi 'kayip' sayılır."""
+    durum = str(meta.get("durum") or "bilinmiyor")
+    if durum == "calisiyor" and not gorev_canli(meta):
+        return "kayip"
+    return durum
+
+
+def validate_etiket(etiket: str, state_root: str | None = None) -> str:
+    """Görev etiketini doğrular ve state_root içindeki güvenli task_dir yolunu döner."""
+    if (
+        not isinstance(etiket, str)
+        or not etiket
+        or etiket in (".", "..")
+        or not ETIKET_RE.fullmatch(etiket)
+    ):
+        raise ValueError(mesajlar.tr("err_invalid_etiket", etiket=etiket))
+    root = state_root if state_root is not None else get_state_root()
+    real_root = os.path.realpath(root)
+    task_dir = os.path.join(root, etiket)
+    real_task = os.path.realpath(task_dir)
+    try:
+        common = os.path.commonpath([real_root, real_task])
+    except ValueError as e:
+        raise ValueError(
+            mesajlar.tr("err_invalid_etiket_path", etiket=etiket)
+        ) from e
+    if common != real_root or real_task == real_root:
+        raise ValueError(mesajlar.tr("err_invalid_etiket_path", etiket=etiket))
+    return task_dir
+
+
+def require_task_dir(etiket: str, state_root: str | None = None) -> str:
+    """Etiketi doğrular; geçersizse hatayı stderr'e yazıp çıkış 1 verir."""
+    try:
+        return validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
+def _record_bekci_pid(
+    task_dir: str, fallback_meta: dict[str, Any], bekci_pid: int
+) -> None:
+    """Bekçi başlatıldıktan sonra meta.json'u yeniden okuyup yalnız bekci_pid'i günceller."""
+    latest_meta = load_meta(task_dir) or dict(fallback_meta)
+    if latest_meta.get("bekci_pid") != bekci_pid:
+        latest_meta["bekci_pid"] = bekci_pid
+        save_meta(task_dir, latest_meta)
+
+
+def _append_dogrulama_record(
+    task_dir: str,
+    meta: dict[str, Any],
+    deneme: int,
+    komut: str,
+    cikis: int,
+    ozet: str,
+) -> None:
+    """Doğrulama sonucunu meta['dogrulama'] listesine ekleyip kaydeder."""
+    record = {
+        "tur": deneme,
+        "komut": komut,
+        "cikis": cikis,
+        "ozet": ozet,
+        "zaman": datetime.now().isoformat(),
+    }
+    dogrulama_list = meta.get("dogrulama")
+    if not isinstance(dogrulama_list, list):
+        dogrulama_list = []
+    dogrulama_list.append(record)
+    meta["dogrulama"] = dogrulama_list
+    save_meta(task_dir, meta)
+
+
+def _is_izle_active(task_dir: str, etiket: str) -> bool:
+    """İzlenen görevin hâlâ çalışıp çalışmadığını denetler; kayıpsa çıkış 1 verir."""
+    meta = load_meta(task_dir)
+    if meta is None:
+        print(mesajlar.tr("err_watch_lost", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if meta.get("durum") != "calisiyor":
+        return False
+    if not gorev_canli(meta):
+        meta_recheck = load_meta(task_dir)
+        if meta_recheck and meta_recheck.get("durum") != "calisiyor":
+            return False
+        if meta_recheck and gorev_canli(meta_recheck):
+            return True
+        print(mesajlar.tr("err_watch_lost", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    return True
+
+
+def save_meta(task_dir: str, meta: dict[str, Any]) -> None:
+    """meta.json dosyasını benzersiz geçici dosya üzerinden atomik olarak yazar."""
+    _atomic_write_json(task_dir, "meta.json", meta)
+
+
+def load_meta(task_dir: str) -> dict[str, Any] | None:
+    """meta.json dosyasını yükler."""
+    meta_path = os.path.join(task_dir, "meta.json")
+    if not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
+def _require_agy_binary() -> bool:
+    """agy ikilisinin erişilebilir ve çalıştırılabilir olduğunu doğrular."""
+    agy_bin = get_agy_binary()
+    if not agy_bin or shutil.which(agy_bin) is None:
+        print(mesajlar.tr("err_agy_not_found", agy=agy_bin), file=sys.stderr)
+        return False
+    return True
+
+
+def _find_parallel_write_overlaps(
+    state_root: str, current_etiket: str, yaz_list: list[str]
+) -> list[tuple[str, str, str]]:
+    """Diğer canlı görevlerle yazma dizini örtüşmelerini döner."""
+    if not yaz_list or not os.path.isdir(state_root):
+        return []
+    overlaps: list[tuple[str, str, str]] = []
+    for entry in sorted(os.listdir(state_root)):
+        if entry == current_etiket:
+            continue
+        tdir = os.path.join(state_root, entry)
+        if not os.path.isdir(tdir):
+            continue
+        meta = load_meta(tdir)
+        if not meta or meta.get("durum") != "calisiyor" or not gorev_canli(meta):
+            continue
+        active_yaz = meta.get("yaz", [])
+        if not isinstance(active_yaz, list):
+            continue
+        for yeni_d in yaz_list:
+            for aktif_d in active_yaz:
+                if not isinstance(aktif_d, str) or not aktif_d:
+                    continue
+                if izinler.path_covers(aktif_d, yeni_d) or izinler.path_covers(
+                    yeni_d, aktif_d
+                ):
+                    overlaps.append((entry, yeni_d, aktif_d))
+                    break
+    return overlaps

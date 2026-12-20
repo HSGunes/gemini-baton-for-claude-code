@@ -1,10 +1,10 @@
 ---
-description: Bir uygulama veya inceleme işini Gemini alt ajanına devret (ajan); Claude doğrular
-argument-hint: <amaç, ilgili yollar/kapsam, kabul ölçütleri veya doğrulama komutu>
+description: Delegate an implementation or review task to the Gemini sub-agent (baton/ajan); Claude verifies
+argument-hint: <goal, relevant paths/scope, acceptance criteria, or verification command>
 ---
 
-Şu işi `baton-relay:ajan-yonetici` alt ajanına devret:
+Delegate the following task to the `baton-relay:ajan-yonetici` sub-agent:
 
 $ARGUMENTS
 
-Alt ajanı çağırmadan önce gerekiyorsa kod tabanına kısaca bak ve ona net bir hedef brifi ver: amaç ve neden, dış sözleşme/kısıtlar, ilgili dosyalar/dizinler, kabul ölçütleri ve doğrulama komutu (uygulama yerine salt okunur inceleme/teşhisse `/baton-relay:incele` kullan veya bunu açıkça belirt). İç tasarımı satır satır dikte etme; Gemini'ye kodu okuyup temiz çözümü kuracak alan bırak. Ortak kararlar varsa `baton pano yaz` ile paylaş; canlı soru-cevap köprüsü varsayılan açıktır (`--kopru-yok` ile kapatılır). Alt ajan döndüğünde sonucunu kullanıcıya özetle; "BAŞARILI" diyorsa doğrulama çıktısını veya kanıtları göster, "İZİN GEREKLİ" diyorsa eksik izin kuralını kullanıcıya sor.
+Before invoking the sub-agent, briefly inspect the codebase if needed and give it a clear goal brief: goal and rationale, external contracts/constraints, relevant files/directories, acceptance criteria, and verification command (for read-only review/diagnosis, use `/baton-relay:incele` or state read-only explicitly). Consider `--worktree` for parallel branch isolation. Do not dictate the internal design line by line — leave Gemini room to read the code and build a clean solution. Share cross-task decisions via `baton pano yaz`; the live MCP Q&A bridge is enabled by default (`--kopru-yok` disables it). When the sub-agent returns, summarize its result for the user: show verification output or evidence for "PASSED", and ask the user about missing rules for "PERMISSION NEEDED".

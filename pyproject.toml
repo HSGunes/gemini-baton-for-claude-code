@@ -16,6 +16,7 @@ baton = "ajan:main"
 ajan = "ajan:main"
 
 [tool.setuptools]
+packages = ["baton"]
 py-modules = ["ajan", "baton_kopru"]
 
 [tool.pytest.ini_options]

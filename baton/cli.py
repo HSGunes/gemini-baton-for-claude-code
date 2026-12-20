@@ -1,0 +1,2131 @@
+"""CLI command handlers and argparse entry point for Baton Relay."""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from typing import Any
+
+from baton import (
+    bekci,
+    doktor,
+    istatistik,
+    izinler,
+    katalog,
+    mesajlar,
+    ortam,
+    rapor,
+    worktree,
+)
+import baton_kopru
+
+
+def cmd_baslat(args: argparse.Namespace) -> None:
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    depth = baton_kopru.get_depth()
+    max_depth = baton_kopru.get_max_depth()
+    if depth >= max_depth:
+        print(
+            mesajlar.tr(
+                "err_recursion_blocked", depth=depth, max_depth=max_depth
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if getattr(args, "orkestra", False):
+        if args.model is not None:
+            print(mesajlar.tr("err_orkestra_ve_model"), file=sys.stderr)
+            sys.exit(1)
+        args.model = "orkestra"
+    izin_ekle = bool(getattr(args, "izin_ekle", False))
+    gecici_izin = bool(getattr(args, "gecici_izin", False))
+    if izin_ekle and gecici_izin:
+        print(mesajlar.tr("err_izin_bayraklari_cakisiyor"), file=sys.stderr)
+        sys.exit(1)
+    kopru_flag = bool(getattr(args, "kopru", False))
+    kopru_yok_flag = bool(getattr(args, "kopru_yok", False))
+    if kopru_flag and kopru_yok_flag:
+        print(mesajlar.tr("err_kopru_bayraklari_cakisiyor"), file=sys.stderr)
+        sys.exit(1)
+    if not ortam._require_agy_binary():
+        sys.exit(1)
+    settings_path = ortam.get_settings_path()
+
+    yaz_list = [
+        os.path.abspath(os.path.expanduser(p)) for p in (args.yaz or [])
+    ]
+    oku_list = [
+        os.path.abspath(os.path.expanduser(p)) for p in (args.oku or [])
+    ]
+    komut_list = [c.strip() for c in (args.komut or []) if c.strip()]
+    worktree_opt = getattr(args, "worktree", None)
+
+    git_repo_root = worktree.resolve_repo_for_task(yaz_list, oku_list)
+    git_base_sha = (
+        worktree.git_head_sha(git_repo_root) if git_repo_root else None
+    )
+    git_dirty_before = (
+        worktree.git_dirty_files(git_repo_root) if git_repo_root else []
+    )
+    wt_branch_requested: str | None = None
+    if worktree_opt is not None:
+        if not git_repo_root:
+            print(mesajlar.tr("err_worktree_not_git"), file=sys.stderr)
+            sys.exit(1)
+        if not git_base_sha:
+            print(mesajlar.tr("err_worktree_no_head"), file=sys.stderr)
+            sys.exit(1)
+        try:
+            wt_branch_requested = worktree.make_worktree_branch_name(
+                git_repo_root, etiket, str(worktree_opt)
+            )
+        except ValueError as e:
+            print(
+                mesajlar.tr("err_worktree_invalid_branch", branch=str(e)),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+    # 1. Görev metnini belirle
+    if args.gorev_dosyalari:
+        contents: list[str] = []
+        for fpath in args.gorev_dosyalari:
+            p = os.path.abspath(os.path.expanduser(fpath))
+            if not os.path.exists(p):
+                print(
+                    mesajlar.tr("err_task_file_not_found", fpath=fpath),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if os.path.isdir(p):
+                err_msg = (
+                    "is a directory"
+                    if mesajlar.get_lang() == "en"
+                    else "bir dizin"
+                )
+                print(
+                    mesajlar.tr(
+                        "err_task_file_unreadable", fpath=fpath, err=err_msg
+                    ),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    contents.append(f.read())
+            except (OSError, UnicodeDecodeError) as e:
+                err_msg = str(e).replace("\n", " ")
+                print(
+                    mesajlar.tr(
+                        "err_task_file_unreadable", fpath=fpath, err=err_msg
+                    ),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+        gorev_metni = "\n\n".join(contents)
+    elif args.mesaj:
+        gorev_metni = args.mesaj
+    else:
+        print(mesajlar.tr("err_task_input_required"), file=sys.stderr)
+        sys.exit(1)
+
+    # 2. Canlı görev kontrolü
+    if os.path.exists(task_dir):
+        meta = ortam.load_meta(task_dir)
+        if meta and meta.get("durum") == "calisiyor":
+            pid = meta.get("pid")
+            if ortam.gorev_canli(meta):
+                print(
+                    mesajlar.tr("err_task_running", etiket=etiket, pid=pid),
+                    file=sys.stderr,
+                )
+                sys.exit(3)
+        # Bitmiş veya ölü görev varsa arşivle
+        old_meta = ortam.load_meta(task_dir)
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        archive_dir = f"{task_dir}.{ts}"
+        i = 1
+        while os.path.exists(archive_dir):
+            archive_dir = f"{task_dir}.{ts}-{i}"
+            i += 1
+        shutil.move(task_dir, archive_dir)
+        if (
+            old_meta
+            and old_meta.get("worktree_path")
+            and old_meta.get("worktree_repo_root")
+        ):
+            old_wt = os.path.abspath(str(old_meta["worktree_path"]))
+            abs_task = os.path.abspath(task_dir)
+            if old_wt == os.path.join(abs_task, "worktree"):
+                archived_wt = os.path.join(
+                    os.path.abspath(archive_dir), "worktree"
+                )
+                old_meta["worktree_path"] = archived_wt
+                ortam.save_meta(archive_dir, old_meta)
+                worktree.repair_worktree(
+                    str(old_meta["worktree_repo_root"]), archived_wt
+                )
+
+    # 3. İzin ön kontrolü
+    session_settings: dict[str, Any] | None = None
+    if gecici_izin:
+        try:
+            session_settings = izinler.build_session_settings(
+                yaz_list, komut_list, settings_path
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+    else:
+        missing_permissions = izinler.check_permissions(
+            yaz_list, komut_list, settings_path
+        )
+        if missing_permissions:
+            if izin_ekle:
+                try:
+                    bak = izinler.add_permissions(
+                        missing_permissions, settings_path
+                    )
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    sys.exit(1)
+                print(mesajlar.tr("permissions_added", bak=bak))
+                for r in missing_permissions:
+                    print(f"  + {r}")
+            else:
+                print(
+                    mesajlar.tr("err_missing_permissions"),
+                    file=sys.stderr,
+                )
+                for r in missing_permissions:
+                    print(f"  {r}", file=sys.stderr)
+                print(mesajlar.tr("hint_add_permissions"), file=sys.stderr)
+                sys.exit(2)
+
+    # 4. Dizin, isteğe bağlı worktree ve GEMINI.md hazırlığı
+    os.makedirs(task_dir, exist_ok=True)
+    wt_path: str | None = None
+    wt_branch: str | None = None
+    orijinal_yaz: list[str] = []
+    effective_yaz_list = list(yaz_list)
+    effective_oku_list = list(oku_list)
+    if worktree_opt is not None and git_repo_root and wt_branch_requested:
+        try:
+            wt_path, wt_branch = worktree.create_worktree(
+                git_repo_root,
+                os.path.join(task_dir, "worktree"),
+                wt_branch_requested,
+            )
+        except (ValueError, RuntimeError) as e:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            print(
+                mesajlar.tr("err_worktree_create", err=e), file=sys.stderr
+            )
+            sys.exit(1)
+        orijinal_yaz = list(yaz_list)
+        effective_yaz_list = worktree.remap_paths_to_worktree(
+            yaz_list, git_repo_root, wt_path
+        )
+        effective_oku_list = worktree.remap_paths_to_worktree(
+            oku_list, git_repo_root, wt_path
+        )
+        if not effective_yaz_list and not effective_oku_list:
+            effective_oku_list = [wt_path]
+        try:
+            session_settings = izinler.build_session_settings(
+                effective_yaz_list, komut_list, settings_path
+            )
+        except ValueError as e:
+            worktree.remove_worktree(git_repo_root, wt_path)
+            shutil.rmtree(task_dir, ignore_errors=True)
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+
+    for aktif_etiket, yeni_d, aktif_d in ortam._find_parallel_write_overlaps(
+        state_root, etiket, effective_yaz_list
+    ):
+        print(
+            mesajlar.tr(
+                "warn_parallel_write_overlap",
+                dizin=yeni_d,
+                aktif=aktif_etiket,
+                aktif_dizin=aktif_d,
+            ),
+            file=sys.stderr,
+        )
+
+    calisma_dir = os.path.join(task_dir, "calisma")
+    os.makedirs(calisma_dir, exist_ok=True)
+
+    oturum_ayarlari_path: str | None = None
+    if session_settings is not None:
+        ortam._atomic_write_json(
+            task_dir, "oturum_ayarlari.json", session_settings
+        )
+        oturum_ayarlari_path = os.path.join(task_dir, "oturum_ayarlari.json")
+
+    serbest_cikti = bool(getattr(args, "serbest_cikti", False))
+    rapor_sema_path: str | None = None
+    if not serbest_cikti:
+        ortam._atomic_write_json(
+            task_dir, "rapor_sema.json", rapor.RAPOR_JSON_SCHEMA
+        )
+        rapor_sema_path = os.path.join(task_dir, "rapor_sema.json")
+
+    env_kopru_raw = os.environ.get("AJAN_KOPRU", "").strip().lower()
+    if kopru_flag:
+        use_kopru = True
+    elif kopru_yok_flag:
+        use_kopru = False
+    elif env_kopru_raw in ("0", "false", "no", "hayir"):
+        use_kopru = False
+    else:
+        use_kopru = True
+    script_path = ortam.get_cli_entrypoint()
+    if use_kopru:
+        baton_kopru.write_agy_bridge_plugin(
+            calisma_dir,
+            script_path,
+            etiket,
+            state_root,
+        )
+
+    gemini_content = rapor.build_gemini_md(
+        effective_yaz_list,
+        komut_list,
+        gorev_metni,
+        kopru=use_kopru,
+        worktree_path=wt_path,
+        worktree_branch=wt_branch,
+    )
+    gemini_path = os.path.join(task_dir, "GEMINI.md")
+    with open(gemini_path, "w", encoding="utf-8") as gf:
+        gf.write(gemini_content)
+
+    calisma_gemini = os.path.join(calisma_dir, "GEMINI.md")
+    try:
+        if os.path.islink(calisma_gemini) or os.path.exists(calisma_gemini):
+            os.remove(calisma_gemini)
+        os.symlink("../GEMINI.md", calisma_gemini)
+    except Exception:
+        shutil.copy2(gemini_path, calisma_gemini)
+
+    # 5. Sandbox belirleme: --sandbox yoksa ve komut yoksa daima sandbox
+    use_sandbox = bool(args.sandbox or (len(komut_list) == 0))
+
+    initial_meta: dict[str, Any] = {
+        "etiket": etiket,
+        "model": args.model,
+        "effort": args.effort,
+        "yaz": effective_yaz_list,
+        "oku": effective_oku_list,
+        "orijinal_yaz": orijinal_yaz,
+        "komut": komut_list,
+        "sure": args.sure,
+        "sandbox": use_sandbox,
+        "gecici_izin": gecici_izin,
+        "oturum_ayarlari": oturum_ayarlari_path,
+        "serbest_cikti": serbest_cikti,
+        "rapor_sema": rapor_sema_path,
+        "kopru": use_kopru,
+        "worktree_path": wt_path,
+        "worktree_branch": wt_branch,
+        "worktree_repo_root": git_repo_root if wt_path else None,
+        "git_repo_root": git_repo_root,
+        "git_base_sha": git_base_sha,
+        "git_dirty_before": git_dirty_before,
+        "durum": "calisiyor",
+        "baslangic_zamani": datetime.now().isoformat(),
+        "pid": None,
+        "bekci_pid": None,
+        "tur": 1,
+        "turler": [],
+        "dogrulama": [],
+        "son_adim": None,
+        "yazilan_dosyalar": [],
+        "calistirilan_komutlar": [],
+        "reddedilen_eylemler": [],
+        "token_toplami": {
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+        },
+        "sure_s": 0.0,
+        "conversation_id": None,
+        "hata": None,
+    }
+    ortam.save_meta(task_dir, initial_meta)
+
+    # 6. Bekçi sürecini başlat
+    bekci_proc = subprocess.Popen(
+        [sys.executable, script_path, "_bekci", etiket],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    # bekçi kendi meta yazımından önce okunursa da canlı görünsün; bekçinin yazdığı pid/baslangic_zamani korunur
+    ortam._record_bekci_pid(task_dir, initial_meta, bekci_proc.pid)
+
+    if args.bekle:
+        code = wait_for_tasks([etiket], zaman_asimi=None)
+        sys.exit(code)
+    else:
+        print(mesajlar.tr("task_started_bg", etiket=etiket))
+        sys.exit(0)
+
+
+def calistir_devam(
+    etiket: str,
+    mesaj: str,
+    bekle: bool = False,
+    zaman_asimi: float | None = None,
+) -> int:
+    state_root = ortam.get_state_root()
+    try:
+        task_dir = ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        return 1
+    if not ortam._require_agy_binary():
+        return 1
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        return 1
+
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        return 1
+
+    if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr("err_task_not_finished", etiket=etiket),
+            file=sys.stderr,
+        )
+        return 1
+
+    conversation_id = meta.get("conversation_id")
+    if not conversation_id:
+        print(mesajlar.tr("err_no_conv_id", etiket=etiket), file=sys.stderr)
+        return 1
+
+    current_tur = meta.get("tur", 1)
+    turler = meta.get("turler", [])
+    tur_entry: dict[str, Any] = {
+        "tur": current_tur,
+        "baslangic": meta.get("baslangic_zamani")
+        or datetime.now().isoformat(),
+        "sure_s": meta.get("sure_s", 0),
+        "durum": ortam.effective_task_status(meta),
+        "son_adim": meta.get("son_adim"),
+        "yazilan_dosyalar": list(meta.get("yazilan_dosyalar", [])),
+        "calistirilan_komutlar": list(
+            meta.get("calistirilan_komutlar", [])
+        ),
+        "reddedilen_eylemler": list(meta.get("reddedilen_eylemler", [])),
+    }
+    if meta.get("takip_mesaji"):
+        tur_entry["takip_mesaji"] = meta["takip_mesaji"]
+    turler.append(tur_entry)
+    meta["turler"] = turler
+    meta["tur"] = current_tur + 1
+    meta["durum"] = "calisiyor"
+    meta["baslangic_zamani"] = datetime.now().isoformat()
+    meta["sure_s"] = 0.0
+    meta["takip_mesaji"] = mesaj
+    meta["hata"] = None
+    meta["pid"] = None  # önceki turun agy pid'i ölü; yenisini bekçi yazar
+    meta["bekci_pid"] = None
+    ortam.save_meta(task_dir, meta)
+
+    # Takip mesajı yalnız -p ile gönderilir (GEMINI.md şişirilmez); kayıt ayrı dosyada tutulur.
+    takip_log_path = os.path.join(task_dir, "takip_gecmisi.md")
+    with open(takip_log_path, "a", encoding="utf-8") as f:
+        f.write(f"## Round {meta['tur']}\n{mesaj}\n\n")
+
+    script_path = ortam.get_cli_entrypoint()
+    bekci_proc = subprocess.Popen(
+        [sys.executable, script_path, "_bekci", etiket],
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    ortam._record_bekci_pid(task_dir, meta, bekci_proc.pid)
+
+    if bekle:
+        return wait_for_tasks([etiket], zaman_asimi=zaman_asimi)
+    else:
+        print(
+            mesajlar.tr(
+                "task_started_round", etiket=etiket, tur=meta["tur"]
+            )
+        )
+        return 0
+
+
+def cmd_devam(args: argparse.Namespace) -> None:
+    code = calistir_devam(args.etiket, args.mesaj, bekle=args.bekle)
+    sys.exit(code)
+
+
+def cmd_dogrula(args: argparse.Namespace) -> None:
+    etiket = args.etiket
+    komut = args.test
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    # 1. ETIKET "bitti", "hata" ya da "kayip" durumunda olmalı (canlı çalışıyorsa önce bekle)
+    if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr("err_task_not_finished_verify", etiket=etiket),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    durum = ortam.effective_task_status(meta)
+    if durum not in ("bitti", "hata", "kayip"):
+        print(
+            mesajlar.tr(
+                "err_task_not_verifiable", etiket=etiket, durum=durum
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    cwd = None
+    if args.cwd:
+        cwd = os.path.abspath(os.path.expanduser(args.cwd))
+        if not os.path.isdir(cwd):
+            print(
+                mesajlar.tr("err_cwd_not_found", cwd=args.cwd), file=sys.stderr
+            )
+            sys.exit(1)
+    elif meta.get("worktree_path") and os.path.isdir(
+        str(meta["worktree_path"])
+    ):
+        cwd = str(meta["worktree_path"])
+
+    max_duzeltme = max(0, args.tur)
+    duzeltme_sayisi = 0
+    deneme = 1
+    son_cikti = ""
+    while True:
+        cikis, cikti = bekci.run_dogrulama_komut(
+            komut, cwd=cwd, zaman_asimi=args.zaman_asimi
+        )
+        son_cikti = cikti
+        if cikis == 0:
+            ortam._append_dogrulama_record(task_dir, meta, deneme, komut, 0, "")
+            print("DOGRULANDI")
+            sys.exit(0)
+
+        # Başarısızlık kaydı
+        ozet = rapor.extract_dogrulama_ozet(cikti)
+        ortam._append_dogrulama_record(
+            task_dir, meta, deneme, komut, cikis, ozet
+        )
+
+        if duzeltme_sayisi >= max_duzeltme:
+            break
+
+        son = rapor.extract_dogrulama_kesit(cikti)
+        if mesajlar.get_lang() == "en":
+            mesaj = (
+                f"Verification failed: {komut}\n"
+                f"```\n{son}\n```\n"
+                "Fix the root cause; do not relax tests. If a task or test assumption "
+                "genuinely conflicts with the codebase, report it in acik_konular."
+            )
+        else:
+            mesaj = (
+                f"Doğrulama başarısız: {komut}\n"
+                f"```\n{son}\n```\n"
+                "Kök nedeni düzelt, testleri gevşetme. Görev veya test varsayımında "
+                "gerçek bir çelişki görürsen uydurma yama yapma, acik_konular'da bildir."
+            )
+
+        duzeltme_sayisi += 1
+        code = calistir_devam(etiket, mesaj, bekle=True)
+        if code != 0:
+            break
+
+        meta_after = ortam.load_meta(task_dir)
+        if meta_after:
+            meta = meta_after
+        else:
+            break
+
+        durum = ortam.effective_task_status(meta)
+        if durum not in ("bitti", "hata", "kayip"):
+            break
+
+        deneme += 1
+
+    if son_cikti.strip():
+        print("\n".join(son_cikti.splitlines()[-20:]), file=sys.stderr)
+    print(f"DOGRULANAMADI ({duzeltme_sayisi} tur)")
+    sys.exit(1)
+
+
+def cmd_durum(args: argparse.Namespace) -> None:
+    state_root = ortam.get_state_root()
+    etiketler: list[str] = []
+    if args.etiket is not None:
+        ortam.require_task_dir(args.etiket, state_root)
+        etiketler = [args.etiket]
+    else:
+        if os.path.exists(state_root):
+            for entry in sorted(os.listdir(state_root)):
+                tdir = os.path.join(state_root, entry)
+                if os.path.isdir(tdir) and os.path.exists(
+                    os.path.join(tdir, "meta.json")
+                ):
+                    etiketler.append(entry)
+
+    items: list[dict[str, Any]] = []
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    for etiket in etiketler:
+        task_dir = os.path.join(state_root, etiket)
+        meta = ortam.load_meta(task_dir)
+        if not meta:
+            continue
+
+        durum = ortam.effective_task_status(meta)
+
+        sure = meta.get("sure_s", 0)
+        tokens = (
+            meta.get("token_toplami", {}).get("total_tokens", 0)
+            if isinstance(meta.get("token_toplami"), dict)
+            else 0
+        )
+        yazilan_sayisi = len(meta.get("yazilan_dosyalar", []))
+        son_adim = meta.get("son_adim") or "-"
+        bekleyen_sorular = (
+            baton_kopru.bekleyen_sorulari_getir(kopru_db, etiket=etiket)
+            if durum == "calisiyor"
+            else []
+        )
+        if bekleyen_sorular:
+            son_adim = mesajlar.tr(
+                "step_waiting_answer", soru_id=bekleyen_sorular[0]["id"]
+            )
+        model = meta.get("model") or "-"
+        tur = meta.get("tur", 1)
+
+        dogrulama_sonucu = "-"
+        dogrulama_list = meta.get("dogrulama")
+        if isinstance(dogrulama_list, list) and dogrulama_list:
+            son_dog = dogrulama_list[-1]
+            if isinstance(son_dog, dict):
+                cikis = son_dog.get("cikis")
+                dogrulama_sonucu = "✓" if cikis == 0 else "✗"
+
+        item_entry: dict[str, Any] = {
+            "etiket": etiket,
+            "model": model,
+            "durum": durum,
+            "dogrulama": dogrulama_sonucu,
+            "tur": tur,
+            "sure": sure,
+            "toplam_sure": meta.get("toplam_sure_s", sure),
+            "son_adim": son_adim,
+            "yazilan_dosya_sayisi": yazilan_sayisi,
+            "token": tokens,
+        }
+        if meta.get("worktree_path"):
+            item_entry["worktree_path"] = meta.get("worktree_path")
+            item_entry["worktree_branch"] = meta.get("worktree_branch")
+        if bekleyen_sorular:
+            item_entry["bekleyen_soru"] = bekleyen_sorular[0]
+        items.append(item_entry)
+
+    if args.json:
+        if args.etiket:
+            print(
+                json.dumps(
+                    items[0] if items else {}, indent=2, ensure_ascii=False
+                )
+            )
+        else:
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+        return
+
+    if not items:
+        print(mesajlar.tr("no_registered_tasks"))
+        return
+
+    headers = list(
+        mesajlar.MESSAGES.get(mesajlar.get_lang(), mesajlar.MESSAGES["tr"])[
+            "headers"
+        ]
+    )
+    rows: list[list[str]] = []
+    for it in items:
+        sure_val = it["sure"]
+        sure_str = (
+            f"{sure_val:.1f}s"
+            if isinstance(sure_val, (int, float))
+            else str(sure_val)
+        )
+        rows.append(
+            [
+                str(it["etiket"]),
+                str(it["model"]),
+                str(it["durum"]),
+                str(it["dogrulama"]),
+                str(it["tur"]),
+                sure_str,
+                str(it["son_adim"]),
+                str(it["yazilan_dosya_sayisi"]),
+                str(it["token"]),
+            ]
+        )
+
+    col_widths = [len(h) for h in headers]
+    for row in rows:
+        for idx, cell in enumerate(row):
+            col_widths[idx] = max(col_widths[idx], len(cell))
+
+    header_line = "  ".join(
+        h.ljust(col_widths[i]) for i, h in enumerate(headers)
+    )
+    sep_line = "  ".join("-" * col_widths[i] for i in range(len(headers)))
+    print(header_line)
+    print(sep_line)
+    for row in rows:
+        print("  ".join(cell.ljust(col_widths[i]) for i, cell in enumerate(row)))
+
+
+def wait_for_tasks(
+    target_etikets: list[str] | None, zaman_asimi: float | None = None
+) -> int:
+    """
+    Belirtilen görevler bitene kadar bekler.
+    Her biri için tek satır özet yazar. Hepsi 'bitti' ise 0, aksi 1 döner.
+    """
+    state_root = ortam.get_state_root()
+    if target_etikets:
+        for etiket in target_etikets:
+            try:
+                ortam.validate_etiket(etiket, state_root)
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                return 1
+    else:
+        target_etikets = []
+        if os.path.exists(state_root):
+            for entry in sorted(os.listdir(state_root)):
+                tdir = os.path.join(state_root, entry)
+                meta = ortam.load_meta(tdir)
+                if meta and meta.get("durum") == "calisiyor":
+                    target_etikets.append(entry)
+
+    if not target_etikets:
+        return 0
+
+    start_wait = time.time()
+    finished: dict[str, str] = {}
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+
+    while True:
+        all_done = True
+        for etiket in target_etikets:
+            if etiket in finished:
+                continue
+            task_dir = os.path.join(state_root, etiket)
+            meta = ortam.load_meta(task_dir)
+            if not meta:
+                finished[etiket] = "kayip"
+                continue
+
+            durum = meta.get("durum")
+            if durum == "calisiyor":
+                if not ortam.gorev_canli(meta):
+                    meta_recheck = ortam.load_meta(task_dir)
+                    if meta_recheck:
+                        recheck_durum = meta_recheck.get("durum")
+                        if recheck_durum != "calisiyor":
+                            finished[etiket] = str(recheck_durum)
+                        elif ortam.gorev_canli(meta_recheck):
+                            all_done = False
+                        else:
+                            finished[etiket] = "kayip"
+                    else:
+                        finished[etiket] = "kayip"
+                else:
+                    bekleyen = baton_kopru.bekleyen_sorulari_getir(
+                        kopru_db, etiket=etiket
+                    )
+                    if bekleyen:
+                        q = bekleyen[0]
+                        print(
+                            mesajlar.tr(
+                                "wait_question",
+                                etiket=etiket,
+                                soru_id=q["id"],
+                                soru=q["soru"],
+                            )
+                        )
+                        if q.get("baglam"):
+                            print(
+                                mesajlar.tr(
+                                    "wait_question_ctx", baglam=q["baglam"]
+                                )
+                            )
+                        print(
+                            mesajlar.tr(
+                                "wait_question_hint",
+                                etiket=etiket,
+                                soru_id=q["id"],
+                            )
+                        )
+                        return 4
+                    all_done = False
+            else:
+                finished[etiket] = str(durum)
+
+        if all_done:
+            break
+
+        if zaman_asimi is not None and (time.time() - start_wait) >= zaman_asimi:
+            for etiket in target_etikets:
+                if etiket not in finished:
+                    finished[etiket] = "zaman_asimi"
+            break
+
+        elapsed_wait = time.time() - start_wait
+        if elapsed_wait < 0.5:
+            time.sleep(0.02)
+        elif elapsed_wait < 2.0:
+            time.sleep(0.05)
+        else:
+            time.sleep(0.2)
+
+    all_bitti = True
+    for etiket in target_etikets:
+        task_dir = os.path.join(state_root, etiket)
+        meta = ortam.load_meta(task_dir) or {}
+        st = finished.get(etiket, "bilinmiyor")
+        sure = meta.get("sure_s", 0.0)
+        tur = meta.get("tur", 1)
+        yazilan = len(meta.get("yazilan_dosyalar", []))
+        hata = meta.get("hata")
+
+        if st == "bitti":
+            print(
+                mesajlar.tr(
+                    "wait_completed",
+                    etiket=etiket,
+                    tur=tur,
+                    sure=sure,
+                    yazilan=yazilan,
+                )
+            )
+        elif st == "hata":
+            all_bitti = False
+            msg = f": {hata}" if hata else ""
+            print(
+                mesajlar.tr(
+                    "wait_error",
+                    etiket=etiket,
+                    msg=msg,
+                    tur=tur,
+                    sure=sure,
+                )
+            )
+            if rapor.is_invalid_model_error(task_dir, meta, durum=st):
+                print(mesajlar.tr("hint_invalid_model"))
+        elif st == "kayip":
+            all_bitti = False
+            print(mesajlar.tr("wait_lost", etiket=etiket))
+        elif st == "iptal":
+            all_bitti = False
+            print(mesajlar.tr("wait_cancelled", etiket=etiket))
+        else:
+            all_bitti = False
+            print(mesajlar.tr("wait_other", etiket=etiket, st=st, tur=tur))
+
+    return 0 if all_bitti else 1
+
+
+def cmd_bekle(args: argparse.Namespace) -> None:
+    target_etikets = args.etiketler if args.etiketler else None
+    code = wait_for_tasks(target_etikets, zaman_asimi=args.zaman_asimi)
+    sys.exit(code)
+
+
+def _print_report_error_details(
+    task_dir: str, meta: dict[str, Any] | None
+) -> None:
+    """Görev hata durumundaysa rapor çıktısına hata ve model ipucunu ekler."""
+    if not meta or meta.get("durum") != "hata":
+        return
+    if meta.get("hata"):
+        print(mesajlar.tr("report_error", err=meta["hata"]))
+    if rapor.is_invalid_model_error(task_dir, meta):
+        print(mesajlar.tr("hint_invalid_model"))
+
+
+def cmd_rapor(args: argparse.Namespace) -> None:
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    if args.ham:
+        yanit_path = os.path.join(task_dir, "yanit.md")
+        if os.path.exists(yanit_path):
+            with open(yanit_path, "r", encoding="utf-8") as f:
+                print(f.read())
+        else:
+            print(mesajlar.tr("no_response_yet"))
+        return
+
+    meta = ortam.load_meta(task_dir)
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    kopru_sorulari = baton_kopru.sorulari_listele(
+        kopru_db, etiket=etiket, sadece_bekleyen=False
+    )
+    kopru_mesajlari = baton_kopru.mesajlari_oku(
+        kopru_db,
+        kanal=etiket,
+        sadece_okunmamis=False,
+        limit=10,
+        okundu_isaretle=False,
+    )
+    rapor_path = os.path.join(task_dir, "rapor.json")
+    rapor_data: dict[str, Any] | None = None
+    if os.path.exists(rapor_path):
+        try:
+            with open(rapor_path, "r", encoding="utf-8") as f:
+                loaded_rapor = json.load(f)
+                if isinstance(loaded_rapor, dict):
+                    rapor_data = loaded_rapor
+        except Exception as e:
+            print(mesajlar.tr("err_report_read", err=e), file=sys.stderr)
+            sys.exit(1)
+
+    if getattr(args, "json", False):
+        payload: dict[str, Any] = {
+            "etiket": etiket,
+            "durum": ortam.effective_task_status(meta) if meta else None,
+            "tur": meta.get("tur", 1) if meta else None,
+            "model": meta.get("model") if meta else None,
+            "sure_s": meta.get("sure_s", 0.0) if meta else 0.0,
+            "rapor": rapor_data,
+            "reddedilen_eylemler": list(
+                (rapor_data or {}).get("reddedilen_eylemler")
+                or ((meta or {}).get("reddedilen_eylemler") or [])
+            ),
+            "hata": meta.get("hata") if meta else None,
+            "worktree_path": meta.get("worktree_path") if meta else None,
+            "worktree_branch": meta.get("worktree_branch") if meta else None,
+            "kopru_sorulari": kopru_sorulari,
+            "kopru_mesajlari": kopru_mesajlari,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    if rapor_data is None:
+        print(mesajlar.tr("no_report_yet"))
+        _print_report_error_details(task_dir, meta)
+        return
+
+    basarili_val = rapor_data.get("basarili")
+    if basarili_val is True:
+        basarili_str = mesajlar.tr("yes")
+    elif basarili_val is False:
+        basarili_str = mesajlar.tr("no")
+    else:
+        basarili_str = mesajlar.tr("not_specified")
+
+    print(mesajlar.tr("report_title", etiket=etiket))
+    print(mesajlar.tr("report_success", val=basarili_str))
+    if meta and meta.get("worktree_path"):
+        print(
+            mesajlar.tr(
+                "report_worktree",
+                path=meta["worktree_path"],
+                branch=meta.get("worktree_branch") or "-",
+            )
+        )
+    print(mesajlar.tr("report_summary", ozet=rapor_data.get("ozet", "-")))
+
+    degisen = rapor_data.get("degisen_dosyalar", [])
+    print(mesajlar.tr("report_changed_files"))
+    if degisen:
+        for d in degisen:
+            print(f"  - {d}")
+    else:
+        print(mesajlar.tr("none_item"))
+
+    testler = rapor_data.get("calistirilan_testler", [])
+    print(mesajlar.tr("report_tests"))
+    if testler:
+        for t in testler:
+            print(f"  - {t}")
+    else:
+        print(mesajlar.tr("none_item"))
+
+    acik = rapor_data.get("acik_konular", [])
+    print(mesajlar.tr("report_open_issues"))
+    if acik:
+        for a in acik:
+            print(f"  - {a}")
+    else:
+        print(mesajlar.tr("none_item"))
+
+    reddedilen = rapor_data.get("reddedilen_eylemler")
+    if not reddedilen and isinstance(meta, dict):
+        reddedilen = meta.get("reddedilen_eylemler")
+    if reddedilen:
+        print(mesajlar.tr("report_denied_actions"))
+        for act in reddedilen:
+            print(f"  - {act}")
+
+    if kopru_sorulari:
+        print(mesajlar.tr("report_bridge_questions"))
+        for q in kopru_sorulari:
+            yanit_txt = f" -> {q['yanit']}" if q.get("yanit") else ""
+            print(f"  - [{q['durum']}] {q['id']}: {q['soru']}{yanit_txt}")
+
+    if kopru_mesajlari:
+        print(mesajlar.tr("report_bridge_messages"))
+        for m in kopru_mesajlari:
+            konu_ek = f" [{m['konu']}]" if m.get("konu") else ""
+            print(f"  - {m['gonderen']} -> {m['alici']}{konu_ek}: {m['icerik']}")
+
+    _print_report_error_details(task_dir, meta)
+
+
+def cmd_diff(args: argparse.Namespace) -> None:
+    """Görevin worktree veya yazdığı dosyalarla sınırlı git diff çıktısını gösterir."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    stat_only = bool(getattr(args, "stat", False))
+    result = worktree.collect_task_diff(meta, task_dir, stat_only=stat_only)
+    if result.get("error") == "not_git":
+        print(mesajlar.tr("err_diff_not_git", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        sys.exit(0)
+    if not result.get("has_changes"):
+        print(mesajlar.tr("no_diff_changes", etiket=etiket))
+        sys.exit(0)
+    if stat_only:
+        if result.get("stat"):
+            print(result["stat"])
+        untracked = result.get("untracked") or []
+        if untracked:
+            print("Untracked:")
+            for uf in untracked:
+                print(f"  + {uf}")
+    else:
+        print(result.get("diff") or result.get("stat") or "")
+
+
+def cmd_istatistik(args: argparse.Namespace) -> None:
+    """Son N gündeki görev başarı, süre, token ve reddedilen eylem istatistiklerini gösterir."""
+    state_root = ortam.get_state_root()
+    gun = int(getattr(args, "gun", 30))
+    stats = istatistik.collect_stats(state_root, gun=gun)
+    if getattr(args, "json", False):
+        print(json.dumps(stats, indent=2, ensure_ascii=False))
+        return
+    print(istatistik.format_stats(stats))
+
+
+def cmd_izle(args: argparse.Namespace) -> None:
+    tumu = bool(getattr(args, "tumu", False))
+    etiket = getattr(args, "etiket", None)
+    if (tumu and etiket is not None) or (not tumu and not etiket):
+        print(mesajlar.tr("err_watch_args"), file=sys.stderr)
+        sys.exit(1)
+    state_root = ortam.get_state_root()
+    if tumu:
+        istatistik.watch_all_tasks(
+            state_root,
+            aralik=float(getattr(args, "aralik", 1.0) or 1.0),
+            tek_kare=bool(getattr(args, "tek_kare", False)),
+        )
+        return
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    olaylar_path = os.path.join(task_dir, "olaylar.jsonl")
+    print(mesajlar.tr("watching_events", etiket=etiket))
+
+    waited = 0
+    while not os.path.exists(olaylar_path) and waited < 50:
+        if not ortam._is_izle_active(task_dir, etiket):
+            break
+        time.sleep(0.1)
+        waited += 1
+
+    if not os.path.exists(olaylar_path):
+        print(mesajlar.tr("event_file_not_found"))
+        return
+
+    with open(olaylar_path, "r", encoding="utf-8") as f:
+        try:
+            while True:
+                line = f.readline()
+                if line:
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    try:
+                        ev = json.loads(line_str)
+                        ev_type = ev.get("event")
+                        ts = datetime.now().strftime("%H:%M:%S")
+                        if ev_type == "init":
+                            print(
+                                f"[{ts}] BAŞLANGIÇ: Model={ev.get('init', {}).get('model')}"
+                            )
+                        elif ev_type == "step_update":
+                            su = ev.get("step_update", {})
+                            s_idx = su.get("step_index", 0)
+                            t_name = su.get("tool_name")
+                            if t_name:
+                                t_info = su.get("tool_info", {})
+                                params = (
+                                    t_info.get("parameters", {})
+                                    if isinstance(t_info, dict)
+                                    else {}
+                                )
+                                detail = (
+                                    rapor.extract_file_path(params)
+                                    or rapor.extract_command(params)
+                                    or ""
+                                )
+                                print(
+                                    f"[{ts}] ADIM {s_idx}: {t_name} {detail}".strip()
+                                )
+                            elif su.get("step_type"):
+                                print(
+                                    f"[{ts}] ADIM {s_idx}: {su.get('step_type')}"
+                                )
+                        elif ev_type == "result":
+                            res = ev.get("result", {})
+                            print(
+                                f"[{ts}] SONUÇ: {res.get('status')} ({res.get('duration_seconds')}s)"
+                            )
+                    except Exception:
+                        pass
+                else:
+                    if not ortam._is_izle_active(task_dir, etiket):
+                        break
+                    time.sleep(0.2)
+        except KeyboardInterrupt:
+            print(mesajlar.tr("watching_stopped"))
+
+
+def cmd_iptal(args: argparse.Namespace) -> None:
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    if meta.get("durum") != "calisiyor" or not ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr(
+                "err_task_not_running",
+                etiket=etiket,
+                durum=meta.get("durum", "bilinmiyor"),
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    pid = meta.get("pid")
+    bekci_pid = meta.get("bekci_pid")
+
+    # Önce meta'ya durum="iptal" yaz (bekçi yarışını önler)
+    meta["durum"] = "iptal"
+    ortam.save_meta(task_dir, meta)
+
+    # SIGTERM gönder (önce agy süreç grubu, sonra bekçi)
+    if pid and ortam.is_pid_alive(pid):
+        try:
+            pgid = os.getpgid(pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except Exception:
+                pass
+
+    if bekci_pid and ortam.is_pid_alive(bekci_pid):
+        try:
+            os.kill(bekci_pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+    # 5 saniye boyunca sonlanmayı bekle
+    start_t = time.time()
+    while time.time() - start_t < 5.0:
+        pid_alive = bool(pid and ortam.is_pid_alive(pid))
+        bekci_alive = bool(bekci_pid and ortam.is_pid_alive(bekci_pid))
+        if not pid_alive and not bekci_alive:
+            break
+        time.sleep(0.05)
+    else:
+        # Hala canlıysa SIGKILL
+        if pid and ortam.is_pid_alive(pid):
+            try:
+                pgid = os.getpgid(pid)
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except Exception:
+                    pass
+        if bekci_pid and ortam.is_pid_alive(bekci_pid):
+            try:
+                os.kill(bekci_pid, signal.SIGKILL)
+            except Exception:
+                pass
+
+    # Bekçi, ölmeden önce kendi sözlüğüyle "calisiyor" yazmış olabilir; iptali kalıcı yap.
+    final_meta = ortam.load_meta(task_dir) or meta
+    if final_meta.get("durum") != "iptal":
+        final_meta["durum"] = "iptal"
+        ortam.save_meta(task_dir, final_meta)
+    baton_kopru.sorulari_iptal_et(
+        baton_kopru.get_kopru_db_path(state_root), etiket
+    )
+    print(mesajlar.tr("task_cancelled", etiket=etiket))
+
+
+def cmd_temizle(args: argparse.Namespace) -> None:
+    gun = args.gun
+    state_root = ortam.get_state_root()
+    if not os.path.exists(state_root):
+        print(mesajlar.tr("no_tasks_to_clean"))
+        return
+
+    now = time.time()
+    cutoff = now - (gun * 86400)
+    cleaned = 0
+    for entry in os.listdir(state_root):
+        tdir = os.path.join(state_root, entry)
+        if not os.path.isdir(tdir):
+            continue
+        meta = ortam.load_meta(tdir)
+        if meta is None:
+            continue
+        if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+            continue
+
+        try:
+            mtime = os.path.getmtime(tdir)
+            if mtime < cutoff:
+                if meta.get("worktree_path") and meta.get("worktree_repo_root"):
+                    worktree.remove_worktree(
+                        str(meta["worktree_repo_root"]),
+                        str(meta["worktree_path"]),
+                    )
+                shutil.rmtree(tdir)
+                print(mesajlar.tr("task_deleted", entry=entry))
+                cleaned += 1
+        except Exception:
+            pass
+    print(mesajlar.tr("tasks_cleaned", cleaned=cleaned))
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    db_cleaned = baton_kopru.kopru_temizle(kopru_db, gun=gun)
+    if db_cleaned["mesaj"] or db_cleaned["soru"]:
+        print(
+            mesajlar.tr(
+                "bridge_cleaned",
+                mesaj=db_cleaned["mesaj"],
+                soru=db_cleaned["soru"],
+            )
+        )
+
+
+def cmd_izin_kontrol(args: argparse.Namespace) -> None:
+    settings_path = ortam.get_settings_path()
+    yaz_list = [
+        os.path.abspath(os.path.expanduser(p)) for p in (args.yaz or [])
+    ]
+    komut_list = [c.strip() for c in (args.komut or []) if c.strip()]
+
+    missing = izinler.check_permissions(yaz_list, komut_list, settings_path)
+    if missing:
+        if getattr(args, "izin_ekle", False):
+            try:
+                bak = izinler.add_permissions(missing, settings_path)
+            except ValueError as e:
+                print(str(e), file=sys.stderr)
+                sys.exit(1)
+            print(mesajlar.tr("permissions_added", bak=bak))
+            for r in missing:
+                print(f"  + {r}")
+            sys.exit(0)
+        else:
+            print(mesajlar.tr("missing_permissions_detected"), file=sys.stderr)
+            for r in missing:
+                print(f"  {r}", file=sys.stderr)
+            sys.exit(2)
+    else:
+        print(mesajlar.tr("all_permissions_present"))
+        sys.exit(0)
+
+
+def cmd_modeller(args: argparse.Namespace) -> None:
+    """Kullanılabilir modelleri, Gemini ailelerini ve takma adları listeler."""
+    catalog = katalog.load_catalog(refresh=bool(getattr(args, "yenile", False)))
+    models = catalog["models"]
+    kaynak = catalog["kaynak"]
+
+    fams = katalog.families(models)
+    aliases = katalog.build_aliases(models)
+    orchs = katalog.orchestrators(models)
+    orch_aliases = katalog.build_orchestrator_aliases(models)
+    orch_aliases_by_id: dict[str, list[str]] = {}
+    for alias_name, target_id in orch_aliases.items():
+        orch_aliases_by_id.setdefault(target_id, []).append(alias_name)
+    varsayilan_id = katalog.default_model(models=models)
+    m_def = katalog.GEMINI_MODEL_RE.fullmatch(varsayilan_id)
+    varsayilan_aile = m_def.group(2) if m_def else None
+
+    ordered_family_names = [a for a in katalog.PREFERRED_FAMILIES if a in fams] + [
+        a for a in fams if a not in katalog.PREFERRED_FAMILIES
+    ]
+
+    if getattr(args, "json", False):
+        aileler_json: dict[str, dict[str, Any]] = {}
+        for aile in ordered_family_names:
+            info = fams[aile]
+            aileler_json[aile] = {
+                "surum": ".".join(str(x) for x in info["surum"]),
+                "seviyeler": dict(info["seviyeler"]),
+            }
+        orkestra_json = {
+            "takma_adlar": orch_aliases,
+            "modeller": [
+                {
+                    "id": o["id"],
+                    "ad": o["ad"],
+                    "sonek": o["sonek"],
+                    "takma_adlar": list(orch_aliases_by_id.get(o["id"], [])),
+                }
+                for o in orchs
+            ],
+        }
+        payload = {
+            "kaynak": kaynak,
+            "varsayilan": varsayilan_id,
+            "varsayilan_aile": varsayilan_aile,
+            "takma_adlar": aliases,
+            "aileler": aileler_json,
+            "orkestra": orkestra_json,
+            "modeller": models,
+        }
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+        return
+
+    kaynak_label = mesajlar.tr(f"models_source_{kaynak}")
+    varsayilan_disp = (
+        f"{varsayilan_id} ({varsayilan_aile})"
+        if varsayilan_aile
+        else varsayilan_id
+    )
+    print(
+        mesajlar.tr(
+            "models_header",
+            kaynak=kaynak_label,
+            adet=len(models),
+            varsayilan=varsayilan_disp,
+        )
+    )
+
+    aliases_by_id: dict[str, list[str]] = {}
+    for alias_name, target_id in aliases.items():
+        aliases_by_id.setdefault(target_id, []).append(alias_name)
+
+    print()
+    print(mesajlar.tr("models_gemini_families"))
+    if ordered_family_names:
+        for aile in ordered_family_names:
+            info = fams[aile]
+            surum_str = ".".join(str(x) for x in info["surum"])
+            is_def_fam = (
+                varsayilan_aile == aile
+                and varsayilan_id in info["seviyeler"].values()
+            )
+            fam_suffix = (
+                f" * {mesajlar.tr('models_default_tag')}" if is_def_fam else ""
+            )
+            print(f"  {aile} (v{surum_str}){fam_suffix}")
+            for lvl in katalog.LEVEL_ORDER:
+                mid = info["seviyeler"].get(lvl)
+                if not mid:
+                    continue
+                al_list = aliases_by_id.get(mid, [])
+                al_str = f"  [{', '.join(al_list)}]" if al_list else ""
+                mark = " *" if mid == varsayilan_id else ""
+                print(f"    {lvl:<6}  {mid}{al_str}{mark}")
+    else:
+        print(mesajlar.tr("models_none_gemini"))
+
+    orch_ids = {o["id"] for o in orchs}
+    if orchs:
+        print()
+        print(mesajlar.tr("models_orchestrators"))
+        for o in orchs:
+            al_list = orch_aliases_by_id.get(o["id"], [])
+            al_str = f"  [{', '.join(al_list)}]" if al_list else ""
+            mark = (
+                f" * {mesajlar.tr('models_default_tag')}"
+                if o["id"] == varsayilan_id
+                else ""
+            )
+            print(f"  {o['id']}  ({o['ad']}){al_str}{mark}")
+
+    other_gemini = [
+        m
+        for m in models
+        if m["id"].startswith("gemini-")
+        and not katalog.GEMINI_MODEL_RE.fullmatch(m["id"])
+        and m["id"] not in orch_ids
+    ]
+    if other_gemini:
+        print()
+        print(mesajlar.tr("models_other_gemini"))
+        for m in other_gemini:
+            mark = (
+                f" * {mesajlar.tr('models_default_tag')}"
+                if m["id"] == varsayilan_id
+                else ""
+            )
+            print(f"  {m['id']}  ({m['ad']}){mark}")
+
+    non_gemini = [m for m in models if not m["id"].startswith("gemini-")]
+    if non_gemini:
+        print()
+        print(mesajlar.tr("models_non_gemini", adet=len(non_gemini)))
+        names = [
+            f"{m['id']} *" if m["id"] == varsayilan_id else m["id"]
+            for m in non_gemini
+        ]
+        print("  " + ", ".join(names))
+
+
+def cmd_yanitla(args: argparse.Namespace) -> None:
+    """Çalışan görevden gelen canlı soruyu yanıtlar."""
+    state_root = ortam.get_state_root()
+    etiket = args.etiket
+    ortam.require_task_dir(etiket, state_root)
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sonuc = baton_kopru.soru_yanitla(
+        db_path,
+        yanit=args.mesaj,
+        soru_id=getattr(args, "soru_id", "") or "",
+        etiket=etiket,
+        yanitlayan="claude",
+    )
+    if sonuc is None:
+        print(
+            mesajlar.tr("err_no_pending_question", etiket=etiket),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    print(mesajlar.tr("answer_sent", etiket=etiket, soru_id=sonuc["id"]))
+
+
+def cmd_mesaj(args: argparse.Namespace) -> None:
+    """Ortak mesaj otobüsü (gonder / oku)."""
+    state_root = ortam.get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sub = args.mesaj_command
+    if sub in ("gonder", "send"):
+        res = baton_kopru.mesaj_gonder(
+            db_path,
+            gonderen=getattr(args, "kimden", "") or "claude",
+            alici=args.alici,
+            icerik=args.mesaj,
+            kanal=getattr(args, "kanal", "") or "genel",
+            konu=getattr(args, "konu", "") or "",
+        )
+        print(
+            mesajlar.tr(
+                "msg_sent",
+                id=res["id"],
+                gonderen=res["gonderen"],
+                alici=res["alici"],
+                kanal=res["kanal"],
+            )
+        )
+    elif sub in ("oku", "read"):
+        items = baton_kopru.mesajlari_oku(
+            db_path,
+            kanal=getattr(args, "kanal", "") or "",
+            alici=getattr(args, "alici", "") or "",
+            sadece_okunmamis=not bool(getattr(args, "tumu", False)),
+            limit=int(getattr(args, "limit", 20) or 20),
+            okundu_isaretle=not bool(getattr(args, "isaretleme", False)),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print(mesajlar.tr("no_messages"))
+            return
+        for it in items:
+            konu_ek = f" [{it['konu']}]" if it["konu"] else ""
+            print(
+                f"#{it['id']} {it['zaman']} ({it['kanal']}) "
+                f"{it['gonderen']} -> {it['alici']}{konu_ek}: {it['icerik']}"
+            )
+
+
+def cmd_pano(args: argparse.Namespace) -> None:
+    """Ortak koordinasyon panosu (yaz / oku)."""
+    state_root = ortam.get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sub = args.pano_command
+    if sub in ("yaz", "set"):
+        try:
+            res = baton_kopru.pano_yaz(
+                db_path,
+                anahtar=args.anahtar,
+                deger=args.deger,
+                yazar=getattr(args, "yazar", "") or "claude",
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+        print(mesajlar.tr("board_written", anahtar=res["anahtar"]))
+    elif sub in ("oku", "get"):
+        items = baton_kopru.pano_oku(
+            db_path, anahtar=getattr(args, "anahtar", "") or ""
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(items, indent=2, ensure_ascii=False))
+            return
+        if not items:
+            print(mesajlar.tr("board_empty"))
+            return
+        for it in items:
+            print(
+                f"{it['anahtar']} ({it['yazar']}, {it['guncelleme']}): {it['deger']}"
+            )
+
+
+def cmd_claude(args: argparse.Namespace) -> None:
+    """Ters yön: başsız salt-okunur Claude danışmanlığı (Gemini -> Claude)."""
+    state_root = ortam.get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    sonuc = baton_kopru.claude_danis_calistir(
+        soru=args.mesaj,
+        baglam=getattr(args, "baglam", "") or "",
+        calisma_dizini=getattr(args, "dizin", "") or "",
+        model=getattr(args, "model", "") or "",
+        effort=getattr(args, "effort", "") or "",
+        oturum_id=getattr(args, "oturum_id", "") or "",
+        zaman_asimi=float(
+            getattr(args, "zaman_asimi", None)
+            or baton_kopru.DEFAULT_CLAUDE_TIMEOUT
+        ),
+        db_path=db_path,
+    )
+    if getattr(args, "json", False):
+        print(json.dumps(sonuc, indent=2, ensure_ascii=False))
+        sys.exit(0 if sonuc.get("basarili") else 1)
+    if not sonuc.get("basarili"):
+        print(sonuc.get("hata") or "Hata", file=sys.stderr)
+        sys.exit(1)
+    print(sonuc.get("yanit") or "")
+
+
+def cmd_mcp(args: argparse.Namespace) -> None:
+    """Stdio JSON-RPC 2.0 MCP sunucusunu başlatır."""
+    state_root = ortam.get_state_root()
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    baton_kopru.run_mcp_server(
+        db_path=db_path,
+        rol=getattr(args, "rol", "hepsi") or "hepsi",
+        etiket=getattr(args, "etiket", "") or "",
+        state_root=state_root,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=mesajlar.tr("help_desc"), prog="baton"
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    # 1. baslat
+    p_baslat = subparsers.add_parser(
+        "baslat",
+        aliases=["start"],
+        help=mesajlar.tr("help_cmd_baslat"),
+        description=mesajlar.tr("help_cmd_baslat"),
+    )
+    p_baslat.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    g_input = p_baslat.add_mutually_exclusive_group(required=True)
+    g_input.add_argument(
+        "-g",
+        "--gorev-dosyalari",
+        "--task-files",
+        action="extend",
+        nargs="+",
+        help=mesajlar.tr("help_arg_gorev_dosyalari"),
+    )
+    g_input.add_argument(
+        "-m", "--mesaj", "--message", help=mesajlar.tr("help_arg_mesaj")
+    )
+    p_baslat.add_argument(
+        "--model",
+        default=None,
+        help=mesajlar.tr("help_arg_model"),
+    )
+    p_baslat.add_argument(
+        "--orkestra",
+        "--orchestrate",
+        dest="orkestra",
+        action="store_true",
+        help=mesajlar.tr("help_arg_orkestra"),
+    )
+    p_baslat.add_argument(
+        "--effort",
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_baslat.add_argument(
+        "--yaz",
+        "--write",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_yaz"),
+    )
+    p_baslat.add_argument(
+        "--oku",
+        "--read",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_oku"),
+    )
+    p_baslat.add_argument(
+        "--komut",
+        "--allow-cmd",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_komut"),
+    )
+    p_baslat.add_argument(
+        "--sure", "--max-time", help=mesajlar.tr("help_arg_sure")
+    )
+    p_baslat.add_argument(
+        "--sandbox", action="store_true", help=mesajlar.tr("help_arg_sandbox")
+    )
+    p_baslat.add_argument(
+        "--izin-ekle",
+        "--add-perms",
+        action="store_true",
+        help=mesajlar.tr("help_arg_izin_ekle"),
+    )
+    p_baslat.add_argument(
+        "--gecici-izin",
+        "--session-perms",
+        dest="gecici_izin",
+        action="store_true",
+        help=mesajlar.tr("help_arg_gecici_izin"),
+    )
+    p_baslat.add_argument(
+        "--serbest-cikti",
+        "--freeform",
+        dest="serbest_cikti",
+        action="store_true",
+        help=mesajlar.tr("help_arg_serbest_cikti"),
+    )
+    p_baslat.add_argument(
+        "--kopru",
+        "--bridge",
+        dest="kopru",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru"),
+    )
+    p_baslat.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_baslat.add_argument(
+        "--worktree",
+        nargs="?",
+        const=worktree.WORKTREE_AUTO,
+        default=None,
+        help=mesajlar.tr("help_arg_worktree"),
+    )
+    p_baslat.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
+    # 2. devam
+    p_devam = subparsers.add_parser(
+        "devam",
+        aliases=["continue"],
+        help=mesajlar.tr("help_cmd_devam"),
+        description=mesajlar.tr("help_cmd_devam"),
+    )
+    p_devam.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_devam.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        required=True,
+        help=mesajlar.tr("help_arg_takip_mesaj"),
+    )
+    p_devam.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
+    # 3. durum
+    p_durum = subparsers.add_parser(
+        "durum",
+        aliases=["status"],
+        help=mesajlar.tr("help_cmd_durum"),
+        description=mesajlar.tr("help_cmd_durum"),
+    )
+    p_durum.add_argument("etiket", nargs="?", help=mesajlar.tr("help_arg_etiket"))
+    p_durum.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 4. bekle
+    p_bekle = subparsers.add_parser(
+        "bekle",
+        aliases=["wait"],
+        help=mesajlar.tr("help_cmd_bekle"),
+        description=mesajlar.tr("help_cmd_bekle"),
+    )
+    p_bekle.add_argument(
+        "etiketler", nargs="*", help=mesajlar.tr("help_arg_etiketler")
+    )
+    p_bekle.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        type=float,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+
+    # 5. rapor
+    p_rapor = subparsers.add_parser(
+        "rapor",
+        aliases=["report"],
+        help=mesajlar.tr("help_cmd_rapor"),
+        description=mesajlar.tr("help_cmd_rapor"),
+    )
+    p_rapor.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_rapor.add_argument(
+        "--ham", "--raw", action="store_true", help=mesajlar.tr("help_arg_ham")
+    )
+    p_rapor.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6. izle
+    p_izle = subparsers.add_parser(
+        "izle",
+        aliases=["watch"],
+        help=mesajlar.tr("help_cmd_izle"),
+        description=mesajlar.tr("help_cmd_izle"),
+    )
+    p_izle.add_argument(
+        "etiket", nargs="?", default=None, help=mesajlar.tr("help_arg_etiket")
+    )
+    p_izle.add_argument(
+        "--tumu",
+        "--all",
+        dest="tumu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_watch_all"),
+    )
+    p_izle.add_argument(
+        "--aralik",
+        "--interval",
+        dest="aralik",
+        type=float,
+        default=1.0,
+        help=mesajlar.tr("help_arg_watch_interval"),
+    )
+    p_izle.add_argument(
+        "--tek-kare",
+        "--once",
+        dest="tek_kare",
+        action="store_true",
+        help=mesajlar.tr("help_arg_watch_once"),
+    )
+
+    # 6b. diff
+    p_diff = subparsers.add_parser(
+        "diff",
+        help=mesajlar.tr("help_cmd_diff"),
+        description=mesajlar.tr("help_cmd_diff"),
+    )
+    p_diff.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_diff.add_argument(
+        "--stat", action="store_true", help=mesajlar.tr("help_arg_stat")
+    )
+    p_diff.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6c. istatistik
+    p_stats = subparsers.add_parser(
+        "istatistik",
+        aliases=["stats"],
+        help=mesajlar.tr("help_cmd_istatistik"),
+        description=mesajlar.tr("help_cmd_istatistik"),
+    )
+    p_stats.add_argument(
+        "--gun",
+        "--days",
+        dest="gun",
+        type=int,
+        default=30,
+        help=mesajlar.tr("help_arg_stats_gun"),
+    )
+    p_stats.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 7. iptal
+    p_iptal = subparsers.add_parser(
+        "iptal",
+        aliases=["cancel"],
+        help=mesajlar.tr("help_cmd_iptal"),
+        description=mesajlar.tr("help_cmd_iptal"),
+    )
+    p_iptal.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+
+    # 8. temizle
+    p_temizle = subparsers.add_parser(
+        "temizle",
+        aliases=["clean"],
+        help=mesajlar.tr("help_cmd_temizle"),
+        description=mesajlar.tr("help_cmd_temizle"),
+    )
+    p_temizle.add_argument(
+        "--gun",
+        "--days",
+        type=int,
+        default=7,
+        help=mesajlar.tr("help_arg_gun"),
+    )
+
+    # 9. izin
+    p_izin = subparsers.add_parser(
+        "izin",
+        aliases=["perms"],
+        help=mesajlar.tr("help_cmd_izin"),
+        description=mesajlar.tr("help_cmd_izin"),
+    )
+    izin_sub = p_izin.add_subparsers(dest="izin_command", required=True)
+    p_izin_kontrol = izin_sub.add_parser(
+        "kontrol",
+        aliases=["check"],
+        help=mesajlar.tr("help_cmd_izin_kontrol"),
+        description=mesajlar.tr("help_cmd_izin_kontrol"),
+    )
+    p_izin_kontrol.add_argument(
+        "--yaz",
+        "--write",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_izin_yaz"),
+    )
+    p_izin_kontrol.add_argument(
+        "--komut",
+        "--allow-cmd",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_izin_komut"),
+    )
+    p_izin_kontrol.add_argument(
+        "--izin-ekle",
+        "--add-perms",
+        action="store_true",
+        help=mesajlar.tr("help_arg_izin_ekle_kisa"),
+    )
+
+    # 10. dogrula
+    p_dogrula = subparsers.add_parser(
+        "dogrula",
+        aliases=["verify"],
+        help=mesajlar.tr("help_cmd_dogrula"),
+        description=mesajlar.tr("help_cmd_dogrula"),
+    )
+    p_dogrula.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_dogrula.add_argument(
+        "--test", required=True, help=mesajlar.tr("help_arg_test")
+    )
+    p_dogrula.add_argument(
+        "--tur",
+        "--rounds",
+        type=int,
+        default=3,
+        help=mesajlar.tr("help_arg_tur"),
+    )
+    p_dogrula.add_argument("--cwd", help=mesajlar.tr("help_arg_cwd"))
+    p_dogrula.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        type=float,
+        help=mesajlar.tr("help_arg_dogrula_zaman_asimi"),
+    )
+
+    # 11. modeller
+    p_modeller = subparsers.add_parser(
+        "modeller",
+        aliases=["models"],
+        help=mesajlar.tr("help_cmd_modeller"),
+        description=mesajlar.tr("help_cmd_modeller"),
+    )
+    p_modeller.add_argument(
+        "--yenile",
+        "--refresh",
+        action="store_true",
+        help=mesajlar.tr("help_arg_yenile"),
+    )
+    p_modeller.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 12. yanitla
+    p_yanitla = subparsers.add_parser(
+        "yanitla",
+        aliases=["answer", "reply"],
+        help=mesajlar.tr("help_cmd_yanitla"),
+        description=mesajlar.tr("help_cmd_yanitla"),
+    )
+    p_yanitla.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_yanitla.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=mesajlar.tr("help_arg_mesaj")
+    )
+    p_yanitla.add_argument(
+        "--soru-id", "--question-id", dest="soru_id", default=""
+    )
+
+    # 13. mesaj
+    p_mesaj = subparsers.add_parser(
+        "mesaj",
+        aliases=["msg"],
+        help=mesajlar.tr("help_cmd_mesaj"),
+        description=mesajlar.tr("help_cmd_mesaj"),
+    )
+    mesaj_sub = p_mesaj.add_subparsers(dest="mesaj_command", required=True)
+    p_mesaj_gonder = mesaj_sub.add_parser(
+        "gonder",
+        aliases=["send"],
+        help=mesajlar.tr("help_cmd_mesaj_gonder"),
+        description=mesajlar.tr("help_cmd_mesaj_gonder"),
+    )
+    p_mesaj_gonder.add_argument("--alici", "--to", dest="alici", required=True)
+    p_mesaj_gonder.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=mesajlar.tr("help_arg_mesaj")
+    )
+    p_mesaj_gonder.add_argument(
+        "--kanal", "--channel", dest="kanal", default="genel"
+    )
+    p_mesaj_gonder.add_argument("--konu", "--subject", dest="konu", default="")
+    p_mesaj_gonder.add_argument(
+        "--kimden", "--from", dest="kimden", default="claude"
+    )
+
+    p_mesaj_oku = mesaj_sub.add_parser(
+        "oku",
+        aliases=["read"],
+        help=mesajlar.tr("help_cmd_mesaj_oku"),
+        description=mesajlar.tr("help_cmd_mesaj_oku"),
+    )
+    p_mesaj_oku.add_argument("--kanal", "--channel", dest="kanal", default="")
+    p_mesaj_oku.add_argument("--alici", "--to", dest="alici", default="")
+    p_mesaj_oku.add_argument(
+        "--tumu", "--all", dest="tumu", action="store_true"
+    )
+    p_mesaj_oku.add_argument(
+        "--isaretleme", "--peek", dest="isaretleme", action="store_true"
+    )
+    p_mesaj_oku.add_argument("--limit", type=int, default=20)
+    p_mesaj_oku.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 14. pano
+    p_pano = subparsers.add_parser(
+        "pano",
+        aliases=["board"],
+        help=mesajlar.tr("help_cmd_pano"),
+        description=mesajlar.tr("help_cmd_pano"),
+    )
+    pano_sub = p_pano.add_subparsers(dest="pano_command", required=True)
+    p_pano_yaz = pano_sub.add_parser(
+        "yaz",
+        aliases=["set"],
+        help=mesajlar.tr("help_cmd_pano_yaz"),
+        description=mesajlar.tr("help_cmd_pano_yaz"),
+    )
+    p_pano_yaz.add_argument("anahtar")
+    p_pano_yaz.add_argument("deger")
+    p_pano_yaz.add_argument("--yazar", "--author", dest="yazar", default="claude")
+
+    p_pano_oku = pano_sub.add_parser(
+        "oku",
+        aliases=["get"],
+        help=mesajlar.tr("help_cmd_pano_oku"),
+        description=mesajlar.tr("help_cmd_pano_oku"),
+    )
+    p_pano_oku.add_argument("anahtar", nargs="?", default="")
+    p_pano_oku.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 15. claude (ters yön salt-okunur danışmanlık)
+    p_claude = subparsers.add_parser(
+        "claude",
+        help=mesajlar.tr("help_cmd_claude"),
+        description=mesajlar.tr("help_cmd_claude"),
+    )
+    p_claude.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=mesajlar.tr("help_arg_mesaj")
+    )
+    p_claude.add_argument("--baglam", "--context", dest="baglam", default="")
+    p_claude.add_argument("--dizin", "--dir", dest="dizin", default="")
+    p_claude.add_argument("--model", default="")
+    p_claude.add_argument("--effort", default="")
+    p_claude.add_argument(
+        "--oturum-id", "--session-id", dest="oturum_id", default=""
+    )
+    p_claude.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+    )
+    p_claude.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 16. mcp (stdio MCP sunucusu)
+    p_mcp = subparsers.add_parser(
+        "mcp",
+        help=mesajlar.tr("help_cmd_mcp"),
+        description=mesajlar.tr("help_cmd_mcp"),
+    )
+    p_mcp.add_argument(
+        "--rol",
+        "--role",
+        dest="rol",
+        choices=["gemini", "claude", "hepsi"],
+        default="hepsi",
+    )
+    p_mcp.add_argument("--etiket", "--tag", dest="etiket", default="")
+
+    # 17. doktor
+    p_doktor = subparsers.add_parser(
+        "doktor",
+        aliases=["doctor"],
+        help=mesajlar.tr("help_cmd_doktor"),
+        description=mesajlar.tr("help_cmd_doktor"),
+    )
+    p_doktor.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # Dahili bekçi
+    p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
+    p_bekci.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+
+    args = parser.parse_args()
+
+    command_handlers = {
+        "baslat": cmd_baslat,
+        "start": cmd_baslat,
+        "devam": cmd_devam,
+        "continue": cmd_devam,
+        "dogrula": cmd_dogrula,
+        "verify": cmd_dogrula,
+        "durum": cmd_durum,
+        "status": cmd_durum,
+        "bekle": cmd_bekle,
+        "wait": cmd_bekle,
+        "rapor": cmd_rapor,
+        "report": cmd_rapor,
+        "diff": cmd_diff,
+        "istatistik": cmd_istatistik,
+        "stats": cmd_istatistik,
+        "izle": cmd_izle,
+        "watch": cmd_izle,
+        "iptal": cmd_iptal,
+        "cancel": cmd_iptal,
+        "temizle": cmd_temizle,
+        "clean": cmd_temizle,
+        "modeller": cmd_modeller,
+        "models": cmd_modeller,
+        "yanitla": cmd_yanitla,
+        "answer": cmd_yanitla,
+        "reply": cmd_yanitla,
+        "mesaj": cmd_mesaj,
+        "msg": cmd_mesaj,
+        "pano": cmd_pano,
+        "board": cmd_pano,
+        "claude": cmd_claude,
+        "mcp": cmd_mcp,
+        "doktor": doktor.cmd_doktor,
+        "doctor": doktor.cmd_doktor,
+    }
+    if args.command in command_handlers:
+        command_handlers[args.command](args)
+    elif args.command in ("izin", "perms"):
+        if args.izin_command in ("kontrol", "check"):
+            cmd_izin_kontrol(args)
+    elif args.command == "_bekci":
+        bekci.run_bekci(args.etiket)

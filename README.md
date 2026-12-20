@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`ajan.py` + `baton_kopru.py`), with 86 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 91 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -125,7 +125,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
@@ -134,11 +134,13 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG` |
 | `durum [<tag>]` | status | `--json` |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
+| `diff <tag>` | task git diff | `--stat`, `--json` (scoped to worktree or written files) |
+| `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--json` |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
-| `dogrula <tag>` | verify loop | `--test CMD`, `--tur N` (at most N fix rounds, default 3), `--cwd DIR`, `--zaman-asimi SECONDS` |
-| `izle <tag>` | follow the live event stream | |
+| `dogrula <tag>` | verify loop | `--test CMD`, `--tur N` (at most N fix rounds, default 3), `--cwd DIR` (defaults to task worktree), `--zaman-asimi SECONDS` |
+| `izle [<tag>]` | live event stream or dashboard | `--tumu` (`--all`), `--aralik` (`--interval`), `--tek-kare` (`--once`) |
 | `iptal <tag>` | cancel running task (SIGTERM, then SIGKILL after 5 s; exit 1 if not running) | |
-| `temizle` | delete old tasks | `--gun DAYS` (default 7) |
+| `temizle` | delete old tasks, worktrees, and bridge rows | `--gun DAYS` (default 7) |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
 | `doktor` (`doctor`) | check Python, `agy`, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |

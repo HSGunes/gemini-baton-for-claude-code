@@ -1,12 +1,12 @@
 ---
-description: Salt-okunur ikinci göz inceleme, mimari değerlendirme veya kök neden teşhisini Gemini'ye devret
-argument-hint: <incelenecek konu, ilgili dizin/dosyalar, odak soruları>
+description: Delegate a read-only second-opinion review, architectural assessment, or root-cause diagnosis to Gemini
+argument-hint: <topic to review, relevant dirs/files, focus questions>
 ---
 
-Şu salt-okunur inceleme / teşhis işini `baton-relay:ajan-yonetici` alt ajanına devret:
+Delegate the following read-only review / diagnosis task to the `baton-relay:ajan-yonetici` sub-agent:
 
 $ARGUMENTS
 
-- **Salt okunur mod**: `--yaz` verme, yalnız `--oku <dizin>` ve serbest Markdown yanıt gerekiyorsa `--serbest-cikti` kullan (`baton doktor` ile ortam sağlığını kontrol edebilirsin).
-- Görev dosyasında peşin çözüm dayatma; soruyu, ilgili yolları ve kanıt beklentisini (dosya/satır referansı, çelişki veya risk tespiti) yaz.
-- Gemini hiçbir dosyayı değiştirmeyecek. Döndüğünde bulguları önem sırasına göre özetle ve şüpheli/doğrulanmamış iddiaları ayrı işaretle.
+- **Read-only mode**: omit `--yaz`, pass only `--oku <dir>`, and add `--serbest-cikti` (`--freeform`) when a free-form Markdown report is wanted (`baton doktor` checks environment health).
+- Do not prescribe a fix in the brief; state the questions, relevant paths, and evidence expectations (file/line references, contradictions, or risk findings).
+- Gemini must not modify any files. When it returns, summarize findings by severity and mark suspicious or unverified claims separately.

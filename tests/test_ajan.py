@@ -376,6 +376,30 @@ def run_ajan(
     )
 
 
+def _wait_for_running_pid(
+    state_dir: Any, etiket: str, timeout: float = 5.0
+) -> int:
+    """meta.json içinde canlı bir agy PID oluşana kadar kısa aralıklarla bekler."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        meta = ajan.load_meta(str(state_dir / etiket))
+        pid = meta.get("pid") if meta else None
+        if isinstance(pid, int) and is_pid_alive(pid):
+            return pid
+        time.sleep(0.03)
+    raise AssertionError(f"Görev '{etiket}' {timeout}s içinde canlı PID yazmadı")
+
+
+def _wait_for_pid_exit(pid: int, timeout: float = 3.0) -> None:
+    """Verilen PID sonlanana kadar kısa aralıklarla bekler."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not is_pid_alive(pid):
+            return
+        time.sleep(0.03)
+    assert not is_pid_alive(pid), f"PID {pid} {timeout}s içinde sonlanmadı"
+
+
 # ---------------------------------------------------------------------------
 # Birim Testler: Fonksiyonel Mantık
 # ---------------------------------------------------------------------------
@@ -530,8 +554,8 @@ def test_ayni_etiket_calisirken_ret(test_env: dict[str, Any]) -> None:
     res1 = run_ajan(["baslat", "mesgul_gorev", "-m", "Uyu"], env=env)
     assert res1.returncode == 0
 
-    # Bekçinin agy'yi başlatması için kısa süre tanı
-    time.sleep(0.6)
+    # Bekçinin agy'yi başlatmasını bekle
+    _wait_for_running_pid(test_env["state_dir"], "mesgul_gorev")
 
     # Aynı etiketle tekrar başlat
     res2 = run_ajan(
@@ -678,18 +702,14 @@ def test_iptal_surec_grubunu_oldurur(test_env: dict[str, Any]) -> None:
     env["FAKE_AGY_MODE"] = "sleep"
 
     run_ajan(["baslat", "iptal_gorev", "-m", "Uzun iş"], env=env)
-    time.sleep(0.6)
-
+    pid = _wait_for_running_pid(test_env["state_dir"], "iptal_gorev")
     meta_path = test_env["state_dir"] / "iptal_gorev" / "meta.json"
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    pid = meta.get("pid")
-    assert pid is not None
     assert is_pid_alive(pid)
 
     res_iptal = run_ajan(["iptal", "iptal_gorev"], env=env)
     assert res_iptal.returncode == 0
 
-    time.sleep(0.3)
+    _wait_for_pid_exit(pid)
     assert not is_pid_alive(pid)
 
     meta_after = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -968,7 +988,7 @@ def test_dogrula_calisan_gorevde_ret(test_env: dict[str, Any]) -> None:
         ["baslat", "dogrula_uyuyan", "-m", "Uzun iş"], env=env
     )
     assert res_baslat.returncode == 0
-    time.sleep(0.6)
+    _wait_for_running_pid(test_env["state_dir"], "dogrula_uyuyan")
 
     res_dogrula = run_ajan(
         [
@@ -1332,10 +1352,18 @@ def test_iptal_once_meta_iptal_yazar_sonra_sinyal_gonderir(
     assert all(st == "iptal" for st in observed_statuses)
 
 
-def test_etiket_dogrulama_tum_komutlar_ve_symlink(test_env: dict[str, Any], tmp_path: Any) -> None:
+def test_etiket_dogrulama_tum_komutlar_ve_symlink(
+    test_env: dict[str, Any],
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: Any,
+) -> None:
     """Geçersiz etiketler ve state_root dışına kaçan yollar tr/en hata ve çıkış 1 ile reddedilmelidir."""
     env = test_env["env"]
     state_dir = test_env["state_dir"]
+    monkeypatch.setenv("AJAN_DIZIN", str(state_dir))
+    monkeypatch.setenv("AJAN_AYAR", str(test_env["settings_path"]))
+    monkeypatch.setenv("AJAN_AGY", env["AJAN_AGY"])
 
     invalid_labels = [
         ".",
@@ -1362,14 +1390,27 @@ def test_etiket_dogrulama_tum_komutlar_ve_symlink(test_env: dict[str, Any], tmp_
     for lbl in invalid_labels:
         for cmd_tpl in commands_per_label:
             cmd = [c.format(lbl=lbl) for c in cmd_tpl]
-            res_tr = run_ajan(cmd, env=env)
-            assert res_tr.returncode == 1, f"TR geçerli saydı: {cmd}"
-            assert res_tr.stderr.strip(), f"TR hata mesajı boş: {cmd}"
+            for lang in ("tr", "en"):
+                monkeypatch.setenv("AJAN_DIL", lang)
+                monkeypatch.setattr(sys, "argv", ["baton", *cmd])
+                with pytest.raises(SystemExit) as exc:
+                    ajan.main()
+                captured = capsys.readouterr()
+                assert exc.value.code == 1, f"{lang.upper()} geçerli saydı: {cmd}"
+                assert captured.err.strip(), f"{lang.upper()} hata mesajı boş: {cmd}"
+                if lang == "en":
+                    assert "Error:" in captured.err, f"EN hata mesajı bekleniyordu: {cmd}"
 
-            env_en = dict(env, AJAN_DIL="en")
-            res_en = run_ajan(cmd, env=env_en)
-            assert res_en.returncode == 1, f"EN geçerli saydı: {cmd}"
-            assert "Error:" in res_en.stderr, f"EN hata mesajı bekleniyordu: {cmd}"
+    # Gerçek alt süreç üzerinden TR/EN yol kaçışı doğrulaması
+    for lang in ("tr", "en"):
+        res_sub = run_ajan(
+            ["baslat", "../kacis", "-m", "test"],
+            env=dict(env, AJAN_DIL=lang),
+        )
+        assert res_sub.returncode == 1
+        assert res_sub.stderr.strip()
+        if lang == "en":
+            assert "Error:" in res_sub.stderr
 
     # Symlink ile state_root dışına kaçış denemesi
     outside_dir = tmp_path / "outside"
@@ -2063,7 +2104,7 @@ def test_ingilizce_alt_komutlar_ve_bayrak_esdegerleri(
         ["start", "en_sleep_task", "--message", "Sleep"], env=env_sleep
     )
     assert res_sleep.returncode == 0
-    time.sleep(0.6)
+    _wait_for_running_pid(state_dir, "en_sleep_task")
 
     res_wait_to = run_ajan(
         ["wait", "en_sleep_task", "--timeout", "0.2"], env=env_sleep
@@ -2151,13 +2192,13 @@ def test_run_dogrulama_komut_zaman_asimi_kismi_cikti_ve_dil(
     )
 
     monkeypatch.setenv("AJAN_DIL", "tr")
-    rc_tr, out_tr = ajan.run_dogrulama_komut(slow_cmd, zaman_asimi=1)
+    rc_tr, out_tr = ajan.run_dogrulama_komut(slow_cmd, zaman_asimi=0.4)
     assert rc_tr == 124
     assert "kismi" in out_tr
     assert "Zaman aşımı" in out_tr
 
     monkeypatch.setenv("AJAN_DIL", "en")
-    rc_en, out_en = ajan.run_dogrulama_komut(slow_cmd, zaman_asimi=1)
+    rc_en, out_en = ajan.run_dogrulama_komut(slow_cmd, zaman_asimi=0.4)
     assert rc_en == 124
     assert "kismi" in out_en
     assert "Timeout" in out_en
@@ -2224,7 +2265,7 @@ def test_cmd_dogrula_zaman_asimi_takip_mesaji_ve_stderr_kuyrugu(
             "test": slow_cmd,
             "tur": 1,
             "cwd": None,
-            "zaman_asimi": 1,
+            "zaman_asimi": 0.4,
         },
     )()
 
@@ -3652,6 +3693,8 @@ def test_arka_plan_bekleme_gorunurlugu_ve_yanlis_hata_engeli(
     idle_agy.write_text(
         """#!/usr/bin/env python3
 import json, os, sys, time
+if len(sys.argv) >= 2 and sys.argv[1] == "models":
+    sys.exit(1)
 mode = os.environ.get("IDLE_CASE", "wait_then_exit")
 print(json.dumps({"event": "init", "conversation_id": "conv-idle-1", "init": {"model": "test"}}), flush=True)
 sys.stderr.write("root agent idle; waiting up to 6h0m0s for 1 background task(s)\\n")
@@ -4337,16 +4380,23 @@ def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
     assert os.path.isfile(os.path.join(repo_root, "PRIVACY.md"))
 
     assert "model: sonnet" in agent_md
-    assert "asla otomatik kullanma" in agent_md
+    assert "never" in agent_md.lower()
+    assert "--izin-ekle" in agent_md
+    assert "--gecici-izin" in agent_md
     assert "--serbest-cikti" in agent_md
-    assert "Salt okunur" in agent_md
+    assert "read-only" in agent_md.lower()
     assert "acik_konular" in agent_md
+    assert "--worktree" in agent_md
+    assert "baton diff" in agent_md
 
     assert "baton-relay:ajan-yonetici" in skill_md
     assert "/baton-relay:devret" in skill_md
+    assert "/baton-relay:incele" in skill_md
     assert "--serbest-cikti" in skill_md
-    assert "salt okunur" in skill_md.lower()
+    assert "read-only" in skill_md.lower()
     assert "acik_konular" in skill_md
+    assert "--worktree" in skill_md
+    assert "baton diff" in skill_md
 
     assert "baton-relay:ajan-yonetici" in devret_md
 

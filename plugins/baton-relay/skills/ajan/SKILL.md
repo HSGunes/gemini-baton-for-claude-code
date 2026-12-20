@@ -1,36 +1,36 @@
 ---
 name: ajan
-description: Gemini alt ajanı (`baton`, eski adı `ajan`, `agy` CLI). Uygulama işini Gemini'ye devretmek, izlemek, düzeltmek ve doğrulamak için. Kullanıcı "geminiye ver", "neon'a ver", "hydrogen'e ver", "flash'a ver", "alt ajana ver", "delege et", "delegate to Gemini", "give this to Gemini", "hand off to a sub-agent", "use neon", "use hydrogen", "use Gemini for implementation" dediğinde veya büyük/tekrarlı uygulama işinde.
+description: Gemini sub-agent (`baton`, formerly `ajan`, `agy` CLI). Delegate, monitor, fix, and verify implementation or read-only review work with Gemini. Triggers on "geminiye ver", "neon'a ver", "hydrogen'e ver", "flash'a ver", "alt ajana ver", "delege et", "delegate to Gemini", "give this to Gemini", "hand off to a sub-agent", "use neon", "use hydrogen", "use Gemini for implementation", or large/repetitive implementation work.
 ---
 
-# ajan — Gemini alt ajanı
+# ajan — Gemini sub-agent
 
-`baton` CLI'si `PATH`'te olmalı. `command -v baton` boşsa kendin kurmaya çalışma; kullanıcıya https://github.com/HSGunes/gemini-baton-for-claude-code#quick-start adresini göster ve dur. **Claude planlar, hedef/sözleşme yazar, doğrular; Gemini (`agy` `stream-json`) uygular veya inceler.**
+`baton` must be on `PATH`. If `command -v baton` is empty, do not install it yourself; point the user to https://github.com/HSGunes/gemini-baton-for-claude-code#quick-start and stop. **Claude plans, writes the goal/contract, and verifies; Gemini (`agy` `stream-json`) implements or reviews.**
 
-Ana bağlamı korumak için `baton-relay:ajan-yonetici` (uygulama: `/baton-relay:devret <iş>`, salt okunur inceleme: `/baton-relay:incele <konu>`) kullan; aşağısı elle akış içindir. Ortam/MCP sağlığı için `baton doktor`.
+Use `baton-relay:ajan-yonetici` (implementation: `/baton-relay:devret <task>`, read-only review: `/baton-relay:incele <topic>`) to preserve main context; the steps below are for manual control. Check environment and MCP health with `baton doktor`.
 
-## Modeller
-- Varsayılan otomatik (kullanıcı istemedikçe `--model` verme); mevcut liste için `baton modeller`.
-- Kullanıcı yeni/belirli model isterse `--model <aile|tam-kimlik>`; basit/mekanik işler için `--model neon-low` (veya `baton modeller` ile hesaptaki hafif seviye).
-- Varsayılan model kotada veya geçersizse `baton modeller` ile başka bir aile seç.
-- Büyük, çok parçalı işte kullanıcı isterse `--orkestra` kullan (varsayılan değildir).
+## Models
+- Automatic by default (omit `--model` unless the user asks); list available models with `baton modeller`.
+- When requested, pass `--model <family|full-id>`; for simple/mechanical edits use `--model neon-low` (or a light tier shown by `baton modeller`).
+- If the default model hits quota or is invalid, pick another family from `baton modeller`.
+- Use `--orkestra` only when the user asks for a large multi-part orchestrator run (not default).
 
-## Akış
-1. **Görev** (`GOREV_X.md`): "nasıl"ı değil **"ne"yi** yaz — amaç/neden, dış sözleşme (API/CLI/geriye dönük uyum), başlangıç dosyaları ve kapsam, kabul ölçütleri, varsa teşhis. İç tasarımı Gemini'ye bırak; `baton`'un zaten eklediği sabit kuralları ve JSON şablonunu tekrarlama.
-   - **Sıkılık**: paralel görevler aynı dizindeyse veya cerrahi düzenlemedeyse dosya listesini kilitle; normal işlerde izinli dizin içi zorunlu yan değişiklikleri raporda gerekçelendirmesini iste; salt okunur inceleme/teşhiste peşin çözüm dayatma, soru ve kanıt beklentisi yaz. Ortak bağlam: `-g ORTAK.md -g GOREV_X.md` (ör. `examples/GOREV_ORNEK.md`).
-2. **Başlat** (arka plan): `baton baslat ETIKET -g GOREV_X.md --yaz DIZIN1 --yaz DIZIN2 [--oku DIZIN] [--model ...]` (salt okunur inceleme için `--yaz` verme, yalnız `--oku DIZIN`; serbest Markdown rapor gerekiyorsa `--serbest-cikti`). Canlı MCP köprüsü (soru-cevap, ortak pano, mesaj kutusu) varsayılan açıktır (`--kopru-yok` / `--no-bridge` ile kapatılır).
-   - `ETIKET`: `[A-Za-z0-9._-]`, 1–64 karakter; çalışıyorsa çıkış 3.
-   - Çıkış 2 (izin eksik): eksik kuralı bildirip dur; `--izin-ekle` veya `--gecici-izin` asla otomatik kullanılmaz (yalnız kullanıcı açıkça onaylarsa dar dizinle; kalıcı `settings.json` değiştirmemek için `--gecici-izin` / `--session-perms` tercih edilebilir).
-   - `--komut "python3 -m pytest"`: yalnız gerekirse dar önekle; yoksa sandbox açıktır (`baton` terminalin kapalı olduğunu Gemini'ye otomatik bildirir).
-3. **Bekle**: Bash `run_in_background: true` ile `baton bekle ETIKET [ETIKET...]` (ön planda uzun bekleme yok). Çıkış 4 (`SORU`) gelirse `baton yanitla ETIKET --soru-id <ID> -m "<yanıt>"` ile yanıtlayıp tekrar bekle. Ortak pano/mesaj: `baton pano oku/yaz`, `baton mesaj oku/gonder`. Durum: `baton durum`.
-4. **Denetle**: `baton rapor ETIKET` (yapısal: `--json`; salt okunur görevde gerekirse `--ham`) → diff oku → test/derlemeyi KENDİN çalıştır (rapor kanıt değil).
-5. **Düzelt / kurtar**: `baton devam ETIKET -m "<kısa teşhis + hata özeti>. Kök nedeni düzelt; görev/test varsayımı çelişiyorsa acik_konular'da bildir."` + `baton bekle ETIKET` (arka planda), veya `baton dogrula ETIKET --test "<komut>" --tur 2` (`--tur N`: en fazla N düzeltme, N+1 test; varsayılan 3). Süreci kesilen (`kayip`) ancak `conversation_id` taşıyan görevler de `devam`/`dogrula` ile kaldığı yerden sürdürülebilir.
-6. **İptal / temizlik**: `baton iptal ETIKET` (yalnız çalışan görevde, yoksa çıkış 1), `baton temizle --gun 7`.
+## Workflow
+1. **Brief** (`GOREV_X.md`): describe **"what"**, not "how" — goal/rationale, external contracts (API/CLI/backwards compatibility), starting files and scope, acceptance criteria, and any diagnosis. Leave internal design to Gemini; do not repeat the fixed frame or JSON schema that `baton` appends.
+   - **Strictness**: lock the file list when parallel tasks share a directory or edits are surgical; for normal tasks allow necessary in-scope edits justified in the report; for read-only review/diagnosis state the question and evidence expectations without prescribing a fix. Shared context: `-g COMMON.md -g GOREV_X.md` (see `examples/GOREV_ORNEK.md`).
+2. **Start** (background): `baton baslat TAG -g GOREV_X.md --yaz DIR1 --yaz DIR2 [--oku DIR] [--worktree [BRANCH]] [--model ...]`. Use `--worktree` to isolate parallel edits on separate git branches (`temizle` removes and prunes them automatically). For read-only review omit `--yaz`, pass `--oku DIR`, and add `--serbest-cikti` (`--freeform`) for Markdown reports. The live MCP bridge (Q&A, shared board, messages) is on by default (`--kopru-yok` / `--no-bridge` disables it).
+   - `TAG`: `[A-Za-z0-9._-]`, 1–64 chars; exit 3 if already running.
+   - Exit 2 (missing permission): report the missing rule and stop; **never** pass `--izin-ekle` (`--add-perms`) or `--gecici-izin` (`--session-perms`) automatically (only after explicit user approval with narrow directories; `--gecici-izin` avoids modifying global `settings.json`).
+   - `--komut "python3 -m pytest"`: only with a narrow prefix when needed; otherwise sandbox is enabled (`baton` informs Gemini that shell execution is off).
+3. **Wait**: run `baton bekle TAG [TAG...]` with Bash `run_in_background: true` (no long foreground blocking). On exit 4 (`SORU`), answer with `baton yanitla TAG --soru-id <ID> -m "<answer>"` and wait again. Shared board/messages: `baton pano oku/yaz`, `baton mesaj oku/gonder`. Status: `baton durum`.
+4. **Audit**: `baton rapor TAG` (`--json` for structured output; `--ham` if needed for read-only reviews) -> `baton diff TAG [--stat]` -> run tests/builds YOURSELF (the report is not proof).
+5. **Fix / recover**: `baton devam TAG -m "<brief diagnosis + failure excerpt>. Fix the root cause; report conflicting task/test assumptions in acik_konular."` + `baton bekle TAG` (background), or `baton dogrula TAG --test "<cmd>" --tur 2` (`--tur N`: at most N fix rounds, N+1 test runs; default 3; defaults `cwd` to the task worktree when present). Interrupted (`kayip`) tasks with a `conversation_id` can also resume via `devam`/`dogrula`.
+6. **Cancel / clean / stats**: `baton iptal TAG` (running tasks only, else exit 1), `baton temizle --gun 7` (also removes old worktrees and bridge rows), `baton istatistik` (`stats`) for success/model/denied-action metrics.
 
-## Kurallar ve token
-- Kodu Gemini yazar (Claude kotasını korur); `ajan-yonetici` `sonnet`'te kalır (Opus yalnız kullanıcı isterse).
-- `baton izle` kullanma; standart uygulama işinde tam `yanit.md` okuma, `baton rapor` kullan.
-- Her `devam` tüm konuşmayı yeniden işler; `--tur` düşük tut, uzadıysa teşhisle yeni görev aç.
-- Farklı dosyalara dokunan görevler paralel çalışabilir; aynı dosyaya dokunanlar paralel çalışmaz.
-- Etkileşimli `agy` oturumuna dokunma; `--dangerously-skip-permissions` yasak (dar dizin/önek kullan).
-- Test gevşetme (silinen assert, büyütülen eşik, skip) kontrolü yap.
+## Rules & Tokens
+- Gemini writes the code (preserving Claude quota); `ajan-yonetici` stays on `sonnet` (use Opus only when requested).
+- Do not run `baton izle` or `baton izle --tumu` from Claude tool calls (they are for interactive human terminals); use `baton rapor` instead of reading full `yanit.md` for standard implementation tasks.
+- Every `devam` replays the whole conversation; keep `--tur` low and start a fresh task with diagnosis if rounds pile up.
+- Tasks touching distinct files (or using `--worktree`) can run in parallel; avoid overlapping in-place writes.
+- Never touch an interactive `agy` session; `--dangerously-skip-permissions` is forbidden (use narrow dirs/prefixes).
+- Always check for relaxed tests (deleted asserts, widened thresholds, skips).

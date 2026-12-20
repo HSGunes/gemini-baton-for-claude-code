@@ -1,0 +1,455 @@
+"""Task briefing generation, report parsing, tool extraction, and error helpers."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+from typing import Any
+
+from baton import mesajlar, ortam
+
+_IDLE_WAIT_RE = re.compile(r"^root agent idle;\s*waiting\b", re.IGNORECASE)
+
+RAPOR_KEYS = frozenset(
+    {
+        "ozet",
+        "summary",
+        "degisen_dosyalar",
+        "changed_files",
+        "basarili",
+        "success",
+        "acik_konular",
+        "open_issues",
+    }
+)
+
+RAPOR_JSON_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "ozet": {"type": "string"},
+        "degisen_dosyalar": {"type": "array", "items": {"type": "string"}},
+        "calistirilan_testler": {"type": "array", "items": {"type": "string"}},
+        "acik_konular": {"type": "array", "items": {"type": "string"}},
+        "basarili": {"type": "boolean"},
+    },
+    "required": [
+        "ozet",
+        "degisen_dosyalar",
+        "calistirilan_testler",
+        "acik_konular",
+        "basarili",
+    ],
+}
+
+
+def extract_file_path(params: dict[str, Any]) -> str | None:
+    """
+    Araç parametrelerinden dosya yolunu çıkarır.
+    Sırasıyla Path, TargetFile, AbsolutePath, path, file_path anahtarlarını,
+    bulunamazsa '/' ile başlayan string değerleri dener.
+    """
+    if not isinstance(params, dict):
+        return None
+    keys = ["Path", "TargetFile", "AbsolutePath", "path", "file_path"]
+    for k in keys:
+        if k in params:
+            v = params[k]
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    for v in params.values():
+        if isinstance(v, str) and v.strip().startswith("/"):
+            return v.strip()
+    return None
+
+
+def extract_command(params: dict[str, Any]) -> str | None:
+    """Araç parametrelerinden komut satırını çıkarır."""
+    if not isinstance(params, dict):
+        return None
+    keys = ["CommandLine", "command", "cmd", "command_line"]
+    for k in keys:
+        if k in params:
+            v = params[k]
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+    return None
+
+
+def is_write_tool(tool_name: str | None) -> bool:
+    """Aracın dosya yazma/değiştirme aracı olup olmadığını belirler."""
+    if not tool_name:
+        return False
+    n = tool_name.lower()
+    return any(
+        kw in n for kw in ("write", "edit", "replace", "create", "save", "patch")
+    )
+
+
+def is_command_tool(tool_name: str | None) -> bool:
+    """Aracın komut çalıştırma aracı olup olmadığını belirler."""
+    if not tool_name:
+        return False
+    n = tool_name.lower()
+    return any(kw in n for kw in ("command", "shell", "bash", "exec"))
+
+
+def build_gemini_md(
+    yaz_list: list[str],
+    komut_list: list[str],
+    gorev_metni: str,
+    *,
+    kopru: bool = False,
+    worktree_path: str | None = None,
+    worktree_branch: str | None = None,
+) -> str:
+    """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
+    extra = ortam.get_extra_rules()
+    extra_line = f"- {extra}\n" if extra else ""
+
+    if mesajlar.get_lang() == "en":
+        if yaz_list:
+            yaz_line = (
+                f"- Write scope: {', '.join(yaz_list)} "
+                "(if another in-scope file is needed, explain why in the report)."
+            )
+        else:
+            yaz_line = "- Write permission: none (read-only; do not create or edit files)."
+
+        if komut_list:
+            komut_line = f"- Allowed commands (prefix): {', '.join(komut_list)}."
+        else:
+            komut_line = (
+                "- Allowed commands: none (sandbox); do not run shell commands, "
+                "verify by reading code."
+            )
+
+        worktree_line = (
+            f"- Isolated git worktree: {worktree_path} (branch: {worktree_branch or '-'}); "
+            "make all edits inside this worktree, not the main checkout.\n"
+            if worktree_path
+            else ""
+        )
+
+        kopru_line = (
+            "- Peer bridge (MCP: baton_bridge): Check pano_oku/mesajlari_oku at start; "
+            "share interface/design updates via pano_yaz/mesaj_gonder; call claude_sor "
+            "instead of guessing on critical ambiguity.\n"
+            if kopru
+            else ""
+        )
+
+        return (
+            "# Frame\n"
+            f"{yaz_line}\n"
+            f"{komut_line}\n"
+            f"{worktree_line}"
+            "- Do not delete unrequested files; do not relax tests; "
+            "do not use external memory/vault tools and ignore unrelated global personal rules.\n"
+            "- Read the code first and choose a clean design. If the task conflicts with the codebase, "
+            "report it in acik_konular instead of hacking around it (basarili: false if blocked).\n"
+            f"{kopru_line}"
+            f"{extra_line}"
+            '- End with ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
+            '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n\n'
+            f"## Task\n{gorev_metni}\n"
+        )
+
+    if yaz_list:
+        yaz_line = (
+            f"- Yazma sınırı: {', '.join(yaz_list)} "
+            "(kapsam içi zorunlu ek dosya olursa raporda gerekçelendir)."
+        )
+    else:
+        yaz_line = "- Yazma izni yok (salt okunur): dosya oluşturma veya değiştirme."
+
+    if komut_list:
+        komut_line = f"- İzinli komutlar (önek): {', '.join(komut_list)}."
+    else:
+        komut_line = (
+            "- İzinli komut yok (sandbox): terminal deneme, kodu okuyarak doğrula."
+        )
+
+    worktree_line = (
+        f"- Yalıtılmış git worktree: {worktree_path} (dal: {worktree_branch or '-'}); "
+        "tüm düzenlemeleri ana depo yerine bu worktree içinde yap.\n"
+        if worktree_path
+        else ""
+    )
+
+    kopru_line = (
+        "- Ortak köprü (MCP: baton_bridge): Başlarken pano_oku/mesajlari_oku ile ortağın "
+        "notlarına bak; önemli tasarım/arayüz değişikliğinde pano_yaz/mesaj_gonder ile "
+        "haber ver; kritik belirsizlikte uydurmak yerine claude_sor ile danış.\n"
+        if kopru
+        else ""
+    )
+
+    return (
+        "# Çerçeve\n"
+        f"{yaz_line}\n"
+        f"{komut_line}\n"
+        f"{worktree_line}"
+        "- İstenmeyen dosya silme; mevcut testleri gevşetme; "
+        "harici hafıza/vault kullanma ve görev dışı global kişisel kuralları yok say.\n"
+        "- Önce kodu incele, iç tasarımı temiz kur. Görevde çelişki veya engel görürsen "
+        "uydurma yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
+        f"{kopru_line}"
+        f"{extra_line}"
+        '- Yanıt sonunda ```json ... ```: {"ozet":"...","degisen_dosyalar":[...],'
+        '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n\n'
+        f"## Görev\n{gorev_metni}\n"
+    )
+
+
+def extract_rapor(
+    response_text: str,
+    yazilan_dosyalar: list[str],
+    calistirilan_komutlar: list[str],
+    structured_output: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """
+    Yanıttaki JSON bloğunu veya yapısal çıktıyı ayrıştırarak rapor sözlüğü üretir.
+    Bulamazsa yazilan_dosyalar ve yanıttan türetir ('basarili': None).
+    """
+    parsed: dict[str, Any] | None = None
+    if isinstance(structured_output, dict) and any(
+        k in RAPOR_KEYS for k in structured_output
+    ):
+        parsed = structured_output
+
+    if parsed is None:
+        matches = list(
+            re.finditer(r"```(?:json)?\s*(\{.*?\})\s*```", response_text, re.DOTALL)
+        )
+        if matches:
+            for m in reversed(matches):
+                try:
+                    candidate = json.loads(m.group(1))
+                    if isinstance(candidate, dict) and any(
+                        k in RAPOR_KEYS for k in candidate
+                    ):
+                        parsed = candidate
+                        break
+                except Exception:
+                    continue
+
+    if parsed is None:
+        stripped = (response_text or "").strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                candidate = json.loads(stripped)
+                if isinstance(candidate, dict) and any(
+                    k in RAPOR_KEYS for k in candidate
+                ):
+                    parsed = candidate
+            except Exception:
+                pass
+
+    if parsed is None:
+        # Kod bloğu dışında çıplak JSON dene
+        raw_match = re.search(
+            r'(\{\s*"(?:ozet|summary)"\s*:.*?\})\s*$', response_text, re.DOTALL
+        )
+        if raw_match:
+            try:
+                candidate = json.loads(raw_match.group(1))
+                if isinstance(candidate, dict) and any(
+                    k in RAPOR_KEYS for k in candidate
+                ):
+                    parsed = candidate
+            except Exception:
+                pass
+
+    if parsed is not None:
+        ozet_val = parsed.get("ozet")
+        if ozet_val is None:
+            ozet_val = parsed.get("summary", "")
+
+        degisen_val = parsed.get("degisen_dosyalar")
+        if degisen_val is None:
+            degisen_val = parsed.get("changed_files", list(yazilan_dosyalar))
+
+        testler_val = parsed.get("calistirilan_testler")
+        if testler_val is None:
+            testler_val = parsed.get("calistirilan_komutlar") or parsed.get(
+                "executed_tests", list(calistirilan_komutlar)
+            )
+
+        acik_val = parsed.get("acik_konular")
+        if acik_val is None:
+            acik_val = parsed.get("open_issues", [])
+
+        basarili_val = parsed.get("basarili")
+        if basarili_val is None and "success" in parsed:
+            basarili_val = parsed["success"]
+        if basarili_val is None and "basarili" not in parsed:
+            basarili_val = True
+
+        return {
+            "ozet": ozet_val,
+            "degisen_dosyalar": degisen_val,
+            "calistirilan_testler": testler_val,
+            "acik_konular": acik_val,
+            "basarili": basarili_val,
+        }
+
+    return {
+        "ozet": response_text.strip()[:300] if response_text else "",
+        "degisen_dosyalar": list(yazilan_dosyalar),
+        "calistirilan_testler": list(calistirilan_komutlar),
+        "acik_konular": [],
+        "basarili": None,
+    }
+
+
+def _is_benign_stderr_status(line: str) -> bool:
+    """agy'nin stderr'e yazdığı hata dışı durum satırlarını (ör. arka plan bekleme) tanır."""
+    return bool(_IDLE_WAIT_RE.match(line.strip()))
+
+
+def get_last_error_from_log(hata_path: str) -> str | None:
+    """hata.log içindeki son ERROR veya hata satırını bulur."""
+    if not os.path.isfile(hata_path):
+        return None
+    try:
+        with open(hata_path, "r", encoding="utf-8") as f:
+            lines = [
+                line.strip()
+                for line in f
+                if line.strip() and not _is_benign_stderr_status(line)
+            ]
+        for line in reversed(lines):
+            if "ERROR" in line.upper() or "HATA" in line.upper():
+                return line
+        return lines[-1] if lines else None
+    except Exception:
+        return None
+
+
+def extract_result_error(res: Any, ev: Any = None) -> str:
+    """result olayındaki error alanını düz metin olarak çıkarır."""
+    raw = res.get("error") if isinstance(res, dict) else None
+    if raw is None and isinstance(ev, dict):
+        raw = ev.get("error")
+    if raw is None:
+        return ""
+    if isinstance(raw, dict):
+        msg = (
+            raw.get("message")
+            or raw.get("error")
+            or json.dumps(raw, ensure_ascii=False)
+        )
+        return str(msg).strip()
+    return str(raw).strip()
+
+
+def extract_denied_actions(res: Any, ev: Any = None) -> list[str]:
+    """result olayındaki denied_actions listesini tekrarsız metin listesi olarak çıkarır."""
+    raw = res.get("denied_actions") if isinstance(res, dict) else None
+    if raw is None and isinstance(ev, dict):
+        raw = ev.get("denied_actions")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        text = ""
+        if isinstance(item, str):
+            text = item.strip()
+        elif isinstance(item, dict):
+            parts: list[str] = []
+            for key in ("action", "tool", "tool_name", "command", "path"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    parts.append(val.strip())
+            reason = item.get("reason") or item.get("message")
+            reason_str = reason.strip() if isinstance(reason, str) else ""
+            if parts and reason_str:
+                text = f"{' '.join(parts)} ({reason_str})"
+            elif parts:
+                text = " ".join(parts)
+            elif reason_str:
+                text = reason_str
+            else:
+                text = json.dumps(item, ensure_ascii=False)
+        elif item is not None:
+            text = str(item).strip()
+        if text and text not in out:
+            out.append(text)
+    return out
+
+
+def is_invalid_model_error(
+    task_dir: str, meta: dict[str, Any] | None, durum: str | None = None
+) -> bool:
+    """Görevin geçersiz model nedeniyle hata verip vermediğini kontrol eder."""
+    effective_durum = (
+        durum if durum is not None else (meta.get("durum") if meta else None)
+    )
+    if effective_durum != "hata":
+        return False
+    hata_str = str(meta.get("hata") or "") if meta else ""
+    if "invalid model" in hata_str.lower():
+        return True
+    hata_path = os.path.join(task_dir, "hata.log")
+    if os.path.isfile(hata_path):
+        try:
+            with open(hata_path, "r", encoding="utf-8", errors="replace") as f:
+                if "invalid model" in f.read().lower():
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def extract_dogrulama_ozet(cikti: str, limit: int = 5) -> str:
+    """Doğrulama komutu çıktısından ilk FAILED/Error satırlarını özet olarak çıkarır."""
+    if not cikti:
+        return ""
+    eslesenler: list[str] = []
+    for line in cikti.splitlines():
+        line_clean = line.strip()
+        if not line_clean:
+            continue
+        l_upper = line_clean.upper()
+        if "FAILED" in l_upper or "ERROR" in l_upper or "FAIL" in l_upper:
+            eslesenler.append(line_clean)
+            if len(eslesenler) >= limit:
+                break
+    if eslesenler:
+        return "\n".join(eslesenler)
+    lines = [ln.strip() for ln in cikti.splitlines() if ln.strip()]
+    return lines[-1] if lines else ""
+
+
+def extract_dogrulama_kesit(cikti: str) -> str:
+    """
+    Doğrulama çıktısından hem ilk hata bağlamını (FAILED/ERROR/AssertionError/Traceback)
+    hem de son özet satırlarını koruyan kompakt kesit döner.
+    """
+    lines = (cikti or "").splitlines()
+    if len(lines) <= 45:
+        return "\n".join(lines)
+    markers = ("FAILED", "ERROR", "ASSERTIONERROR", "TRACEBACK")
+    first_idx: int | None = None
+    for idx, line in enumerate(lines):
+        upper = line.upper()
+        if any(m in upper for m in markers):
+            first_idx = idx
+            break
+    tail_start = len(lines) - 30
+    if first_idx is not None and first_idx < tail_start:
+        head_start = max(0, first_idx - 2)
+        head_end = min(tail_start, first_idx + 13)
+        head = lines[head_start:head_end]
+        return "\n".join([*head, "...", *lines[tail_start:]])
+    return "\n".join(lines[-40:])
+
+
+def _decode_output(val: str | bytes | None) -> str:
+    """subprocess çıktısını str'ye dönüştürür (bytes ise UTF-8 çözer)."""
+    if val is None:
+        return ""
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="replace")
+    return str(val)

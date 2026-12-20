@@ -1,0 +1,419 @@
+"""Git worktree isolation, cleanup, baseline tracking, and task diff helpers."""
+
+from __future__ import annotations
+
+from datetime import datetime
+import json
+import os
+import re
+import shutil
+import subprocess
+from typing import Any
+
+WORKTREE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
+WORKTREE_AUTO = "__AUTO__"
+
+
+def _run_git(
+    repo_or_dir: str,
+    args: list[str],
+    *,
+    timeout: float = 15.0,
+) -> subprocess.CompletedProcess[str]:
+    """Run a git command with UTF-8 decoding and bounded timeout."""
+    return subprocess.run(
+        ["git", "-C", repo_or_dir, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+
+
+def _nearest_existing_dir(path: str) -> str | None:
+    """Walk up from path until an existing directory is found."""
+    cur = os.path.abspath(os.path.expanduser(path))
+    while True:
+        if os.path.isdir(cur):
+            return cur
+        if os.path.exists(cur):
+            cur = os.path.dirname(cur)
+            continue
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def find_git_root(path: str) -> str | None:
+    """Return the normalized git top-level directory containing path, or None."""
+    start_dir = _nearest_existing_dir(path)
+    if not start_dir:
+        return None
+    try:
+        proc = _run_git(start_dir, ["rev-parse", "--show-toplevel"], timeout=5.0)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    top = proc.stdout.strip()
+    return os.path.realpath(top) if top else None
+
+
+def git_head_sha(repo_root: str) -> str | None:
+    """Return the full HEAD commit SHA of repo_root, or None if unborn/unavailable."""
+    try:
+        proc = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"], timeout=5.0)
+    except Exception:
+        return None
+    if proc.returncode != 0:
+        return None
+    sha = proc.stdout.strip()
+    return sha or None
+
+
+def git_dirty_files(repo_root: str) -> list[str]:
+    """Return sorted repo-relative paths of currently modified or untracked files."""
+    try:
+        proc = _run_git(repo_root, ["status", "--porcelain", "-z"], timeout=10.0)
+    except Exception:
+        return []
+    if proc.returncode != 0:
+        return []
+    tokens = proc.stdout.split("\0")
+    dirty: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        entry = tokens[idx]
+        idx += 1
+        if len(entry) < 4:
+            continue
+        status = entry[:2]
+        path_part = entry[3:]
+        if path_part:
+            dirty.append(path_part)
+        if ("R" in status or "C" in status) and idx < len(tokens):
+            orig_part = tokens[idx]
+            idx += 1
+            if orig_part:
+                dirty.append(orig_part)
+    return sorted(set(dirty))
+
+
+def resolve_repo_for_task(
+    yaz_list: list[str], oku_list: list[str]
+) -> str | None:
+    """Locate the git repository root from --yaz, --oku, or current directory."""
+    candidates = [*yaz_list, *oku_list, os.getcwd()]
+    for cand in candidates:
+        root = find_git_root(cand)
+        if root:
+            return root
+    return None
+
+
+def _is_valid_branch_name(branch: str) -> bool:
+    if not branch or not WORKTREE_BRANCH_RE.fullmatch(branch):
+        return False
+    if ".." in branch or "//" in branch or "/." in branch:
+        return False
+    if branch.endswith("/") or branch.endswith(".lock"):
+        return False
+    return True
+
+
+def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
+    try:
+        proc = _run_git(
+            repo_root,
+            ["show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+            timeout=5.0,
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+def make_worktree_branch_name(
+    repo_root: str, etiket: str, requested: str | None
+) -> str:
+    """Validate an explicit branch name or generate a unique baton/<tag>-<ts> branch."""
+    if requested is not None and requested != WORKTREE_AUTO:
+        cleaned = requested.strip()
+        if not _is_valid_branch_name(cleaned):
+            raise ValueError(cleaned)
+        return cleaned
+    ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+    base = f"baton/{etiket}-{ts}"
+    candidate = base
+    i = 1
+    while _local_branch_exists(repo_root, candidate):
+        candidate = f"{base}-{i}"
+        i += 1
+    return candidate
+
+
+def create_worktree(
+    repo_root: str, worktree_dir: str, branch_name: str
+) -> tuple[str, str]:
+    """Create a git worktree at worktree_dir on branch_name (existing or new from HEAD)."""
+    if not git_head_sha(repo_root):
+        raise ValueError("no_head")
+    abs_wt = os.path.abspath(worktree_dir)
+    if _local_branch_exists(repo_root, branch_name):
+        cmd = ["worktree", "add", abs_wt, branch_name]
+    else:
+        cmd = ["worktree", "add", "-b", branch_name, abs_wt, "HEAD"]
+    try:
+        proc = _run_git(repo_root, cmd, timeout=30.0)
+    except Exception as e:
+        raise RuntimeError(str(e)) from e
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        raise RuntimeError(err)
+    return abs_wt, branch_name
+
+
+def repair_worktree(repo_root: str, new_worktree_dir: str) -> None:
+    """Best-effort repair after moving an archived task directory."""
+    try:
+        _run_git(
+            repo_root,
+            ["worktree", "repair", os.path.abspath(new_worktree_dir)],
+            timeout=10.0,
+        )
+    except Exception:
+        pass
+
+
+def remove_worktree(repo_root: str, worktree_dir: str) -> bool:
+    """Remove a task worktree and prune stale git worktree metadata."""
+    abs_wt = os.path.abspath(worktree_dir)
+    try:
+        _run_git(
+            repo_root, ["worktree", "remove", "--force", abs_wt], timeout=15.0
+        )
+    except Exception:
+        pass
+    if os.path.exists(abs_wt):
+        shutil.rmtree(abs_wt, ignore_errors=True)
+    try:
+        _run_git(repo_root, ["worktree", "prune"], timeout=10.0)
+    except Exception:
+        pass
+    return not os.path.exists(abs_wt)
+
+
+def remap_paths_to_worktree(
+    paths: list[str], repo_root: str, worktree_dir: str
+) -> list[str]:
+    """Remap paths located inside repo_root to their equivalent paths inside worktree_dir."""
+    real_root = os.path.realpath(repo_root)
+    abs_wt = os.path.abspath(worktree_dir)
+    remapped: list[str] = []
+    for p in paths:
+        abs_p = os.path.abspath(os.path.expanduser(p))
+        real_p = os.path.realpath(abs_p)
+        try:
+            common = os.path.commonpath([real_root, real_p])
+        except ValueError:
+            remapped.append(abs_p)
+            continue
+        if common == real_root:
+            rel = os.path.relpath(real_p, real_root)
+            remapped.append(abs_wt if rel == "." else os.path.join(abs_wt, rel))
+        else:
+            remapped.append(abs_p)
+    return remapped
+
+
+def _load_rapor_changed_files(task_dir: str) -> list[str]:
+    rapor_path = os.path.join(task_dir, "rapor.json")
+    if not os.path.isfile(rapor_path):
+        return []
+    try:
+        with open(rapor_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict) and isinstance(
+            data.get("degisen_dosyalar"), list
+        ):
+            return [
+                str(p) for p in data["degisen_dosyalar"] if isinstance(p, str)
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
+    """Return unified diff for an untracked file using `git diff --no-index`."""
+    try:
+        proc = _run_git(
+            git_dir,
+            ["diff", "--no-index", "--", "/dev/null", rel_path],
+            timeout=15.0,
+        )
+    except Exception:
+        return ""
+    if proc.returncode in (0, 1):
+        return proc.stdout
+    return ""
+
+
+def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
+    real_root = os.path.realpath(git_dir)
+    rels: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_paths:
+        if not raw or not raw.strip():
+            continue
+        candidate = raw.strip()
+        abs_p = (
+            os.path.abspath(os.path.expanduser(candidate))
+            if os.path.isabs(candidate)
+            else os.path.abspath(os.path.join(real_root, candidate))
+        )
+        real_p = os.path.realpath(abs_p)
+        try:
+            common = os.path.commonpath([real_root, real_p])
+        except ValueError:
+            continue
+        if common != real_root or real_p == real_root:
+            continue
+        rel = os.path.relpath(real_p, real_root)
+        if rel not in seen:
+            seen.add(rel)
+            rels.append(rel)
+    return rels
+
+
+def collect_task_diff(
+    meta: dict[str, Any],
+    task_dir: str,
+    *,
+    stat_only: bool = False,
+) -> dict[str, Any]:
+    """Collect git diff information scoped to a task's worktree or written files."""
+    wt_path = meta.get("worktree_path")
+    repo_root = meta.get("git_repo_root")
+    if wt_path and os.path.isdir(str(wt_path)):
+        is_worktree = True
+        git_dir = str(wt_path)
+    elif repo_root and os.path.isdir(str(repo_root)):
+        is_worktree = False
+        git_dir = str(repo_root)
+    else:
+        return {"error": "not_git"}
+
+    base_sha = str(meta.get("git_base_sha") or "HEAD")
+    stat_text = ""
+    diff_parts: list[str] = []
+    tracked_files: list[str] = []
+    untracked_files: list[str] = []
+
+    if is_worktree:
+        names_proc = _run_git(
+            git_dir, ["diff", "--name-only", base_sha], timeout=15.0
+        )
+        if names_proc.returncode == 0:
+            tracked_files = [
+                ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()
+            ]
+        untracked_proc = _run_git(
+            git_dir,
+            ["ls-files", "--others", "--exclude-standard"],
+            timeout=15.0,
+        )
+        if untracked_proc.returncode == 0:
+            untracked_files = [
+                ln.strip()
+                for ln in untracked_proc.stdout.splitlines()
+                if ln.strip()
+            ]
+        stat_proc = _run_git(
+            git_dir, ["diff", "--stat", base_sha], timeout=15.0
+        )
+        if stat_proc.returncode == 0:
+            stat_text = stat_proc.stdout.rstrip()
+        if not stat_only:
+            diff_proc = _run_git(git_dir, ["diff", base_sha], timeout=30.0)
+            if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+                diff_parts.append(diff_proc.stdout.rstrip())
+            for ufile in untracked_files:
+                udiff = _untracked_no_index_diff(git_dir, ufile).rstrip()
+                if udiff:
+                    diff_parts.append(udiff)
+    else:
+        raw_written = [
+            p for p in (meta.get("yazilan_dosyalar") or []) if isinstance(p, str)
+        ]
+        if not raw_written:
+            raw_written = _load_rapor_changed_files(task_dir)
+        rel_paths = _to_repo_rel_paths(git_dir, raw_written)
+        if rel_paths:
+            ls_proc = _run_git(
+                git_dir, ["ls-files", "-z", "--", *rel_paths], timeout=10.0
+            )
+            tracked_set = (
+                {p for p in ls_proc.stdout.split("\0") if p}
+                if ls_proc.returncode == 0
+                else set()
+            )
+            tracked_candidates = [p for p in rel_paths if p in tracked_set]
+            for p in rel_paths:
+                if p not in tracked_set and os.path.isfile(
+                    os.path.join(git_dir, p)
+                ):
+                    untracked_files.append(p)
+            if tracked_candidates:
+                names_proc = _run_git(
+                    git_dir,
+                    ["diff", "--name-only", base_sha, "--", *tracked_candidates],
+                    timeout=15.0,
+                )
+                if names_proc.returncode == 0:
+                    tracked_files = [
+                        ln.strip()
+                        for ln in names_proc.stdout.splitlines()
+                        if ln.strip()
+                    ]
+                stat_proc = _run_git(
+                    git_dir,
+                    ["diff", "--stat", base_sha, "--", *tracked_candidates],
+                    timeout=15.0,
+                )
+                if stat_proc.returncode == 0:
+                    stat_text = stat_proc.stdout.rstrip()
+                if not stat_only:
+                    diff_proc = _run_git(
+                        git_dir,
+                        ["diff", base_sha, "--", *tracked_candidates],
+                        timeout=30.0,
+                    )
+                    if diff_proc.returncode == 0 and diff_proc.stdout.strip():
+                        diff_parts.append(diff_proc.stdout.rstrip())
+            if not stat_only:
+                for ufile in untracked_files:
+                    udiff = _untracked_no_index_diff(git_dir, ufile).rstrip()
+                    if udiff:
+                        diff_parts.append(udiff)
+
+    all_files = sorted(set(tracked_files) | set(untracked_files))
+    diff_text = "\n".join(diff_parts)
+    has_changes = bool(
+        diff_text.strip() or stat_text.strip() or untracked_files or tracked_files
+    )
+    return {
+        "etiket": meta.get("etiket"),
+        "is_worktree": is_worktree,
+        "repo_root": git_dir,
+        "worktree_path": meta.get("worktree_path"),
+        "worktree_branch": meta.get("worktree_branch"),
+        "base_sha": base_sha,
+        "files": all_files,
+        "untracked": sorted(set(untracked_files)),
+        "has_changes": has_changes,
+        "stat": stat_text,
+        "diff": diff_text,
+    }
