@@ -9,18 +9,23 @@ from typing import Any
 from baton import izinler, mesajlar
 
 _ASSERT_RE = re.compile(
-    r"\b(?:assert\b|assertEqual\s*\(|assertRaises\s*\(|assertTrue\s*\(|assertFalse\s*\(|expect\s*\()"
+    r"\b(?:assert\b|assertEqual\s*\(|assertNotEqual\s*\(|assertIn\s*\(|"
+    r"assertIsNone\s*\(|assertRaises\s*\(|assertTrue\s*\(|assertFalse\s*\(|"
+    r"pytest\.raises\s*\(|expect\s*\()"
 )
 _SKIP_RE = re.compile(
-    r"(?:pytest\.mark\.(?:skip|xfail)|unittest\.skip|\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\()"
+    r"(?:pytest\.mark\.(?:skip|xfail)|unittest\.skip|"
+    r"\b(?:pytest|unittest|test|it|describe)\.skip\s*\(|\bxit\s*\(|\bxdescribe\s*\()"
 )
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS key", re.compile(r"AKIA[0-9A-Z]{16}")),
-    ("GitHub token", re.compile(r"ghp_[A-Za-z0-9]{30,}")),
-    ("API key", re.compile(r"sk-[A-Za-z0-9_-]{20,}")),
+    ("AWS key", re.compile(r"(?:^|[^A-Za-z0-9_])(AKIA[0-9A-Z]{16})")),
+    ("GitHub token", re.compile(r"(?:^|[^A-Za-z0-9_])(gh[pos]_[A-Za-z0-9]{30,})")),
+    ("GitHub PAT", re.compile(r"(?:^|[^A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{30,})")),
+    ("Google API key", re.compile(r"(?:^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{35})")),
+    ("API key", re.compile(r"(?:^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,})")),
     (
         "Private key",
-        re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+        re.compile(r"(-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)"),
     ),
 )
 _PLACEHOLDER_WORDS = ("example", "dummy", "placeholder", "fake_", "your_")
@@ -56,10 +61,10 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
         if line.startswith("diff --git "):
             if cur is not None:
                 files.append(cur)
-            parts = line.split()
-            b_path = parts[-1] if len(parts) >= 4 else ""
-            if b_path.startswith("b/"):
-                b_path = b_path[2:]
+            b_path = ""
+            m_hdr = re.match(r'^diff --git "?a/(.+?)"? "?b/(.+?)"?$', line)
+            if m_hdr:
+                b_path = m_hdr.group(2)
             cur = {
                 "path": b_path,
                 "deleted": False,
@@ -72,8 +77,12 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
             continue
         if line.startswith("deleted file mode "):
             cur["deleted"] = True
+        elif line.startswith("--- "):
+            src = line[4:].strip().strip('"')
+            if src.startswith("a/") and not cur["path"]:
+                cur["path"] = src[2:]
         elif line.startswith("+++ "):
-            target = line[4:].strip()
+            target = line[4:].strip().strip('"')
             if target == "/dev/null":
                 cur["deleted"] = True
             elif target.startswith("b/"):
@@ -176,26 +185,15 @@ def audit_task_diff(
             )
 
         is_test = _is_test_file(rel)
+        total_rem_asserts = 0
+        total_add_asserts = 0
         for hunk in fentry["hunks"]:
-            rem_asserts = sum(
+            total_rem_asserts += sum(
                 1 for ln in hunk["removed"] if _ASSERT_RE.search(ln)
             )
-            add_asserts = sum(
+            total_add_asserts += sum(
                 1 for ln in hunk["added"] if _ASSERT_RE.search(ln)
             )
-            if is_test and rem_asserts > 0 and add_asserts == 0:
-                bulgular.append(
-                    {
-                        "tur": "test_gevsetme",
-                        "seviye": "uyari",
-                        "dosya": rel,
-                        "mesaj": (
-                            f"Removed {rem_asserts} assertion(s) without replacement in {rel}"
-                            if is_en
-                            else f"{rel} içinde yerine yenisi eklenmeden {rem_asserts} assert satırı silindi"
-                        ),
-                    }
-                )
             for ln in hunk["added"]:
                 if is_test and _SKIP_RE.search(ln):
                     bulgular.append(
@@ -210,13 +208,14 @@ def audit_task_diff(
                             ),
                         }
                     )
-                low = ln.lower()
-                if any(pw in low for pw in _PLACEHOLDER_WORDS):
-                    continue
                 for label, pat in _SECRET_PATTERNS:
                     m = pat.search(ln)
                     if m:
-                        masked = _mask_secret(label, m.group(0))
+                        tok = m.group(1)
+                        tok_low = tok.lower()
+                        if any(pw in tok_low for pw in _PLACEHOLDER_WORDS):
+                            continue
+                        masked = _mask_secret(label, tok)
                         bulgular.append(
                             {
                                 "tur": "olasi_gizli_anahtar",
@@ -229,6 +228,20 @@ def audit_task_diff(
                                 ),
                             }
                         )
+        if is_test and total_rem_asserts > total_add_asserts:
+            diff_cnt = total_rem_asserts - total_add_asserts
+            bulgular.append(
+                {
+                    "tur": "test_gevsetme",
+                    "seviye": "uyari",
+                    "dosya": rel,
+                    "mesaj": (
+                        f"Net -{diff_cnt} assertion(s) removed in {rel}"
+                        if is_en
+                        else f"{rel} içinde net {diff_cnt} assert satırı silindi"
+                    ),
+                }
+            )
 
     if len(changed_files) > 20:
         bulgular.append(

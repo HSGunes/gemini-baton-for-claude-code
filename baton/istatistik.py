@@ -11,6 +11,7 @@ import sqlite3
 import sys
 import time
 from typing import Any
+import urllib.parse
 
 from baton import mesajlar, ortam
 import baton_kopru
@@ -65,7 +66,8 @@ def _read_bridge_stats_readonly(db_path: str) -> dict[str, int]:
     if not os.path.isfile(db_path):
         return stats
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=2.0)
+        quoted_db = urllib.parse.quote(os.path.abspath(db_path))
+        conn = sqlite3.connect(f"file:{quoted_db}?mode=ro", uri=True, timeout=2.0)
         try:
             cur = conn.execute(
                 "SELECT durum, COUNT(*) FROM sorular GROUP BY durum"
@@ -124,6 +126,9 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
             "rate limit",
             "resource_exhausted",
             "429",
+            "credits",
+            "credit balance",
+            "balance is too low",
         )
     ):
         return "model_kota"

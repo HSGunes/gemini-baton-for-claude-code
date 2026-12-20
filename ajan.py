@@ -42,6 +42,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "get_task_idle_seconds",
             "is_task_stalled",
             "get_cli_entrypoint",
+            "file_lock",
             "_atomic_write_json",
             "is_pid_alive",
             "gorev_canli",

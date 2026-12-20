@@ -12,7 +12,9 @@ baton_kopru - Claude ve Gemini (agy) arasında iki yönlü haberleşme katmanı.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime, timedelta
+import io
 import json
 import os
 import shutil
@@ -20,13 +22,15 @@ import sqlite3
 import subprocess
 import sys
 import time
-from typing import Any
+from typing import Any, Iterator
 import uuid
 
 DEFAULT_MAX_SORU = 8
 DEFAULT_SORU_TIMEOUT = 180.0
 DEFAULT_CLAUDE_TIMEOUT = 120.0
 DEFAULT_MAX_DEPTH = 1
+MAX_MCP_CONTENT_LENGTH = 10_000_000
+_INITIALIZED_DBS: set[tuple[str, int]] = set()
 
 
 def _now_iso() -> str:
@@ -89,56 +93,137 @@ def get_kopru_db_path(state_root: str | None = None) -> str:
     return os.path.join(root, "kopru.db")
 
 
-def _connect(db_path: str) -> sqlite3.Connection:
-    parent = os.path.dirname(os.path.abspath(db_path))
+_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS mesajlar (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    kanal TEXT NOT NULL,
+    gonderen TEXT NOT NULL,
+    alici TEXT NOT NULL,
+    konu TEXT NOT NULL DEFAULT '',
+    icerik TEXT NOT NULL,
+    okundu INTEGER NOT NULL DEFAULT 0,
+    zaman TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mesajlar_alici_okundu
+    ON mesajlar (alici, okundu, id);
+CREATE INDEX IF NOT EXISTS idx_mesajlar_kanal
+    ON mesajlar (kanal, id);
+
+CREATE TABLE IF NOT EXISTS mesaj_okuma (
+    mesaj_id INTEGER NOT NULL,
+    okuyucu TEXT NOT NULL,
+    PRIMARY KEY (mesaj_id, okuyucu)
+);
+
+CREATE TABLE IF NOT EXISTS sorular (
+    id TEXT PRIMARY KEY,
+    etiket TEXT NOT NULL,
+    gonderen TEXT NOT NULL,
+    soru TEXT NOT NULL,
+    baglam TEXT NOT NULL DEFAULT '',
+    durum TEXT NOT NULL,
+    yanit TEXT,
+    yanitlayan TEXT,
+    sorulma_zamani TEXT NOT NULL,
+    yanit_zamani TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sorular_etiket_durum
+    ON sorular (etiket, durum, sorulma_zamani);
+
+CREATE TABLE IF NOT EXISTS pano (
+    anahtar TEXT PRIMARY KEY,
+    deger TEXT NOT NULL,
+    yazar TEXT NOT NULL,
+    guncelleme TEXT NOT NULL
+);
+"""
+
+
+def _ensure_schema(
+    conn: sqlite3.Connection, db_key: tuple[str, int], *, force: bool = False
+) -> None:
+    if not force and db_key in _INITIALIZED_DBS:
+        return
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in _SCHEMA_SQL.split(";"):
+            clean = stmt.strip()
+            if clean:
+                conn.execute(clean)
+        conn.execute("COMMIT")
+        _INITIALIZED_DBS.add(db_key)
+    except Exception:
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+
+
+@contextmanager
+def _db_conn(
+    db_path: str, *, write: bool = False
+) -> Iterator[sqlite3.Connection]:
+    """Her çıkışta bağlantıyı kapatan, busy_timeout/WAL ve BEGIN IMMEDIATE yöneten bağlam."""
+    abs_db = os.path.abspath(db_path)
+    parent = os.path.dirname(abs_db)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    conn = sqlite3.connect(db_path, timeout=10.0)
+    existed = os.path.isfile(abs_db)
+    conn = sqlite3.connect(abs_db, timeout=10.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute("PRAGMA journal_mode=WAL")
+        st = os.stat(abs_db)
+        db_key = (abs_db, st.st_ino)
+        _ensure_schema(conn, db_key, force=not existed or st.st_size == 0)
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield conn
+            if write and conn.in_transaction:
+                conn.execute("COMMIT")
+        except Exception:
+            if write and conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            raise
+    finally:
+        conn.close()
+
+
+def _connect(db_path: str) -> sqlite3.Connection:
+    """Geriye dönük uyumluluk için tek seferlik bağlantı açıcı (çağıran kapatmalıdır)."""
+    abs_db = os.path.abspath(db_path)
+    parent = os.path.dirname(abs_db)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    conn = sqlite3.connect(abs_db, timeout=10.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=10000")
     conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS mesajlar (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            kanal TEXT NOT NULL,
-            gonderen TEXT NOT NULL,
-            alici TEXT NOT NULL,
-            konu TEXT NOT NULL DEFAULT '',
-            icerik TEXT NOT NULL,
-            okundu INTEGER NOT NULL DEFAULT 0,
-            zaman TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS idx_mesajlar_alici_okundu
-            ON mesajlar (alici, okundu, id);
-        CREATE INDEX IF NOT EXISTS idx_mesajlar_kanal
-            ON mesajlar (kanal, id);
-
-        CREATE TABLE IF NOT EXISTS sorular (
-            id TEXT PRIMARY KEY,
-            etiket TEXT NOT NULL,
-            gonderen TEXT NOT NULL,
-            soru TEXT NOT NULL,
-            baglam TEXT NOT NULL DEFAULT '',
-            durum TEXT NOT NULL,
-            yanit TEXT,
-            yanitlayan TEXT,
-            sorulma_zamani TEXT NOT NULL,
-            yanit_zamani TEXT
-        );
-        CREATE INDEX IF NOT EXISTS idx_sorular_etiket_durum
-            ON sorular (etiket, durum, sorulma_zamani);
-
-        CREATE TABLE IF NOT EXISTS pano (
-            anahtar TEXT PRIMARY KEY,
-            deger TEXT NOT NULL,
-            yazar TEXT NOT NULL,
-            guncelleme TEXT NOT NULL
-        );
-        """
-    )
-    conn.commit()
+    st = os.stat(abs_db)
+    _ensure_schema(conn, (abs_db, st.st_ino), force=True)
     return conn
+
+
+def _is_safe_child_dir(state_root: str, tag: str) -> str | None:
+    if not tag or tag in (".", "..") or "/" in tag or "\\" in tag:
+        return None
+    real_root = os.path.realpath(os.path.abspath(state_root))
+    candidate = os.path.join(real_root, tag)
+    real_cand = os.path.realpath(candidate)
+    try:
+        if os.path.commonpath([real_root, real_cand]) != real_root:
+            return None
+    except ValueError:
+        return None
+    if real_cand == real_root:
+        return None
+    return real_cand
 
 
 # ---------------------------------------------------------------------------
@@ -160,7 +245,7 @@ def mesaj_gonder(
     konu_val = (konu or "").strip()
     icerik_val = str(icerik)
 
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         cur = conn.execute(
             """
             INSERT INTO mesajlar (kanal, gonderen, alici, konu, icerik, okundu, zaman)
@@ -169,7 +254,6 @@ def mesaj_gonder(
             (kanal_val, gonderen_val, alici_val, konu_val, icerik_val, zaman),
         )
         msg_id = int(cur.lastrowid or 0)
-        conn.commit()
 
     return {
         "id": msg_id,
@@ -186,12 +270,13 @@ def mesaj_gonder(
 def mesajlari_oku(
     db_path: str,
     kanal: str = "",
-    alici: str = "",
+    alici: str | list[str] | tuple[str, ...] = "",
     sadece_okunmamis: bool = True,
     limit: int = 20,
     okundu_isaretle: bool = True,
+    okuyucu: str = "",
 ) -> list[dict[str, Any]]:
-    """Ortak mesaj otobüsünden mesajları okur."""
+    """Ortak mesaj otobüsünden mesajları okur; yayın mesajlarında okuyucu bazlı iz tutar."""
     if not os.path.isfile(db_path):
         return []
     safe_limit = max(1, min(200, int(limit)))
@@ -201,12 +286,36 @@ def mesajlari_oku(
     if kanal and kanal.strip():
         clauses.append("kanal = ?")
         params.append(kanal.strip())
-    if alici and alici.strip():
-        a = alici.strip()
-        clauses.append("(alici = ? OR alici = 'hepsi')")
-        params.append(a)
+
+    if isinstance(alici, (list, tuple)):
+        alici_list = [str(x).strip() for x in alici if str(x).strip()]
+    elif isinstance(alici, str) and alici.strip():
+        alici_list = [alici.strip()]
+    else:
+        alici_list = []
+
+    if alici_list:
+        unique_alici = list(dict.fromkeys(alici_list))
+        placeholders = ",".join("?" for _ in unique_alici)
+        clauses.append(f"(alici IN ({placeholders}) OR alici = 'hepsi')")
+        params.extend(unique_alici)
+
+    reader = (
+        okuyucu.strip()
+        if okuyucu and okuyucu.strip()
+        else (alici.strip() if isinstance(alici, str) else "")
+    )
+
     if sadece_okunmamis:
-        clauses.append("okundu = 0")
+        if reader:
+            clauses.append(
+                "(okundu = 0 AND NOT EXISTS ("
+                "SELECT 1 FROM mesaj_okuma mo "
+                "WHERE mo.mesaj_id = mesajlar.id AND mo.okuyucu = ?))"
+            )
+            params.append(reader)
+        else:
+            clauses.append("okundu = 0")
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     sql = (
@@ -215,7 +324,7 @@ def mesajlari_oku(
     )
     params.append(safe_limit)
 
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=okundu_isaretle) as conn:
         rows = conn.execute(sql, params).fetchall()
         items = [
             {
@@ -231,14 +340,26 @@ def mesajlari_oku(
             for r in reversed(rows)
         ]
         if okundu_isaretle and items:
-            ids = [it["id"] for it in items if not it["okundu"]]
-            if ids:
-                placeholders = ",".join("?" for _ in ids)
+            direct_ids: list[int] = []
+            read_pairs: list[tuple[int, str]] = []
+            for it in items:
+                if it["okundu"]:
+                    continue
+                if not reader or it["alici"] == reader:
+                    direct_ids.append(it["id"])
+                if reader:
+                    read_pairs.append((it["id"], reader))
+            if read_pairs:
+                conn.executemany(
+                    "INSERT OR IGNORE INTO mesaj_okuma (mesaj_id, okuyucu) VALUES (?, ?)",
+                    read_pairs,
+                )
+            if direct_ids:
+                placeholders = ",".join("?" for _ in direct_ids)
                 conn.execute(
                     f"UPDATE mesajlar SET okundu = 1 WHERE id IN ({placeholders})",
-                    ids,
+                    direct_ids,
                 )
-                conn.commit()
     return items
 
 
@@ -251,7 +372,7 @@ def pano_yaz(
         raise ValueError("Anahtar boş olamaz.")
     zaman = _now_iso()
     yazar_val = (yazar or "bilinmiyor").strip() or "bilinmiyor"
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         conn.execute(
             """
             INSERT INTO pano (anahtar, deger, yazar, guncelleme)
@@ -263,7 +384,6 @@ def pano_yaz(
             """,
             (key, str(deger), yazar_val, zaman),
         )
-        conn.commit()
     return {
         "anahtar": key,
         "deger": str(deger),
@@ -276,7 +396,7 @@ def pano_oku(db_path: str, anahtar: str = "") -> list[dict[str, Any]]:
     """Ortak panodan tek bir anahtarı veya tüm kayıtları okur."""
     if not os.path.isfile(db_path):
         return []
-    with _connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         if anahtar and anahtar.strip():
             rows = conn.execute(
                 "SELECT anahtar, deger, yazar, guncelleme FROM pano WHERE anahtar = ?",
@@ -321,7 +441,7 @@ def bekleyen_sorulari_getir(
     """Bekleyen (yanıtlanmamış) soruları döner; veritabanı yoksa dosya oluşturmaz."""
     if not os.path.isfile(db_path):
         return []
-    with _connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         if etiket and etiket.strip():
             rows = conn.execute(
                 """
@@ -356,7 +476,7 @@ def sorulari_listele(
     if sadece_bekleyen:
         clauses.append("durum = 'bekliyor'")
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-    with _connect(db_path) as conn:
+    with _db_conn(db_path) as conn:
         rows = conn.execute(
             f"SELECT * FROM sorular {where_sql} ORDER BY sorulma_zamani ASC",
             params,
@@ -378,7 +498,7 @@ def soru_ac(
     zaman = _now_iso()
     soru_id = f"s-{uuid.uuid4().hex[:8]}"
 
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         row = conn.execute(
             "SELECT COUNT(*) AS cnt FROM sorular WHERE etiket = ?",
             (et,),
@@ -402,16 +522,13 @@ def soru_ac(
             """,
             (soru_id, et, gonderen, soru.strip(), (baglam or "").strip(), zaman),
         )
-        conn.commit()
-
-    mesaj_gonder(
-        db_path,
-        gonderen=f"{gonderen}:{et}",
-        alici="claude",
-        konu=f"soru:{soru_id}",
-        icerik=soru.strip(),
-        kanal=et,
-    )
+        conn.execute(
+            """
+            INSERT INTO mesajlar (kanal, gonderen, alici, konu, icerik, okundu, zaman)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (et, f"{gonderen}:{et}", "claude", f"soru:{soru_id}", soru.strip(), zaman),
+        )
     return {
         "id": soru_id,
         "etiket": et,
@@ -437,7 +554,7 @@ def soru_bekle(
     )
     deadline = time.time() + timeout
     while True:
-        with _connect(db_path) as conn:
+        with _db_conn(db_path) as conn:
             row = conn.execute(
                 "SELECT * FROM sorular WHERE id = ?",
                 (soru_id,),
@@ -448,7 +565,7 @@ def soru_bekle(
                 return _row_to_soru(row)
 
         if time.time() >= deadline:
-            with _connect(db_path) as conn:
+            with _db_conn(db_path, write=True) as conn:
                 conn.execute(
                     """
                     UPDATE sorular SET durum = 'zaman_asimi'
@@ -456,7 +573,6 @@ def soru_bekle(
                     """,
                     (soru_id,),
                 )
-                conn.commit()
                 row_after = conn.execute(
                     "SELECT * FROM sorular WHERE id = ?",
                     (soru_id,),
@@ -519,7 +635,7 @@ def soru_yanitla(
     zaman = _now_iso()
     yanit_val = str(yanit).strip()
 
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         target: sqlite3.Row | None = None
         if soru_id and soru_id.strip():
             sid = soru_id.strip()
@@ -559,7 +675,7 @@ def soru_yanitla(
 
         target_id = str(target["id"])
         target_etiket = str(target["etiket"])
-        conn.execute(
+        cur = conn.execute(
             """
             UPDATE sorular
             SET durum = 'yanitlandi', yanit = ?, yanitlayan = ?, yanit_zamani = ?
@@ -567,7 +683,22 @@ def soru_yanitla(
             """,
             (yanit_val, yanitlayan, zaman, target_id),
         )
-        conn.commit()
+        if int(cur.rowcount or 0) != 1:
+            return None
+        conn.execute(
+            """
+            INSERT INTO mesajlar (kanal, gonderen, alici, konu, icerik, okundu, zaman)
+            VALUES (?, ?, ?, ?, ?, 0, ?)
+            """,
+            (
+                target_etiket,
+                yanitlayan,
+                f"gemini:{target_etiket}",
+                f"yanit:{target_id}",
+                yanit_val,
+                zaman,
+            ),
+        )
         updated = conn.execute(
             "SELECT * FROM sorular WHERE id = ?",
             (target_id,),
@@ -575,14 +706,6 @@ def soru_yanitla(
 
     if updated is None:
         return None
-    mesaj_gonder(
-        db_path,
-        gonderen=yanitlayan,
-        alici=f"gemini:{target_etiket}",
-        konu=f"yanit:{target_id}",
-        icerik=yanit_val,
-        kanal=target_etiket,
-    )
     return _row_to_soru(updated)
 
 
@@ -590,7 +713,7 @@ def sorulari_iptal_et(db_path: str, etiket: str) -> int:
     """Biten/iptal edilen bir görevin açık kalmış sorularını kapatır."""
     if not os.path.isfile(db_path):
         return 0
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         cur = conn.execute(
             """
             UPDATE sorular SET durum = 'iptal'
@@ -598,7 +721,6 @@ def sorulari_iptal_et(db_path: str, etiket: str) -> int:
             """,
             (etiket,),
         )
-        conn.commit()
         return int(cur.rowcount or 0)
 
 
@@ -609,16 +731,18 @@ def kopru_temizle(db_path: str, gun: int = 7) -> dict[str, int]:
     cutoff_iso = (datetime.now() - timedelta(days=max(0, int(gun)))).isoformat(
         timespec="seconds"
     )
-    with _connect(db_path) as conn:
+    with _db_conn(db_path, write=True) as conn:
         cur_m = conn.execute(
             "DELETE FROM mesajlar WHERE okundu = 1 AND zaman < ?",
             (cutoff_iso,),
+        )
+        conn.execute(
+            "DELETE FROM mesaj_okuma WHERE mesaj_id NOT IN (SELECT id FROM mesajlar)"
         )
         cur_s = conn.execute(
             "DELETE FROM sorular WHERE durum != 'bekliyor' AND sorulma_zamani < ?",
             (cutoff_iso,),
         )
-        conn.commit()
         return {
             "mesaj": int(cur_m.rowcount or 0),
             "soru": int(cur_s.rowcount or 0),
@@ -641,9 +765,10 @@ def gorev_durumu_ozetle(
     )
     out: list[dict[str, Any]] = []
     for name in targets:
-        if not name or name in (".", "..") or "/" in name or "\\" in name:
+        tdir = _is_safe_child_dir(state_root, name)
+        if tdir is None:
             continue
-        meta_path = os.path.join(state_root, name, "meta.json")
+        meta_path = os.path.join(tdir, "meta.json")
         if not os.path.isfile(meta_path):
             continue
         try:
@@ -675,10 +800,8 @@ def gorev_raporu_oku(
 ) -> dict[str, Any] | None:
     """Belirli bir görevin rapor.json + köprü özetini salt-okunur döner."""
     et = (etiket or "").strip()
-    if not et or et in (".", "..") or "/" in et or "\\" in et:
-        return None
-    tdir = os.path.join(state_root, et)
-    if not os.path.isdir(tdir):
+    tdir = _is_safe_child_dir(state_root, et)
+    if tdir is None or not os.path.isdir(tdir):
         return None
     meta: dict[str, Any] = {}
     meta_path = os.path.join(tdir, "meta.json")
@@ -1167,6 +1290,9 @@ def handle_mcp_tool_call(
     """MCP araç çağrısını işler; (sonuç_sözlüğü, is_error) döner."""
     args = arguments if isinstance(arguments, dict) else {}
     sender = f"{rol}:{etiket}" if (etiket and rol in ("gemini", "claude")) else rol
+    allowed_tools = {t["name"] for t in _build_mcp_tools(rol)}
+    if tool_name not in allowed_tools:
+        return {"hata": f"Rol '{rol}' için yetkisiz araç: {tool_name}"}, True
 
     if tool_name == "mesaj_gonder":
         alici = str(args.get("alici") or "").strip()
@@ -1182,16 +1308,25 @@ def handle_mcp_tool_call(
 
     if tool_name == "mesajlari_oku":
         kanal = str(args.get("kanal") or "")
-        default_alici = rol if rol in ("gemini", "claude") else ""
-        alici = str(args.get("alici") if "alici" in args else default_alici)
+        if "alici" in args and str(args.get("alici") or "").strip():
+            target_alici: str | list[str] = str(args.get("alici") or "").strip()
+        elif rol in ("gemini", "claude"):
+            target_alici = (
+                [rol, f"{rol}:{etiket}"] if (etiket and etiket.strip()) else rol
+            )
+        else:
+            target_alici = ""
         sadece_okunmamis = bool(args.get("sadece_okunmamis", True))
+        okundu_isaretle = bool(args.get("okundu_isaretle", True))
         limit = int(args.get("limit", 20))
         items = mesajlari_oku(
             db_path,
             kanal=kanal,
-            alici=alici,
+            alici=target_alici,
             sadece_okunmamis=sadece_okunmamis,
             limit=limit,
+            okundu_isaretle=okundu_isaretle,
+            okuyucu=sender if rol in ("gemini", "claude") else "",
         )
         return {"mesajlar": items, "adet": len(items)}, False
 
@@ -1363,39 +1498,117 @@ def handle_mcp_request(
     }
 
 
+def _is_binary_stream(stream: Any) -> bool:
+    return isinstance(stream, (io.RawIOBase, io.BufferedIOBase)) or (
+        "b" in str(getattr(stream, "mode", ""))
+    )
+
+
+def _read_mcp_message_ex(stream: Any) -> tuple[dict[str, Any] | None, str]:
+    """UTF-8 bayt-doğru Content-Length ve NDJSON çerçevelemesini okur; (mesaj, mod) döner."""
+    raw_in = stream.buffer if hasattr(stream, "buffer") else stream
+    is_bin = _is_binary_stream(raw_in)
+
+    while True:
+        line = raw_in.readline()
+        if not line:
+            return None, "ndjson"
+        if is_bin:
+            stripped_b = line.strip()
+            if not stripped_b:
+                continue
+            if stripped_b.lower().startswith(b"content-length:"):
+                try:
+                    length = int(stripped_b.split(b":", 1)[1].strip())
+                except ValueError:
+                    continue
+                if length < 0 or length > MAX_MCP_CONTENT_LENGTH:
+                    continue
+                while True:
+                    hdr = raw_in.readline()
+                    if not hdr or hdr.strip() == b"":
+                        break
+                body_b = raw_in.read(length)
+                if not body_b:
+                    return None, "content_length"
+                try:
+                    data = json.loads(body_b.decode("utf-8"))
+                    if isinstance(data, dict):
+                        return data, "content_length"
+                except (ValueError, UnicodeDecodeError):
+                    continue
+                continue
+            try:
+                data = json.loads(stripped_b.decode("utf-8"))
+                if isinstance(data, dict):
+                    return data, "ndjson"
+            except (ValueError, UnicodeDecodeError):
+                continue
+        else:
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.lower().startswith("content-length:"):
+                try:
+                    length = int(stripped.split(":", 1)[1].strip())
+                except ValueError:
+                    continue
+                if length < 0 or length > MAX_MCP_CONTENT_LENGTH:
+                    continue
+                while True:
+                    hdr = raw_in.readline()
+                    if not hdr or hdr.strip() == "":
+                        break
+                chunks: list[str] = []
+                byte_count = 0
+                while byte_count < length:
+                    ch = raw_in.read(1)
+                    if not ch:
+                        break
+                    chunks.append(ch)
+                    byte_count += len(ch.encode("utf-8"))
+                body = "".join(chunks)
+                if not body:
+                    return None, "content_length"
+                try:
+                    data = json.loads(body)
+                    if isinstance(data, dict):
+                        return data, "content_length"
+                except ValueError:
+                    continue
+                continue
+            try:
+                data = json.loads(stripped)
+                if isinstance(data, dict):
+                    return data, "ndjson"
+            except ValueError:
+                continue
+
+
 def _read_mcp_message(stream: Any) -> dict[str, Any] | None:
     """Hem satır-sonlu JSON-RPC hem Content-Length çerçevelemesini okur."""
-    while True:
-        line = stream.readline()
-        if not line:
-            return None
-        stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.lower().startswith("content-length:"):
-            try:
-                length = int(stripped.split(":", 1)[1].strip())
-            except ValueError:
-                continue
-            # Kalan başlıkları ve boş satırı tüket
-            while True:
-                hdr = stream.readline()
-                if not hdr or hdr.strip() == "":
-                    break
-            body = stream.read(length)
-            if not body:
-                return None
-            try:
-                data = json.loads(body)
-                return data if isinstance(data, dict) else None
-            except ValueError:
-                continue
-        try:
-            data = json.loads(stripped)
-            if isinstance(data, dict):
-                return data
-        except ValueError:
-            continue
+    msg, _ = _read_mcp_message_ex(stream)
+    return msg
+
+
+def _write_mcp_message(stream: Any, payload: dict[str, Any], mode: str) -> None:
+    body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    raw_out = stream.buffer if hasattr(stream, "buffer") else stream
+    if mode == "content_length":
+        header_bytes = f"Content-Length: {len(body_bytes)}\r\n\r\n".encode("ascii")
+        if _is_binary_stream(raw_out):
+            raw_out.write(header_bytes + body_bytes)
+        else:
+            raw_out.write(
+                f"Content-Length: {len(body_bytes)}\r\n\r\n"
+                + body_bytes.decode("utf-8")
+            )
+    else:
+        if _is_binary_stream(raw_out):
+            raw_out.write(body_bytes + b"\n")
+        else:
+            raw_out.write(body_bytes.decode("utf-8") + "\n")
+    raw_out.flush()
 
 
 def run_mcp_server(
@@ -1411,7 +1624,7 @@ def run_mcp_server(
     out_stream = stdout if stdout is not None else sys.stdout
 
     while True:
-        req = _read_mcp_message(in_stream)
+        req, mode = _read_mcp_message_ex(in_stream)
         if req is None:
             break
         resp = handle_mcp_request(
@@ -1422,5 +1635,4 @@ def run_mcp_server(
             state_root=state_root,
         )
         if resp is not None:
-            out_stream.write(json.dumps(resp, ensure_ascii=False) + "\n")
-            out_stream.flush()
+            _write_mcp_message(out_stream, resp, mode)

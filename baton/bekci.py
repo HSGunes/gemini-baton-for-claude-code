@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -238,6 +239,26 @@ def run_bekci(etiket: str) -> None:
     child_env["BATON_DEPTH"] = str(baton_kopru.get_depth() + 1)
 
     agy_proc: subprocess.Popen[str] | None = None
+    sigterm_received = [False]
+    prev_sigterm = None
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        sigterm_received[0] = True
+        if agy_proc is not None and agy_proc.poll() is None:
+            try:
+                pgid = os.getpgid(agy_proc.pid)
+                os.killpg(pgid, signal.SIGTERM)
+            except Exception:
+                try:
+                    agy_proc.terminate()
+                except Exception:
+                    pass
+
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        prev_sigterm = None
+
     try:
         agy_proc = subprocess.Popen(
             cmd,
@@ -250,6 +271,11 @@ def run_bekci(etiket: str) -> None:
             start_new_session=True,
         )
     except Exception as e:
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
         with open(hata_path, "a", encoding="utf-8") as hf:
             hf.write(f"ERROR: agy başlatılamadı: {e}\n")
         meta["durum"] = "hata"
@@ -320,10 +346,12 @@ def run_bekci(etiket: str) -> None:
             if agy_proc.poll() is not None:
                 break
             if bg_idle_wait[0]:
+                last_activity[0] = time.time()
                 continue
             if os.path.isfile(kopru_db) and baton_kopru.bekleyen_sorulari_getir(
                 kopru_db, etiket=etiket
             ):
+                last_activity[0] = time.time()
                 continue
             if (time.time() - last_activity[0]) >= idle_limit:
                 idle_timed_out[0] = True
@@ -486,15 +514,21 @@ def run_bekci(etiket: str) -> None:
     if watchdog_thread is not None:
         watchdog_thread.join(timeout=2.0)
     stderr_thread.join(timeout=2.0)
-    hata_file.close()
+    if not stderr_thread.is_alive():
+        hata_file.close()
     olaylar_file.close()
+    if prev_sigterm is not None:
+        try:
+            signal.signal(signal.SIGTERM, prev_sigterm)
+        except Exception:
+            pass
 
     if not final_response.strip() and structured_output:
         final_response = json.dumps(structured_output, ensure_ascii=False)
 
-    # İptal kontrolü (dışarıdan iptal edilmiş olabilir)
+    # İptal kontrolü (dışarıdan iptal edilmiş veya SIGTERM alınmış olabilir)
     latest_meta = ortam.load_meta(task_dir)
-    if latest_meta and latest_meta.get("durum") == "iptal":
+    if sigterm_received[0] or (latest_meta and latest_meta.get("durum") == "iptal"):
         meta["durum"] = "iptal"
     elif idle_timed_out[0]:
         meta["durum"] = "hata"
@@ -555,8 +589,22 @@ def run_bekci(etiket: str) -> None:
     )
     meta["toplam_sure_s"] = round(prev_total + meta["sure_s"], 2)
 
-    with open(yanit_path, "w", encoding="utf-8") as yf:
-        yf.write(final_response)
+    fd_y, tmp_y = tempfile.mkstemp(
+        prefix=f"yanit.md.{os.getpid()}.", suffix=".tmp", dir=task_dir
+    )
+    try:
+        with os.fdopen(fd_y, "w", encoding="utf-8") as yf:
+            yf.write(final_response)
+            yf.flush()
+            os.fsync(yf.fileno())
+        os.replace(tmp_y, yanit_path)
+    except Exception:
+        if os.path.exists(tmp_y):
+            try:
+                os.unlink(tmp_y)
+            except OSError:
+                pass
+        raise
 
     parsed_rapor = rapor.extract_rapor(
         final_response,
@@ -569,9 +617,7 @@ def run_bekci(etiket: str) -> None:
     if meta["durum"] == "hata" and parsed_rapor.get("basarili") is None:
         parsed_rapor["basarili"] = False
 
-    with open(rapor_path, "w", encoding="utf-8") as rf:
-        json.dump(parsed_rapor, rf, indent=2, ensure_ascii=False)
-        rf.write("\n")
+    ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
 
     ortam.save_meta(task_dir, meta)
     baton_kopru.sorulari_iptal_et(

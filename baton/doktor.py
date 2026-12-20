@@ -56,7 +56,12 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
                 settings_valid = False
                 settings_err = "root is not an object"
             else:
-                allow = loaded.get("permissions", {}).get("allow", [])
+                raw_perms = loaded.get("permissions")
+                allow = (
+                    raw_perms.get("allow", [])
+                    if isinstance(raw_perms, dict)
+                    else []
+                )
                 allow_count = len(allow) if isinstance(allow, list) else 0
         except Exception as e:
             settings_valid = False
@@ -96,7 +101,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     except ValueError as e:
         cfg_err = str(e)
 
-    core_ok = bool(py_ok and agy_path and settings_valid)
+    core_ok = bool(py_ok and agy_path and settings_valid and cfg_err is None)
     return {
         "ok": core_ok,
         "python": {"ok": py_ok, "version": py_ver},

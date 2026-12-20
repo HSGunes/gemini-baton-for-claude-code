@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover
+    fcntl = None  # type: ignore[assignment]
 
 from baton import izinler, mesajlar
 
@@ -136,6 +143,23 @@ def get_cli_entrypoint() -> str:
     return os.path.abspath(sys.argv[0])
 
 
+@contextmanager
+def file_lock(lock_path: str) -> Iterator[None]:
+    """Linux/macOS uyumlu advisory fcntl.flock bağlam yöneticisi."""
+    parent = os.path.dirname(os.path.abspath(lock_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    with open(lock_path, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
 def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
     """JSON verisini benzersiz geçici dosya üzerinden atomik olarak yazar."""
     os.makedirs(target_dir, exist_ok=True)
@@ -181,16 +205,30 @@ def is_pid_alive(pid: int | None) -> bool:
         return False
 
     stat_path = f"/proc/{pid}/stat"
-    try:
-        with open(stat_path, "r", encoding="utf-8", errors="replace") as f:
-            stat_data = f.read()
-        rparen = stat_data.rfind(")")
-        if rparen != -1:
-            after = stat_data[rparen + 1 :].lstrip()
-            if after and after[0] in ("Z", "X"):
+    if os.path.isdir("/proc"):
+        try:
+            with open(stat_path, "r", encoding="utf-8", errors="replace") as f:
+                stat_data = f.read()
+            rparen = stat_data.rfind(")")
+            if rparen != -1:
+                after = stat_data[rparen + 1 :].lstrip()
+                if after and after[0] in ("Z", "X"):
+                    return False
+        except OSError:
+            pass
+    else:
+        try:
+            proc = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=2.0,
+            )
+            state = proc.stdout.strip()
+            if state and state[0] == "Z":
                 return False
-    except OSError:
-        pass
+        except Exception:
+            pass
     return True
 
 
@@ -249,11 +287,12 @@ def require_task_dir(etiket: str, state_root: str | None = None) -> str:
 def _record_bekci_pid(
     task_dir: str, fallback_meta: dict[str, Any], bekci_pid: int
 ) -> None:
-    """Bekçi başlatıldıktan sonra meta.json'u yeniden okuyup yalnız bekci_pid'i günceller."""
-    latest_meta = load_meta(task_dir) or dict(fallback_meta)
-    if latest_meta.get("bekci_pid") != bekci_pid:
-        latest_meta["bekci_pid"] = bekci_pid
-        save_meta(task_dir, latest_meta)
+    """Bekçi başlatıldıktan sonra meta.json'u kilitli okuyup yalnız bekci_pid'i günceller."""
+    with file_lock(os.path.join(task_dir, ".meta.lock")):
+        latest_meta = load_meta(task_dir) or dict(fallback_meta)
+        if latest_meta.get("bekci_pid") != bekci_pid:
+            latest_meta["bekci_pid"] = bekci_pid
+            save_meta(task_dir, latest_meta)
 
 
 def _append_dogrulama_record(

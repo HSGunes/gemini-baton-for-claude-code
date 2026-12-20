@@ -6,23 +6,33 @@ import json
 import os
 from typing import Any
 
-from baton import worktree
+from baton import izinler, worktree
 
 CONFIG_FILENAME = ".baton.json"
+VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
 
 
-def _resolve_path_list(raw: Any, config_dir: str) -> list[str]:
+def _resolve_path_list(
+    raw: Any, config_dir: str, boundary_dir: str
+) -> list[str]:
     if not isinstance(raw, list):
         return []
+    boundary_real = os.path.realpath(os.path.abspath(boundary_dir))
     out: list[str] = []
     for item in raw:
         if not isinstance(item, str) or not item.strip():
             continue
         expanded = os.path.expanduser(item.strip())
         if os.path.isabs(expanded):
-            out.append(os.path.abspath(expanded))
+            candidate = os.path.abspath(expanded)
         else:
-            out.append(os.path.abspath(os.path.join(config_dir, expanded)))
+            candidate = os.path.abspath(os.path.join(config_dir, expanded))
+        resolved = os.path.realpath(candidate)
+        if not izinler.path_covers(boundary_real, resolved):
+            raise ValueError(
+                f"path '{item}' escapes config boundary '{boundary_real}'"
+            )
+        out.append(resolved)
     return out
 
 
@@ -31,13 +41,18 @@ def normalize_project_config(
 ) -> dict[str, Any]:
     """Normalize .baton.json fields supporting both Turkish and English key names."""
     cfg: dict[str, Any] = {}
+    boundary_dir = worktree.find_git_root(config_dir) or config_dir
 
     model = raw.get("model")
     if isinstance(model, str) and model.strip():
         cfg["model"] = model.strip()
 
     effort = raw.get("effort")
-    if isinstance(effort, str) and effort.strip():
+    if effort is not None:
+        if not isinstance(effort, str) or effort.strip() not in VALID_EFFORTS:
+            raise ValueError(
+                f"invalid effort '{effort}' (allowed: {', '.join(sorted(VALID_EFFORTS))})"
+            )
         cfg["effort"] = effort.strip()
 
     sure = raw.get("sure", raw.get("max_time"))
@@ -72,12 +87,12 @@ def normalize_project_config(
         cfg["dogrulama_komutu"] = verify_cmd.strip()
 
     yaz_raw = raw.get("yaz", raw.get("write"))
-    yaz_list = _resolve_path_list(yaz_raw, config_dir)
+    yaz_list = _resolve_path_list(yaz_raw, config_dir, boundary_dir)
     if yaz_list:
         cfg["yaz"] = yaz_list
 
     oku_raw = raw.get("oku", raw.get("read"))
-    oku_list = _resolve_path_list(oku_raw, config_dir)
+    oku_list = _resolve_path_list(oku_raw, config_dir, boundary_dir)
     if oku_list:
         cfg["oku"] = oku_list
 
@@ -105,6 +120,15 @@ def load_config_file(path: str) -> tuple[str, dict[str, Any]]:
     return abs_path, normalize_project_config(raw, os.path.dirname(abs_path))
 
 
+def _is_owned_by_current_user(path: str) -> bool:
+    if not hasattr(os, "getuid"):
+        return True
+    try:
+        return os.stat(path).st_uid == os.getuid()
+    except OSError:
+        return False
+
+
 def _walk_for_config(start_path: str) -> str | None:
     cur = worktree._nearest_existing_dir(start_path)
     if not cur:
@@ -112,15 +136,23 @@ def _walk_for_config(start_path: str) -> str | None:
     cur_real = os.path.realpath(cur)
     git_root = worktree.find_git_root(cur_real)
     home_real = os.path.realpath(os.path.expanduser("~"))
-    stop_dir = git_root if git_root else None
+
+    if git_root is not None:
+        stop_dir: str | None = git_root
+    elif izinler.path_covers(home_real, cur_real):
+        stop_dir = home_real
+    else:
+        # Git dışı ve $HOME dışı dizinlerde /tmp veya / köküne tırmanma.
+        candidate = os.path.join(cur_real, CONFIG_FILENAME)
+        if os.path.isfile(candidate) and _is_owned_by_current_user(candidate):
+            return candidate
+        return None
 
     while True:
         candidate = os.path.join(cur_real, CONFIG_FILENAME)
-        if os.path.isfile(candidate):
+        if os.path.isfile(candidate) and _is_owned_by_current_user(candidate):
             return candidate
-        if stop_dir is not None and cur_real == stop_dir:
-            return None
-        if stop_dir is None and cur_real == home_real:
+        if cur_real == stop_dir:
             return None
         parent = os.path.dirname(cur_real)
         if parent == cur_real:

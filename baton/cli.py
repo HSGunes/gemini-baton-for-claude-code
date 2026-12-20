@@ -114,18 +114,41 @@ def cmd_baslat(args: argparse.Namespace) -> None:
 
     if raw_yaz:
         yaz_list = raw_yaz
+        oku_list = raw_oku if raw_oku else list(cfg.get("oku") or [])
+        komut_list = raw_komut if raw_komut else list(cfg.get("komut") or [])
+        is_readonly_override = False
     elif raw_oku:
-        # Salt-okunur çağrıda (.baton.json içindeki) yaz dizinlerini asla devralma.
+        # Salt-okunur çağrıda .baton.json içindeki yaz, komut ve worktree ayarlarını devralma.
         yaz_list = []
+        oku_list = raw_oku
+        komut_list = raw_komut
+        is_readonly_override = True
     else:
         yaz_list = list(cfg.get("yaz") or [])
-    oku_list = raw_oku if raw_oku else list(cfg.get("oku") or [])
-    komut_list = raw_komut if raw_komut else list(cfg.get("komut") or [])
+        oku_list = list(cfg.get("oku") or [])
+        komut_list = raw_komut if raw_komut else list(cfg.get("komut") or [])
+        is_readonly_override = False
 
+    cli_effort = args.effort
     if args.model is None and cfg.get("model"):
         args.model = str(cfg["model"])
-    if args.effort is None and cfg.get("effort"):
+    resolved_model_preview = katalog.resolve_model(args.model)
+    is_orch_model = bool(
+        katalog.ORCHESTRATOR_RE.fullmatch(resolved_model_preview)
+    )
+    if cli_effort is None and cfg.get("effort") and not is_orch_model:
         args.effort = str(cfg["effort"])
+    elif cli_effort is not None:
+        m_tier = katalog.GEMINI_MODEL_RE.fullmatch(resolved_model_preview)
+        if is_orch_model or (m_tier and m_tier.group(3) != cli_effort):
+            print(
+                mesajlar.tr(
+                    "warn_effort_model_conflict",
+                    model=resolved_model_preview,
+                    effort=cli_effort,
+                ),
+                file=sys.stderr,
+            )
     if args.sure is None and cfg.get("sure"):
         args.sure = str(cfg["sure"])
 
@@ -142,7 +165,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     worktree_opt = getattr(args, "worktree", None)
     if worktree_yok:
         worktree_opt = None
-    elif worktree_opt is None and cfg.get("worktree") is True:
+    elif (
+        worktree_opt is None
+        and not is_readonly_override
+        and cfg.get("worktree") is True
+    ):
         worktree_opt = worktree.WORKTREE_AUTO
 
     deps_list: list[str] = []
@@ -267,6 +294,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                 sys.exit(3)
         # Bitmiş veya ölü görev varsa arşivle
         old_meta = ortam.load_meta(task_dir)
+        if old_meta and old_meta.get("durum") == "calisiyor":
+            old_meta["durum"] = "kayip"
+            ortam.save_meta(task_dir, old_meta)
         ts = datetime.now().strftime("%Y%m%d-%H%M%S")
         archive_dir = f"{task_dir}.{ts}"
         i = 1
@@ -286,6 +316,16 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                     os.path.abspath(archive_dir), "worktree"
                 )
                 old_meta["worktree_path"] = archived_wt
+                old_meta["yaz"] = worktree.remap_paths_to_worktree(
+                    [str(p) for p in (old_meta.get("yaz") or [])],
+                    old_wt,
+                    archived_wt,
+                )
+                old_meta["oku"] = worktree.remap_paths_to_worktree(
+                    [str(p) for p in (old_meta.get("oku") or [])],
+                    old_wt,
+                    archived_wt,
+                )
                 ortam.save_meta(archive_dir, old_meta)
                 worktree.repair_worktree(
                     str(old_meta["worktree_repo_root"]), archived_wt
@@ -358,10 +398,15 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             effective_oku_list = [wt_path]
         try:
             session_settings = izinler.build_session_settings(
-                effective_yaz_list, komut_list, settings_path
+                effective_yaz_list,
+                komut_list,
+                settings_path,
+                exclude_write_dirs=[git_repo_root],
             )
         except ValueError as e:
-            worktree.remove_worktree(git_repo_root, wt_path)
+            worktree.remove_worktree(
+                git_repo_root, wt_path, branch_name=wt_branch
+            )
             shutil.rmtree(task_dir, ignore_errors=True)
             print(str(e), file=sys.stderr)
             sys.exit(1)
@@ -522,6 +567,16 @@ def calistir_devam(
     zaman_asimi: float | None = None,
 ) -> int:
     state_root = ortam.get_state_root()
+    depth = baton_kopru.get_depth()
+    max_depth = baton_kopru.get_max_depth()
+    if depth >= max_depth:
+        print(
+            mesajlar.tr(
+                "err_recursion_blocked", depth=depth, max_depth=max_depth
+            ),
+            file=sys.stderr,
+        )
+        return 1
     try:
         task_dir = ortam.validate_etiket(etiket, state_root)
     except ValueError as e:
@@ -536,6 +591,17 @@ def calistir_devam(
     meta = ortam.load_meta(task_dir)
     if not meta:
         print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        return 1
+
+    if meta.get("worktree_repo_root") and (
+        meta.get("worktree_uygulandi")
+        or not meta.get("worktree_path")
+        or not os.path.isdir(str(meta.get("worktree_path")))
+    ):
+        print(
+            mesajlar.tr("err_worktree_missing", etiket=etiket),
+            file=sys.stderr,
+        )
         return 1
 
     if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
@@ -640,6 +706,10 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
         except ValueError as e:
             print(mesajlar.tr("err_config_invalid", err=e), file=sys.stderr)
             sys.exit(1)
+    if komut and not getattr(args, "test", None):
+        print(
+            mesajlar.tr("info_config_verify_cmd", cmd=komut), file=sys.stderr
+        )
     if not komut:
         print(mesajlar.tr("err_verify_cmd_missing"), file=sys.stderr)
         sys.exit(1)
@@ -716,6 +786,8 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
 
         duzeltme_sayisi += 1
         code = calistir_devam(etiket, mesaj, bekle=True)
+        if code == 4:
+            sys.exit(4)
         if code != 0:
             break
 
@@ -894,6 +966,8 @@ def wait_for_tasks(
         target_etikets = []
         if os.path.exists(state_root):
             for entry in sorted(os.listdir(state_root)):
+                if istatistik._ARCHIVE_SUFFIX_RE.search(entry):
+                    continue
                 tdir = os.path.join(state_root, entry)
                 meta = ortam.load_meta(tdir)
                 if meta and meta.get("durum") == "calisiyor":
@@ -1375,8 +1449,15 @@ def cmd_izle(args: argparse.Namespace) -> None:
     with open(olaylar_path, "r", encoding="utf-8") as f:
         try:
             while True:
+                pos = f.tell()
                 line = f.readline()
                 if line:
+                    if not line.endswith("\n"):
+                        if not ortam._is_izle_active(task_dir, etiket):
+                            break
+                        f.seek(pos)
+                        time.sleep(0.05)
+                        continue
                     line_str = line.strip()
                     if not line_str:
                         continue
@@ -1611,7 +1692,9 @@ def cmd_modeller(args: argparse.Namespace) -> None:
         for aile in ordered_family_names:
             info = fams[aile]
             aileler_json[aile] = {
-                "surum": ".".join(str(x) for x in info["surum"]),
+                "surum": ".".join(str(x) for x in info["surum"])
+                if info["surum"]
+                else "",
                 "seviyeler": dict(info["seviyeler"]),
             }
         orkestra_json = {
@@ -1670,7 +1753,8 @@ def cmd_modeller(args: argparse.Namespace) -> None:
             fam_suffix = (
                 f" * {mesajlar.tr('models_default_tag')}" if is_def_fam else ""
             )
-            print(f"  {aile} (v{surum_str}){fam_suffix}")
+            ver_suffix = f" (v{surum_str})" if surum_str else ""
+            print(f"  {aile}{ver_suffix}{fam_suffix}")
             for lvl in katalog.LEVEL_ORDER:
                 mid = info["seviyeler"].get(lvl)
                 if not mid:
@@ -1904,7 +1988,7 @@ def main() -> None:
     )
     p_baslat.add_argument(
         "--effort",
-        choices=["low", "medium", "high", "xhigh", "max"],
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
         help=mesajlar.tr("help_arg_effort"),
     )
     p_baslat.add_argument(

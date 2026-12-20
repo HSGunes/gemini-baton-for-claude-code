@@ -63,7 +63,7 @@ _CATALOG_MEMO: dict[tuple[str, str], tuple[float, dict[str, Any]]] = {}
 
 MODEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 GEMINI_MODEL_RE = re.compile(
-    r"^gemini-(\d+(?:\.\d+)*)-([a-z][a-z0-9]*)-(xhigh|high|medium|low)$"
+    r"^gemini-(?:(\d+(?:\.\d+)*)-)?([a-z][a-z0-9]*)-(xhigh|high|medium|low)$"
 )
 ORCHESTRATOR_RE = re.compile(
     r"^gemini-pro-orchestrator(?:-([a-z0-9][a-z0-9.-]*))?$"
@@ -117,8 +117,10 @@ def fetch_models_from_agy(timeout: float = 20) -> list[dict[str, str]] | None:
     return models if models else None
 
 
-def _parse_version_tuple(version_str: str) -> tuple[int, ...]:
+def _parse_version_tuple(version_str: str | None) -> tuple[int, ...]:
     """Sürüm dizesini sayısal karşılaştırma için tamsayı demetine çevirir."""
+    if not version_str:
+        return ()
     return tuple(int(part) for part in version_str.split("."))
 
 
@@ -157,10 +159,13 @@ def build_aliases(models: list[dict[str, str]]) -> dict[str, str]:
             if lvl in seviyeler:
                 aliases[aile] = seviyeler[lvl]
                 break
+        if "xhigh" in seviyeler:
+            aliases[f"{aile}-xhigh"] = seviyeler["xhigh"]
         if "high" in seviyeler:
             aliases[f"{aile}-high"] = seviyeler["high"]
         if "medium" in seviyeler:
             aliases[f"{aile}-orta"] = seviyeler["medium"]
+            aliases[f"{aile}-medium"] = seviyeler["medium"]
         if "low" in seviyeler:
             aliases[f"{aile}-low"] = seviyeler["low"]
     return aliases
