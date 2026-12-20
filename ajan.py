@@ -17,6 +17,7 @@ from baton import (
     cli,
     denetle,
     doktor,
+    hooks,
     istatistik,
     izinler,
     katalog,
@@ -24,6 +25,7 @@ from baton import (
     mesajlar,
     ortam,
     rapor,
+    toplu,
     worktree,
     yapilandirma,
 )
@@ -183,6 +185,24 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
         ),
     ),
     (
+        hooks,
+        (
+            "resolve_settings_path",
+            "install_hooks",
+            "status_hooks",
+            "remove_hooks",
+            "run_hook_event",
+        ),
+    ),
+    (
+        toplu,
+        (
+            "load_plan",
+            "validate_plan",
+            "run_batch_plan",
+        ),
+    ),
+    (
         cli,
         (
             "cmd_baslat",
@@ -212,6 +232,8 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "cmd_claude",
             "cmd_mcp",
             "cmd_aktar",
+            "cmd_hooks",
+            "cmd_toplu",
             "main",
         ),
     ),

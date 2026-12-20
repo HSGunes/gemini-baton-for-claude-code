@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 113 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 123 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -130,29 +130,32 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
 | `pano yaz\|oku\|sil` | board set\|get\|del | `<key> [<value>]`, `--proje` (`--project`), `--yazar`, `--json` |
-| `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--json` (read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
-| `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG`, `--channel` (experimental Claude Code channel push) |
+| `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--max-budget-usd`, `--fallback-model`, `--json` (hardened read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
+| `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG`, `--channel` (experimental Claude Code channel push; supports `resources/subscribe` & `tasks/*`) |
 | `aktar <tag>` (`handoff`) | session handoff / quota rescue | `--yeni-etiket TAG`, `--model`, `--effort`, `--maks-token N`, `-m NOTE`, `--bekle` |
-| `durum [<tag>]` | status | `--json` |
+| `durum [<tag>]` | status | `--aktif`, `--son N`, `--tumu`, `--json` |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
 | `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
 | `geri-al <tag>` (`rollback`) | roll back worktree round | `--tur N` (`--round N`), `--json` |
-| `incele` (`review`) | adversarial git-diff review | `--base REF`, `--odak TEXT`, `--etiket TAG`, `--maks-token N`, `--bekle` (always read-only, `--serbest-cikti`) |
+| `incele` (`review`) | adversarial git-diff review | `--base REF`, `--gorev TAG`, `--odak TEXT`, `--etiket TAG`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--bekle` (always read-only, `--serbest-cikti`) |
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
-| `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` |
+| `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (includes thinking/cache hit rates & error breakdown) |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
 | `dogrula <tag>` | verify loop | `--test CMD` (optional when set in `.baton.json`), `--tur N` (default 3), `--cwd DIR` (defaults to task worktree), `--zaman-asimi SECONDS` |
 | `izle [<tag>]` | live event stream or dashboard | `--tumu` (`--all`), `--aralik` (`--interval`), `--tek-kare` (`--once`) |
 | `iptal <tag>` | cancel running task (SIGTERM, then SIGKILL after 5 s; exit 1 if not running) | |
-| `temizle` | delete old tasks, worktrees, and bridge rows | `--gun DAYS` (default 7) |
+| `temizle` | delete old tasks, worktrees, agy sessions, and bridge rows | `--gun DAYS` (default 7), `--agy-temizleme` (`--keep-agy-sessions`) |
+| `sikistir <tag>` (`compact`) | compact a finished task's `agy` session | |
+| `hooks install\|status\|remove` | manage directory-safe Claude Code hooks | `--scope project\|user`, `--dizin DIR`, `--json` |
+| `toplu <plan>` (`batch`) | declarative parallel DAG runner & conflict matrix | `--es-zamanli N` (`--concurrency`), `--onizle` (`--dry-run`), `--json` |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | check Python, `agy`, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |
+| `doktor` (`doctor`) | check Python, `agy` + quota, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
-Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-high`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `carbon` → `hydrogen` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-carbon` for bare `gemini-pro-orchestrator`, `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`.
+Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-high`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-carbon` for bare `gemini-pro-orchestrator`, `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`.
 
 ## Configuration
 

@@ -18,6 +18,7 @@ from baton import (
     bekci,
     denetle,
     doktor,
+    hooks,
     istatistik,
     izinler,
     katalog,
@@ -25,6 +26,7 @@ from baton import (
     mesajlar,
     ortam,
     rapor,
+    toplu,
     worktree,
     yapilandirma,
 )
@@ -1993,7 +1995,10 @@ def cmd_iptal(args: argparse.Namespace) -> None:
     if pid and ortam.is_pid_alive(pid):
         try:
             pgid = os.getpgid(pid)
-            os.killpg(pgid, signal.SIGTERM)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                os.kill(pid, signal.SIGTERM)
         except Exception:
             try:
                 os.kill(pid, signal.SIGTERM)
@@ -2019,7 +2024,10 @@ def cmd_iptal(args: argparse.Namespace) -> None:
         if pid and ortam.is_pid_alive(pid):
             try:
                 pgid = os.getpgid(pid)
-                os.killpg(pgid, signal.SIGKILL)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    os.kill(pid, signal.SIGKILL)
             except Exception:
                 try:
                     os.kill(pid, signal.SIGKILL)
@@ -2472,6 +2480,134 @@ def cmd_pano(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
             sys.exit(1)
+
+
+def cmd_hooks(args: argparse.Namespace) -> None:
+    """Claude Code yaşam döngüsü kancalarını yönetir (install|status|remove)."""
+    sub = args.hooks_command
+    scope = getattr(args, "scope", "project") or "project"
+    proj_dir = getattr(args, "dizin", None) or None
+    try:
+        settings_path = hooks.resolve_settings_path(scope, project_dir=proj_dir)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    try:
+        if sub in ("install", "kur"):
+            res = hooks.install_hooks(settings_path)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return
+            print(
+                mesajlar.tr(
+                    "hooks_installed",
+                    path=res["path"],
+                    events=", ".join(res["installed"]),
+                )
+            )
+        elif sub in ("status", "durum"):
+            res = hooks.status_hooks(settings_path)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return
+            if res["all_installed"]:
+                print(
+                    mesajlar.tr(
+                        "hooks_status_ok",
+                        path=res["path"],
+                        events=", ".join(res["installed"]),
+                    )
+                )
+            else:
+                print(
+                    mesajlar.tr(
+                        "hooks_status_missing",
+                        path=res["path"],
+                        missing=", ".join(res["missing"]),
+                    )
+                )
+        elif sub in ("remove", "kaldir"):
+            res = hooks.remove_hooks(settings_path)
+            if as_json:
+                print(json.dumps(res, indent=2, ensure_ascii=False))
+                return
+            print(
+                mesajlar.tr(
+                    "hooks_removed",
+                    path=res["path"],
+                    removed=res["removed"],
+                )
+            )
+    except ValueError as e:
+        if as_json:
+            print(json.dumps({"ok": False, "hata": str(e)}, indent=2, ensure_ascii=False))
+        else:
+            print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+
+def cmd_hook_internal(args: argparse.Namespace) -> None:
+    """Dahili `_hook <event>` işleyicisi."""
+    code, out_txt, err_txt = hooks.run_hook_event(args.event)
+    if out_txt:
+        sys.stdout.write(out_txt)
+        sys.stdout.flush()
+    if err_txt:
+        sys.stderr.write(err_txt)
+        sys.stderr.flush()
+    sys.exit(code)
+
+
+def cmd_toplu(args: argparse.Namespace) -> None:
+    """Bildirimsel paralel DAG görev planını (.json/.toml) doğrular ve çalıştırır."""
+    state_root = ortam.get_state_root()
+    concurrency = int(getattr(args, "es_zamanli", 3) or 3)
+    if concurrency < 1:
+        print("Error: --es-zamanli/--concurrency must be >= 1.", file=sys.stderr)
+        sys.exit(1)
+    dry_run = bool(getattr(args, "onizle", False))
+    as_json = bool(getattr(args, "json", False))
+    res = toplu.run_batch_plan(
+        args.plan,
+        state_root=state_root,
+        concurrency=concurrency,
+        dry_run=dry_run,
+    )
+    if as_json:
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        sys.exit(0 if res.get("ok") else 1)
+
+    if res.get("hatalar"):
+        for err in res["hatalar"]:
+            print(err, file=sys.stderr)
+        sys.exit(1)
+
+    if dry_run:
+        waves = res.get("dalgalar") or []
+        print(
+            mesajlar.tr(
+                "toplu_dry_run_header",
+                toplam=res.get("toplam", 0),
+                dalga_sayisi=len(waves),
+            )
+        )
+        for idx, w in enumerate(waves, 1):
+            print(f"  Wave {idx}: {', '.join(w)}")
+        sys.exit(0)
+
+    status_lbl = "OK" if res.get("ok") else "FAIL"
+    print(mesajlar.tr("toplu_done_header", durum=status_lbl))
+    for tag, info in (res.get("sonuclar") or {}).items():
+        mark = "OK" if info.get("basarili") else "FAIL"
+        print(f"  [{mark}] {tag}: {info.get('durum')} (files={len(info.get('dosyalar') or [])})")
+    conflicts = res.get("dosya_cakismalari") or {}
+    if conflicts:
+        print(mesajlar.tr("toplu_conflicts"))
+        for rel, tags in conflicts.items():
+            print(f"  ! {rel}: {', '.join(tags)}")
+    sys.exit(0 if res.get("ok") else 1)
 
 
 def cmd_claude(args: argparse.Namespace) -> None:
@@ -3526,9 +3662,77 @@ def main() -> None:
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
-    # Dahili bekçi
+    # 18. hooks (directory-safe Claude Code hooks manager)
+    p_hooks = subparsers.add_parser(
+        "hooks",
+        help=mesajlar.tr("help_cmd_hooks"),
+        description=mesajlar.tr("help_cmd_hooks"),
+    )
+    hooks_sub = p_hooks.add_subparsers(dest="hooks_command", required=True)
+    for h_name, h_aliases, h_help in (
+        ("install", ["kur"], "help_cmd_hooks_install"),
+        ("status", ["durum"], "help_cmd_hooks_status"),
+        ("remove", ["kaldir"], "help_cmd_hooks_remove"),
+    ):
+        hp = hooks_sub.add_parser(
+            h_name,
+            aliases=h_aliases,
+            help=mesajlar.tr(h_help),
+            description=mesajlar.tr(h_help),
+        )
+        hp.add_argument(
+            "--scope",
+            choices=["project", "user"],
+            default="project",
+            help=mesajlar.tr("help_arg_hooks_scope"),
+        )
+        hp.add_argument(
+            "--dizin",
+            "--dir",
+            dest="dizin",
+            default="",
+            help=mesajlar.tr("help_arg_hooks_dir"),
+        )
+        hp.add_argument(
+            "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+        )
+
+    # 19. toplu / batch (declarative DAG runner)
+    p_toplu = subparsers.add_parser(
+        "toplu",
+        aliases=["batch"],
+        help=mesajlar.tr("help_cmd_toplu"),
+        description=mesajlar.tr("help_cmd_toplu"),
+    )
+    p_toplu.add_argument("plan", help=mesajlar.tr("help_arg_toplu_plan"))
+    p_toplu.add_argument(
+        "--es-zamanli",
+        "--concurrency",
+        dest="es_zamanli",
+        type=int,
+        default=3,
+        help=mesajlar.tr("help_arg_toplu_concurrency"),
+    )
+    p_toplu.add_argument(
+        "--onizle",
+        "--dry-run",
+        dest="onizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_toplu_dry_run"),
+    )
+    p_toplu.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # Dahili bekçi ve kanca işleyicisi
     p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
     p_bekci.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+
+    p_hook_int = subparsers.add_parser("_hook", help=argparse.SUPPRESS)
+    p_hook_int.add_argument(
+        "event", choices=["session-start", "subagent-stop", "post-bash"]
+    )
+    p_hook_int.add_argument("--baton-managed", action="store_true", default=False)
 
     args = parser.parse_args()
 
@@ -3580,6 +3784,9 @@ def main() -> None:
         "transfer": cmd_aktar,
         "doktor": doktor.cmd_doktor,
         "doctor": doktor.cmd_doktor,
+        "hooks": cmd_hooks,
+        "toplu": cmd_toplu,
+        "batch": cmd_toplu,
     }
     if args.command in command_handlers:
         command_handlers[args.command](args)
@@ -3588,3 +3795,5 @@ def main() -> None:
             cmd_izin_kontrol(args)
     elif args.command == "_bekci":
         bekci.run_bekci(args.etiket)
+    elif args.command == "_hook":
+        cmd_hook_internal(args)

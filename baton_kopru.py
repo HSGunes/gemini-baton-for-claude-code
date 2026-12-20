@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import hashlib
 import io
 import json
 import os
@@ -1436,7 +1437,11 @@ def write_agy_bridge_plugin(
     plugin_dir = os.path.join(calisma_dir, ".agents", "plugins", "baton")
     os.makedirs(plugin_dir, exist_ok=True)
 
-    plugin_manifest = {"name": "baton"}
+    plugin_manifest = {
+        "name": "baton",
+        "version": "0.11.0",
+        "description": "Baton local Claude-Gemini MCP bridge",
+    }
     with open(
         os.path.join(plugin_dir, "plugin.json"), "w", encoding="utf-8"
     ) as pf:
@@ -2760,6 +2765,180 @@ def _read_mcp_resource(
     }
 
 
+def _is_valid_subscribable_uri(uri: str, eff_root: str) -> bool:
+    clean_uri = (uri or "").strip()
+    if clean_uri in ("baton://tasks", "baton://board", "baton://questions/pending"):
+        return True
+    prefix = "baton://tasks/"
+    if clean_uri.startswith(prefix):
+        rest = clean_uri[len(prefix) :]
+        for suffix in ("/report", "/diff"):
+            if rest.endswith(suffix):
+                tag = unquote(rest[: -len(suffix)])
+                if (
+                    tag
+                    and "/" not in tag
+                    and "\\" not in tag
+                    and _is_safe_child_dir(eff_root, tag) is not None
+                ):
+                    return True
+    return False
+
+
+def _resource_snapshot_digest(
+    uri: str, *, db_path: str, eff_root: str
+) -> str:
+    res_ok, res_err = _read_mcp_resource(uri, db_path=db_path, eff_root=eff_root)
+    raw = json.dumps(
+        res_ok if res_err is None else {"error": res_err},
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _mcp_task_status(durum: str) -> str:
+    if durum == "calisiyor":
+        return "working"
+    if durum == "bitti":
+        return "completed"
+    if durum == "iptal":
+        return "cancelled"
+    return "failed"
+
+
+def _format_mcp_task(etiket: str, meta: dict[str, Any]) -> dict[str, Any]:
+    from baton import ortam as _ortam
+
+    eff_status = _ortam.effective_task_status(meta)
+    return {
+        "taskId": etiket,
+        "status": _mcp_task_status(eff_status),
+        "statusMessage": str(
+            meta.get("hata") or meta.get("son_adim") or eff_status
+        ),
+        "createdAt": str(meta.get("baslangic_zamani") or ""),
+        "lastUpdatedAt": str(
+            meta.get("son_guncelleme") or meta.get("baslangic_zamani") or ""
+        ),
+        "ttl": None,
+        "pollInterval": 2000,
+    }
+
+
+def _mcp_tasks_list(eff_root: str, *, limit: int = 50) -> dict[str, Any]:
+    items: list[tuple[float, dict[str, Any]]] = []
+    if os.path.isdir(eff_root):
+        for entry in os.listdir(eff_root):
+            if _ARCHIVE_SUFFIX_RE.search(entry):
+                continue
+            loaded = _load_task_meta(eff_root, entry)
+            if loaded is None:
+                continue
+            tdir, meta = loaded
+            try:
+                mtime = os.path.getmtime(os.path.join(tdir, "meta.json"))
+            except OSError:
+                mtime = 0.0
+            items.append((mtime, _format_mcp_task(entry, meta)))
+    items.sort(key=lambda pair: pair[0], reverse=True)
+    return {"tasks": [obj for _, obj in items[: max(1, int(limit))]]}
+
+
+def _mcp_tasks_get(
+    eff_root: str, task_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    tid = (task_id or "").strip()
+    if not tid or _is_safe_child_dir(eff_root, tid) is None:
+        return None, {
+            "code": -32602,
+            "message": _t(f"Geçersiz taskId: {task_id}", f"Invalid taskId: {task_id}"),
+        }
+    loaded = _load_task_meta(eff_root, tid)
+    if loaded is None:
+        return None, {
+            "code": -32002,
+            "message": _t(f"Görev bulunamadı: {tid}", f"Task not found: {tid}"),
+        }
+    return _format_mcp_task(tid, loaded[1]), None
+
+
+def _mcp_tasks_result(
+    eff_root: str, db_path: str, task_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    task_obj, err = _mcp_tasks_get(eff_root, task_id)
+    if err is not None or task_obj is None:
+        return None, err
+    if task_obj["status"] == "working":
+        return None, {
+            "code": -32001,
+            "message": _t(
+                f"Görev hâlâ çalışıyor: {task_id}",
+                f"Task is still running: {task_id}",
+            ),
+        }
+    tid = task_obj["taskId"]
+    rep = gorev_raporu_oku(eff_root, db_path, tid)
+    if rep is None:
+        return None, {
+            "code": -32002,
+            "message": _t(f"Görev bulunamadı: {tid}", f"Task not found: {tid}"),
+        }
+    return {
+        "content": [
+            {"type": "text", "text": json.dumps(rep, ensure_ascii=False)}
+        ],
+        "structuredContent": rep,
+        "isError": task_obj["status"] == "failed",
+        "_meta": {"io.modelcontextprotocol/related-task": {"taskId": tid}},
+    }, None
+
+
+def _mcp_tasks_cancel(
+    eff_root: str, db_path: str, task_id: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    tid = (task_id or "").strip()
+    if not tid or _is_safe_child_dir(eff_root, tid) is None:
+        return None, {
+            "code": -32602,
+            "message": _t(f"Geçersiz taskId: {task_id}", f"Invalid taskId: {task_id}"),
+        }
+    loaded = _load_task_meta(eff_root, tid)
+    if loaded is None:
+        return None, {
+            "code": -32002,
+            "message": _t(f"Görev bulunamadı: {tid}", f"Task not found: {tid}"),
+        }
+    tdir, meta = loaded
+    from baton import ortam as _ortam
+
+    eff_status = _ortam.effective_task_status(meta)
+    if eff_status == "calisiyor":
+        meta["durum"] = "iptal"
+        _ortam.save_meta(tdir, meta)
+        pid = meta.get("pid")
+        bekci_pid = meta.get("bekci_pid")
+        if pid and _ortam.is_pid_alive(pid):
+            try:
+                pgid = os.getpgid(pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    os.kill(pid, signal.SIGTERM)
+            except Exception:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except Exception:
+                    pass
+        if bekci_pid and _ortam.is_pid_alive(bekci_pid):
+            try:
+                os.kill(bekci_pid, signal.SIGTERM)
+            except Exception:
+                pass
+        sorulari_iptal_et(db_path, tid)
+    return _format_mcp_task(tid, meta), None
+
+
 def _build_mcp_prompts() -> list[dict[str, Any]]:
     return [
         {
@@ -2938,6 +3117,8 @@ def handle_mcp_request(
     elicitation_cb: Any = None,
     channel: bool = False,
     allow_elicitation: bool = False,
+    subscribe_cb: Any = None,
+    unsubscribe_cb: Any = None,
 ) -> dict[str, Any] | None:
     """Tek bir JSON-RPC 2.0 isteğini işler; bildirimse None döner."""
     req_id = req.get("id")
@@ -2954,8 +3135,9 @@ def handle_mcp_request(
         proto = str(params.get("protocolVersion") or "2025-11-25")
         caps: dict[str, Any] = {
             "tools": {},
-            "resources": {},
+            "resources": {"subscribe": True},
             "prompts": {},
+            "tasks": {"list": {}, "cancel": {}},
         }
         instructions = _t(
             "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
@@ -3070,6 +3252,59 @@ def handle_mcp_request(
         if res_err is not None:
             return {"jsonrpc": "2.0", "id": req_id, "error": res_err}
         return {"jsonrpc": "2.0", "id": req_id, "result": res_ok}
+
+    if method == "resources/subscribe":
+        uri = str(params.get("uri") or "").strip()
+        if not _is_valid_subscribable_uri(uri, eff_root):
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32002,
+                    "message": _t(
+                        f"Abonelik desteklenmiyor veya geçersiz URI: {uri}",
+                        f"Resource not subscribable or invalid URI: {uri}",
+                    ),
+                },
+            }
+        if callable(subscribe_cb):
+            subscribe_cb(uri)
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "resources/unsubscribe":
+        uri = str(params.get("uri") or "").strip()
+        if callable(unsubscribe_cb):
+            unsubscribe_cb(uri)
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
+
+    if method == "tasks/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": _mcp_tasks_list(eff_root),
+        }
+
+    if method == "tasks/get":
+        t_ok, t_err = _mcp_tasks_get(eff_root, str(params.get("taskId") or ""))
+        if t_err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": t_err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": t_ok}
+
+    if method == "tasks/result":
+        t_ok, t_err = _mcp_tasks_result(
+            eff_root, db_path, str(params.get("taskId") or "")
+        )
+        if t_err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": t_err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": t_ok}
+
+    if method == "tasks/cancel":
+        t_ok, t_err = _mcp_tasks_cancel(
+            eff_root, db_path, str(params.get("taskId") or "")
+        )
+        if t_err is not None:
+            return {"jsonrpc": "2.0", "id": req_id, "error": t_err}
+        return {"jsonrpc": "2.0", "id": req_id, "result": t_ok}
 
     if method == "prompts/list":
         return {
@@ -3219,10 +3454,12 @@ def run_mcp_server(
     state_root: str | None = None,
     channel: bool = False,
     channel_poll_interval: float = 0.5,
+    resource_poll_interval: float = 0.5,
 ) -> None:
     """Stdio üzerinden JSON-RPC 2.0 MCP sunucusunu çalıştırır."""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
+    eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
     write_lock = threading.Lock()
     pending_reqs: deque[tuple[dict[str, Any], str]] = deque()
     client_supports_elicitation = False
@@ -3236,6 +3473,59 @@ def run_mcp_server(
     stop_channel = threading.Event()
     channel_thread: threading.Thread | None = None
     channel_started = False
+
+    sub_lock = threading.Lock()
+    subscribed_uris: dict[str, str] = {}
+    res_thread: threading.Thread | None = None
+    res_started = False
+
+    def _start_resource_poller_if_needed() -> None:
+        nonlocal res_thread, res_started
+        if res_started:
+            return
+        res_started = True
+
+        def _resource_loop() -> None:
+            poll_s = max(0.05, float(resource_poll_interval))
+            while not stop_channel.wait(poll_s):
+                with sub_lock:
+                    items = list(subscribed_uris.items())
+                for uri, prev_digest in items:
+                    try:
+                        new_digest = _resource_snapshot_digest(
+                            uri, db_path=db_path, eff_root=eff_root
+                        )
+                    except Exception:
+                        continue
+                    if new_digest != prev_digest:
+                        with sub_lock:
+                            if uri not in subscribed_uris:
+                                continue
+                            subscribed_uris[uri] = new_digest
+                        try:
+                            _emit_raw(
+                                {
+                                    "jsonrpc": "2.0",
+                                    "method": "notifications/resources/updated",
+                                    "params": {"uri": uri},
+                                },
+                                current_mode,
+                            )
+                        except Exception:
+                            return
+
+        res_thread = threading.Thread(target=_resource_loop, daemon=True)
+        res_thread.start()
+
+    def _on_subscribe(uri: str) -> None:
+        digest = _resource_snapshot_digest(uri, db_path=db_path, eff_root=eff_root)
+        with sub_lock:
+            subscribed_uris[uri] = digest
+        _start_resource_poller_if_needed()
+
+    def _on_unsubscribe(uri: str) -> None:
+        with sub_lock:
+            subscribed_uris.pop(uri, None)
 
     def _start_channel_if_needed() -> None:
         nonlocal channel_thread, channel_started
@@ -3368,6 +3658,8 @@ def run_mcp_server(
                     elicitation_cb=elicitation_cb,
                     channel=channel,
                     allow_elicitation=client_supports_elicitation,
+                    subscribe_cb=_on_subscribe,
+                    unsubscribe_cb=_on_unsubscribe,
                 )
             except Exception as e:
                 req_id = req.get("id")
@@ -3388,3 +3680,5 @@ def run_mcp_server(
         stop_channel.set()
         if channel_thread is not None:
             channel_thread.join(timeout=2.0)
+        if res_thread is not None:
+            res_thread.join(timeout=2.0)
