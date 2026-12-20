@@ -1095,6 +1095,7 @@ def _infer_cwd_and_add_dirs(cleaned_files: list[str]) -> tuple[str | None, list[
             and os.path.isdir(common)
             and common != os.path.sep
             and common != home_real
+            and len([p for p in common.split(os.sep) if p]) > 1
         ):
             return common, []
         return parents[0], parents[1:]
