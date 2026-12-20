@@ -193,14 +193,25 @@ def run_bekci(etiket: str) -> None:
         followup = meta.get("takip_mesaji", "")
         pointer_prompt = followup or mesajlar.tr("pointer_prompt_followup")
 
-    cmd = [
-        agy_bin,
-        "-p",
-        pointer_prompt,
-        "--output-format",
-        "stream-json",
-        "--disable-slash-commands",
-    ]
+    use_stream_input = bool(meta.get("canli_girdi"))
+    if use_stream_input:
+        cmd = [
+            agy_bin,
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
+    else:
+        cmd = [
+            agy_bin,
+            "-p",
+            pointer_prompt,
+            "--output-format",
+            "stream-json",
+            "--disable-slash-commands",
+        ]
 
     model_id = katalog.resolve_model(meta.get("model"))
     effort_val = str(meta.get("effort") or "").strip()
@@ -238,6 +249,9 @@ def run_bekci(etiket: str) -> None:
 
     if not meta.get("yaz"):
         cmd.extend(["--mode", "plan"])
+
+    if meta.get("sunucu"):
+        cmd.append("--server")
 
     oturum_ayarlari = meta.get("oturum_ayarlari")
     if oturum_ayarlari and os.path.isfile(str(oturum_ayarlari)):
@@ -277,6 +291,7 @@ def run_bekci(etiket: str) -> None:
             cmd,
             cwd=calisma_dir,
             env=child_env,
+            stdin=subprocess.PIPE if use_stream_input else None,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -394,6 +409,88 @@ def run_bekci(etiket: str) -> None:
     if idle_limit > 0:
         watchdog_thread = threading.Thread(target=idle_watchdog, daemon=True)
         watchdog_thread.start()
+
+    stdin_lock = threading.Lock()
+    steer_stop = threading.Event()
+    steer_thread: threading.Thread | None = None
+
+    def _close_stream_stdin() -> None:
+        if not use_stream_input or agy_proc is None or agy_proc.stdin is None:
+            return
+        with stdin_lock:
+            try:
+                if not agy_proc.stdin.closed:
+                    agy_proc.stdin.close()
+            except OSError:
+                pass
+
+    if use_stream_input and agy_proc.stdin is not None:
+        init_ndjson = (
+            json.dumps(
+                {
+                    "type": "user",
+                    "message": {"role": "user", "content": pointer_prompt},
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        try:
+            with stdin_lock:
+                agy_proc.stdin.write(init_ndjson)
+                agy_proc.stdin.flush()
+        except OSError:
+            pass
+
+        def _steer_loop() -> None:
+            assert agy_proc is not None
+            target_recipient = f"gemini:{etiket}"
+            while not steer_stop.wait(0.25):
+                if agy_proc.poll() is not None:
+                    break
+                if not os.path.isfile(kopru_db):
+                    continue
+                try:
+                    msgs = baton_kopru.mesajlari_oku(
+                        kopru_db,
+                        alici=target_recipient,
+                        sadece_okunmamis=True,
+                        limit=10,
+                        okundu_isaretle=True,
+                        okuyucu=target_recipient,
+                    )
+                except Exception:
+                    continue
+                for m in msgs:
+                    if str(m.get("konu") or "").strip().lower() not in (
+                        "yonlendir",
+                        "steer",
+                    ):
+                        continue
+                    line_out = (
+                        json.dumps(
+                            {
+                                "type": "user",
+                                "message": {
+                                    "role": "user",
+                                    "content": str(m.get("icerik") or ""),
+                                },
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                    with stdin_lock:
+                        if agy_proc.stdin is None or agy_proc.stdin.closed:
+                            return
+                        try:
+                            agy_proc.stdin.write(line_out)
+                            agy_proc.stdin.flush()
+                        except OSError:
+                            return
+
+        steer_thread = threading.Thread(target=_steer_loop, daemon=True)
+        steer_thread.start()
 
     final_response = ""
     structured_output: dict[str, Any] | None = None
@@ -638,9 +735,19 @@ def run_bekci(etiket: str) -> None:
                 hit_budget = _check_token_budget() if usage_updated else False
             if hit_budget:
                 stop_watchdog.set()
+                steer_stop.set()
+                _close_stream_stdin()
                 _terminate_agy_group()
                 break
+            if use_stream_input:
+                # Stream-json modunda tur bittiğinde stdin'i kapatıp agy'nin temiz kapanmasını sağla
+                steer_stop.set()
+                _close_stream_stdin()
 
+    steer_stop.set()
+    _close_stream_stdin()
+    if steer_thread is not None:
+        steer_thread.join(timeout=1.5)
     agy_proc.wait()
     stop_watchdog.set()
     if watchdog_thread is not None:

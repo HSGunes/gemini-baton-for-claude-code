@@ -11,7 +11,7 @@ import tempfile
 import time
 from typing import Any
 
-from baton import denetle, kota, ortam, worktree
+from baton import denetle, izinler, kota, ortam, worktree
 import baton_kopru
 
 MANAGED_FLAG = "--baton-managed"
@@ -417,13 +417,124 @@ def _handle_post_bash(state_root: str) -> tuple[int, str, str]:
     return 0, msg, ""
 
 
+def _handle_gemini_pre_write(
+    state_root: str, etiket: str, stdin_text: str
+) -> tuple[int, str, str]:
+    """Fail-closed scope & secret guard before Gemini writes/edits a file."""
+    tag = (etiket or "").strip()
+    if not tag:
+        return 0, "", ""
+    try:
+        tdir = ortam.validate_etiket(tag, state_root)
+    except ValueError:
+        return 0, "", ""
+    meta = ortam.load_meta(tdir) if os.path.isdir(tdir) else None
+    if not meta:
+        return 0, "", ""
+    payload_obj = _parse_hook_payload(stdin_text)
+    if not isinstance(payload_obj, dict):
+        return 0, "", ""
+    tool_in = (
+        payload_obj.get("tool_input")
+        if isinstance(payload_obj.get("tool_input"), dict)
+        else payload_obj
+    )
+    target_path = ""
+    for k in ("Path", "path", "file_path", "TargetFile", "target_file"):
+        v = tool_in.get(k)
+        if isinstance(v, str) and v.strip():
+            target_path = v.strip()
+            break
+    if target_path:
+        allowed_raw = meta.get("yaz") or []
+        allowed_dirs = [
+            os.path.realpath(os.path.abspath(os.path.expanduser(str(d))))
+            for d in allowed_raw
+            if isinstance(d, str) and d.strip()
+        ]
+        if not allowed_dirs:
+            return (
+                2,
+                "",
+                f"[baton-guard:{tag}] Read-only task blocked write: {target_path}\n",
+            )
+        cand_real = os.path.realpath(os.path.abspath(os.path.expanduser(target_path)))
+        if not any(izinler.path_covers(ad, cand_real) for ad in allowed_dirs):
+            return (
+                2,
+                "",
+                f"[baton-guard:{tag}] Write outside --yaz scope blocked: {target_path}\n",
+            )
+
+    text_chunks: list[str] = []
+    for ck in ("Content", "content", "Replacement", "replacement", "CodeContent", "new_string"):
+        cv = tool_in.get(ck)
+        if isinstance(cv, str) and cv:
+            text_chunks.append(cv)
+    edits_list = tool_in.get("Edits")
+    if isinstance(edits_list, list):
+        for ed in edits_list:
+            if isinstance(ed, dict) and isinstance(ed.get("Replacement"), str):
+                text_chunks.append(ed["Replacement"])
+    combined = "\n".join(text_chunks)
+    if combined:
+        for label, pat in denetle._SECRET_PATTERNS:
+            m = pat.search(combined)
+            if m:
+                tok = m.group(1)
+                tok_low = tok.lower()
+                if any(pw in tok_low for pw in denetle._PLACEHOLDER_WORDS):
+                    continue
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Blocked possible {label} secret in write payload.\n",
+                )
+    return 0, "", ""
+
+
+def _handle_gemini_stop(state_root: str, etiket: str) -> tuple[int, str, str]:
+    """Run passive static audit on Gemini task stop (advisory by default, exit 2 when AJAN_GEMINI_STOP_STRICT=1)."""
+    tag = (etiket or "").strip()
+    if not tag:
+        return 0, "", ""
+    try:
+        tdir = ortam.validate_etiket(tag, state_root)
+    except ValueError:
+        return 0, "", ""
+    meta = ortam.load_meta(tdir) if os.path.isdir(tdir) else None
+    if not meta:
+        return 0, "", ""
+    try:
+        diff_res = worktree.collect_task_diff(meta, tdir, stat_only=False)
+        if diff_res.get("error") or not diff_res.get("has_changes"):
+            return 0, "", ""
+        audit = denetle.audit_task_diff(meta, diff_res)
+    except Exception:
+        return 0, "", ""
+    highs = [
+        f"[baton-guard:{tag}] {b.get('tur')}: {b.get('mesaj')}"
+        for b in (audit.get("bulgular") or [])
+        if b.get("seviye") == "yuksek"
+    ]
+    if not highs:
+        return 0, "", ""
+    strict = os.environ.get("AJAN_GEMINI_STOP_STRICT", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    )
+    return (2 if strict else 0), "", "\n".join(highs) + "\n"
+
+
 def run_hook_event(
     event: str,
     *,
     state_root: str | None = None,
     stdin_text: str | None = None,
+    etiket: str = "",
 ) -> tuple[int, str, str]:
-    """Execute a Baton-managed Claude Code lifecycle hook (fail-open except high audit)."""
+    """Execute a Baton-managed lifecycle hook (Claude Code or Gemini agy)."""
     eff_root = state_root or ortam.get_state_root()
     slug = (event or "").strip().lower()
     try:
@@ -434,6 +545,11 @@ def run_hook_event(
             return _handle_subagent_stop(eff_root, payload)
         if slug == "post-bash":
             return _handle_post_bash(eff_root)
+        if slug == "gemini-pre-write":
+            payload = _read_optional_stdin(stdin_text)
+            return _handle_gemini_pre_write(eff_root, etiket, payload)
+        if slug == "gemini-stop":
+            return _handle_gemini_stop(eff_root, etiket)
     except Exception:
         return 0, "", ""
     return 0, "", ""

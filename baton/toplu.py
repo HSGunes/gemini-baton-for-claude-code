@@ -214,7 +214,12 @@ def normalize_plan(
                     pano_map[ks] = str(v)
 
     proje = str(raw.get("proje") or raw.get("project") or "").strip()
-    return {"tasks": tasks, "pano": pano_map, "proje": proje}, errs
+    sunucu = bool(
+        raw.get("sunucu")
+        if raw.get("sunucu") is not None
+        else raw.get("server", False)
+    )
+    return {"tasks": tasks, "pano": pano_map, "proje": proje, "sunucu": sunucu}, errs
 
 
 def validate_plan(
@@ -294,7 +299,7 @@ def validate_plan(
 
 
 def _build_baslat_cmd(
-    task: dict[str, Any], *, script_path: str
+    task: dict[str, Any], *, script_path: str, use_server: bool = False
 ) -> list[str]:
     cmd = [sys.executable, os.path.abspath(script_path), "baslat", task["etiket"]]
     if task["gorev_dosya"]:
@@ -333,8 +338,34 @@ def _build_baslat_cmd(
         cmd.append("--kopru-yok")
     elif task["kopru"] is True:
         cmd.append("--kopru")
+    if use_server:
+        cmd.append("--sunucu")
     cmd.append("--bekle")
     return cmd
+
+
+def _ensure_agy_server_started() -> bool:
+    """Best-effort warm start of `agy server` before multi-wave batch execution."""
+    agy_bin = ortam.get_agy_binary()
+    try:
+        st = subprocess.run(
+            [agy_bin, "server", "status"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+        )
+        out_low = (st.stdout or "").lower() + (st.stderr or "").lower()
+        if st.returncode == 0 and "inactive" not in out_low and "not running" not in out_low:
+            return True
+        sr = subprocess.run(
+            [agy_bin, "server", "start"],
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+        )
+        return sr.returncode == 0
+    except Exception:
+        return False
 
 
 def _execute_single_task(
@@ -342,9 +373,10 @@ def _execute_single_task(
     *,
     state_root: str,
     script_path: str,
+    use_server: bool = False,
 ) -> dict[str, Any]:
     etiket = task["etiket"]
-    cmd = _build_baslat_cmd(task, script_path=script_path)
+    cmd = _build_baslat_cmd(task, script_path=script_path, use_server=use_server)
     env = dict(os.environ)
     env["AJAN_DIZIN"] = os.path.abspath(state_root)
 
@@ -458,6 +490,7 @@ def run_batch_plan(
     concurrency: int = 3,
     dry_run: bool = False,
     script_path: str | None = None,
+    use_server: bool = False,
 ) -> dict[str, Any]:
     """Validate and execute a declarative parallel DAG plan, returning a conflict matrix."""
     abs_plan = os.path.abspath(os.path.expanduser(plan_path))
@@ -512,6 +545,9 @@ def run_batch_plan(
 
     eff_script = os.path.abspath(script_path or ortam.get_cli_entrypoint())
     eff_workers = max(1, int(concurrency))
+    eff_server = bool(use_server or norm.get("sunucu"))
+    if eff_server:
+        _ensure_agy_server_started()
     sonuclar: dict[str, dict[str, Any]] = {}
     plan_tags = {t["etiket"] for w in waves for t in w}
 
@@ -548,6 +584,7 @@ def run_batch_plan(
                     t,
                     state_root=state_root,
                     script_path=eff_script,
+                    use_server=eff_server,
                 ): t["etiket"]
                 for t in to_run
             }

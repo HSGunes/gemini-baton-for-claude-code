@@ -21,6 +21,7 @@ import json
 import os
 import re
 import select
+import shlex
 import shutil
 import signal
 import sqlite3
@@ -1280,6 +1281,7 @@ def claude_danis_calistir(
         "--restricted",
         "--permission-prompts",
         "none",
+        "--exclude-dynamic-system-prompt-sections",
     ]
     for ad in extra_add_dirs:
         cmd.extend(["--add-dir", ad])
@@ -1520,6 +1522,44 @@ def write_agy_bridge_plugin(
     with open(mcp_path, "w", encoding="utf-8") as mf:
         json.dump(mcp_cfg, mf, indent=2, ensure_ascii=False)
         mf.write("\n")
+
+    if os.environ.get("AJAN_GEMINI_HOOKS", "1").strip().lower() not in (
+        "0",
+        "false",
+        "no",
+    ):
+        py_q = shlex.quote(sys.executable)
+        script_q = shlex.quote(os.path.abspath(script_path))
+        tag_q = shlex.quote(etiket)
+        hooks_cfg = {
+            "baton-guard": {
+                "PreToolUse": [
+                    {
+                        "matcher": "write_file|edit_file",
+                        "hooks": [
+                            {
+                                "command": (
+                                    f"{py_q} {script_q} _hook gemini-pre-write "
+                                    f"--etiket {tag_q} --baton-managed"
+                                )
+                            }
+                        ],
+                    }
+                ],
+                "Stop": [
+                    {
+                        "command": (
+                            f"{py_q} {script_q} _hook gemini-stop "
+                            f"--etiket {tag_q} --baton-managed"
+                        )
+                    }
+                ],
+            }
+        }
+        hooks_path = os.path.join(plugin_dir, "hooks.json")
+        with open(hooks_path, "w", encoding="utf-8") as hf:
+            json.dump(hooks_cfg, hf, indent=2, ensure_ascii=False)
+            hf.write("\n")
     return plugin_dir
 
 

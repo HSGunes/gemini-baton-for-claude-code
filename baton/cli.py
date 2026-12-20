@@ -568,6 +568,16 @@ def cmd_baslat(args: argparse.Namespace) -> None:
 
     # 5. Sandbox belirleme: --sandbox yoksa ve komut yoksa daima sandbox
     use_sandbox = bool(args.sandbox or (len(komut_list) == 0))
+    use_sunucu = bool(
+        getattr(args, "sunucu", False)
+        or (cfg.get("sunucu") is True)
+        or os.environ.get("AJAN_SUNUCU", "").strip().lower() in ("1", "true", "yes")
+    )
+    use_canli_girdi = bool(
+        getattr(args, "canli_girdi", False)
+        or os.environ.get("AJAN_CANLI_GIRDI", "").strip().lower()
+        in ("1", "true", "yes")
+    )
 
     initial_meta: dict[str, Any] = {
         "etiket": etiket,
@@ -579,6 +589,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "komut": komut_list,
         "sure": args.sure,
         "sandbox": use_sandbox,
+        "sunucu": use_sunucu,
+        "canli_girdi": use_canli_girdi,
         "gecici_izin": gecici_izin,
         "oturum_ayarlari": oturum_ayarlari_path,
         "serbest_cikti": serbest_cikti,
@@ -1642,10 +1654,68 @@ def _make_markdown_fence(text: str) -> str:
     return "`" * (max(runs) + 1 if runs else 3)
 
 
+def _run_claude_ultrareview(
+    repo_root: str,
+    *,
+    base_ref: str = "",
+    as_json: bool = False,
+    timeout: float = 180.0,
+) -> tuple[int, str, str]:
+    """Run read-only `claude ultrareview --no-post` in repo_root."""
+    cl_bin = baton_kopru.get_claude_binary()
+    if not cl_bin or shutil.which(cl_bin) is None:
+        return (
+            1,
+            "",
+            f"Error: claude binary not found: {cl_bin} (override with AJAN_CLAUDE).\n",
+        )
+    cmd = [cl_bin, "ultrareview", "--no-post"]
+    if as_json:
+        cmd.append("--json")
+    if base_ref:
+        cmd.append(base_ref)
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(10.0, float(timeout)),
+        )
+        return proc.returncode, proc.stdout or "", proc.stderr or ""
+    except subprocess.TimeoutExpired:
+        return 1, "", f"Error: claude ultrareview timed out ({timeout}s).\n"
+    except OSError as e:
+        return 1, "", f"Error: {e}\n"
+
+
 def cmd_incele(args: argparse.Namespace) -> None:
     """Mevcut git diff veya belirli bir baton görevinin diff'i için salt-okunur karşıt inceleme başlatır."""
     state_root = ortam.get_state_root()
+    motor = str(getattr(args, "motor", "gemini") or "gemini").strip().lower()
     src_task = str(getattr(args, "gorev", "") or "").strip()
+    base_ref = str(getattr(args, "base", "") or "").strip()
+    if motor == "ultrareview" and not src_task:
+        target_dir = os.path.abspath(
+            os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
+        )
+        repo_root = worktree.find_git_root(target_dir)
+        if not repo_root:
+            print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
+            sys.exit(1)
+        rc, out_t, err_t = _run_claude_ultrareview(
+            repo_root,
+            base_ref=base_ref,
+            as_json=bool(getattr(args, "json", False)),
+            timeout=float(getattr(args, "zaman_asimi", None) or 180.0),
+        )
+        if out_t:
+            sys.stdout.write(out_t)
+        if err_t:
+            sys.stderr.write(err_t)
+        sys.exit(rc)
     if src_task:
         src_dir = ortam.require_task_dir(src_task, state_root)
         if not os.path.exists(src_dir):
@@ -1749,7 +1819,8 @@ def cmd_incele(args: argparse.Namespace) -> None:
         )
 
     show_report = bool(getattr(args, "rapor", False))
-    want_wait = bool(getattr(args, "bekle", False)) or show_report
+    dual_engine = motor in ("ikisi", "both")
+    want_wait = bool(getattr(args, "bekle", False)) or show_report or dual_engine
     ns = argparse.Namespace(
         etiket=etiket,
         gorev_dosyalari=None,
@@ -1774,12 +1845,27 @@ def cmd_incele(args: argparse.Namespace) -> None:
         maks_token=getattr(args, "maks_token", None),
         bekle=want_wait,
         _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
-        _bekle_return=show_report,
+        _bekle_return=show_report or dual_engine,
     )
     code = cmd_baslat(ns)
-    if show_report:
+    if show_report or dual_engine:
         if code == 0:
+            if dual_engine:
+                print("=== Gemini Review ===")
             cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+        if dual_engine:
+            print("\n=== Claude Ultrareview ===")
+            ur_rc, ur_out, ur_err = _run_claude_ultrareview(
+                repo_root,
+                base_ref=base_ref,
+                as_json=bool(getattr(args, "json", False)),
+                timeout=float(getattr(args, "zaman_asimi", None) or 180.0),
+            )
+            if ur_out:
+                sys.stdout.write(ur_out)
+            if ur_err:
+                sys.stderr.write(ur_err)
+            sys.exit(int(code or ur_rc))
         sys.exit(int(code or 0))
 
 
@@ -1903,10 +1989,16 @@ def cmd_izle(args: argparse.Namespace) -> None:
         sys.exit(1)
     state_root = ortam.get_state_root()
     if tumu:
+        inc_claude = bool(
+            getattr(args, "claude_ajanlari", False)
+            or os.environ.get("AJAN_CLAUDE_AJANLARI", "").strip().lower()
+            in ("1", "true", "yes")
+        )
         istatistik.watch_all_tasks(
             state_root,
             aralik=float(getattr(args, "aralik", 1.0) or 1.0),
             tek_kare=bool(getattr(args, "tek_kare", False)),
+            include_claude_agents=inc_claude,
         )
         return
     task_dir = ortam.require_task_dir(etiket, state_root)
@@ -2631,7 +2723,9 @@ def cmd_hooks(args: argparse.Namespace) -> None:
 
 def cmd_hook_internal(args: argparse.Namespace) -> None:
     """Dahili `_hook <event>` işleyicisi."""
-    code, out_txt, err_txt = hooks.run_hook_event(args.event)
+    code, out_txt, err_txt = hooks.run_hook_event(
+        args.event, etiket=getattr(args, "etiket", "") or ""
+    )
     if out_txt:
         sys.stdout.write(out_txt)
         sys.stdout.flush()
@@ -2639,6 +2733,79 @@ def cmd_hook_internal(args: argparse.Namespace) -> None:
         sys.stderr.write(err_txt)
         sys.stderr.flush()
     sys.exit(code)
+
+
+def cmd_sunucu(args: argparse.Namespace) -> None:
+    """Paylaşımlı yerel `agy server` yaşam döngüsünü yönetir."""
+    if not ortam._require_agy_binary():
+        sys.exit(1)
+    sub_map = {
+        "baslat": "start",
+        "start": "start",
+        "durum": "status",
+        "status": "status",
+        "durdur": "stop",
+        "stop": "stop",
+        "yeniden-baslat": "restart",
+        "restart": "restart",
+    }
+    raw_sub = getattr(args, "sunucu_command", "durum") or "durum"
+    agy_sub = sub_map.get(raw_sub, "status")
+    as_json = bool(getattr(args, "json", False))
+    try:
+        proc = subprocess.run(
+            [ortam.get_agy_binary(), "server", agy_sub],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15.0,
+        )
+    except Exception as e:
+        if as_json:
+            print(json.dumps({"ok": False, "alt_komut": agy_sub, "hata": str(e)}, indent=2, ensure_ascii=False))
+        else:
+            print(str(e), file=sys.stderr)
+        sys.exit(1)
+    out_txt = (proc.stdout or "").strip()
+    err_txt = (proc.stderr or "").strip()
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "ok": proc.returncode == 0,
+                    "alt_komut": agy_sub,
+                    "cikis_kodu": proc.returncode,
+                    "cikti": out_txt,
+                    "hata": err_txt or None,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+        sys.exit(0 if proc.returncode == 0 else proc.returncode)
+    if out_txt:
+        print(out_txt)
+    if err_txt:
+        print(err_txt, file=sys.stderr)
+    sys.exit(proc.returncode)
+
+
+def cmd_yonlendir(args: argparse.Namespace) -> None:
+    """Çalışan bir Gemini görevine tur-içi yönlendirme mesajı (konu=yonlendir) gönderir."""
+    state_root = ortam.get_state_root()
+    etiket = args.etiket
+    ortam.require_task_dir(etiket, state_root)
+    db_path = baton_kopru.get_kopru_db_path(state_root)
+    res = baton_kopru.mesaj_gonder(
+        db_path,
+        gonderen="claude",
+        alici=f"gemini:{etiket}",
+        icerik=args.mesaj,
+        kanal=etiket,
+        konu="yonlendir",
+    )
+    print(mesajlar.tr("steer_sent", etiket=etiket, id=res["id"]))
 
 
 def cmd_toplu(args: argparse.Namespace) -> None:
@@ -2651,11 +2818,16 @@ def cmd_toplu(args: argparse.Namespace) -> None:
         sys.exit(1)
     dry_run = bool(getattr(args, "onizle", False))
     as_json = bool(getattr(args, "json", False))
+    use_server = bool(
+        getattr(args, "sunucu", False)
+        or os.environ.get("AJAN_SUNUCU", "").strip().lower() in ("1", "true", "yes")
+    )
     res = toplu.run_batch_plan(
         args.plan,
         state_root=state_root,
         concurrency=concurrency,
         dry_run=dry_run,
+        use_server=use_server,
     )
     if as_json:
         print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -3081,6 +3253,20 @@ def main() -> None:
         help=mesajlar.tr("help_arg_maks_token"),
     )
     p_baslat.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_baslat.add_argument(
+        "--canli-girdi",
+        "--stream-input",
+        dest="canli_girdi",
+        action="store_true",
+        help=mesajlar.tr("help_arg_canli_girdi"),
+    )
+    p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
@@ -3200,6 +3386,13 @@ def main() -> None:
         dest="tek_kare",
         action="store_true",
         help=mesajlar.tr("help_arg_watch_once"),
+    )
+    p_izle.add_argument(
+        "--claude-ajanlari",
+        "--with-claude",
+        dest="claude_ajanlari",
+        action="store_true",
+        help=mesajlar.tr("help_arg_watch_claude"),
     )
 
     # 6b. diff
@@ -3338,6 +3531,17 @@ def main() -> None:
         dest="kopru_yok",
         action="store_true",
         help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_incele.add_argument(
+        "--motor",
+        "--engine",
+        dest="motor",
+        choices=["gemini", "ultrareview", "ikisi", "both"],
+        default="gemini",
+        help=mesajlar.tr("help_arg_review_engine"),
+    )
+    p_incele.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
     p_incele.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
@@ -3818,7 +4022,45 @@ def main() -> None:
         help=mesajlar.tr("help_arg_toplu_dry_run"),
     )
     p_toplu.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_toplu.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 20. sunucu / server (shared local agy server manager)
+    p_sunucu = subparsers.add_parser(
+        "sunucu",
+        aliases=["server"],
+        help=mesajlar.tr("help_cmd_sunucu"),
+        description=mesajlar.tr("help_cmd_sunucu"),
+    )
+    sunucu_sub = p_sunucu.add_subparsers(dest="sunucu_command", required=True)
+    for s_name, s_aliases in (
+        ("baslat", ["start"]),
+        ("durum", ["status"]),
+        ("durdur", ["stop"]),
+        ("yeniden-baslat", ["restart"]),
+    ):
+        sp = sunucu_sub.add_parser(s_name, aliases=s_aliases)
+        sp.add_argument(
+            "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+        )
+
+    # 21. yonlendir / steer (mid-turn steering message)
+    p_yonlendir = subparsers.add_parser(
+        "yonlendir",
+        aliases=["steer"],
+        help=mesajlar.tr("help_cmd_yonlendir"),
+        description=mesajlar.tr("help_cmd_yonlendir"),
+    )
+    p_yonlendir.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_yonlendir.add_argument(
+        "-m", "--mesaj", "--message", required=True, help=mesajlar.tr("help_arg_mesaj")
     )
 
     # Dahili bekçi ve kanca işleyicisi
@@ -3827,8 +4069,16 @@ def main() -> None:
 
     p_hook_int = subparsers.add_parser("_hook", help=argparse.SUPPRESS)
     p_hook_int.add_argument(
-        "event", choices=["session-start", "subagent-stop", "post-bash"]
+        "event",
+        choices=[
+            "session-start",
+            "subagent-stop",
+            "post-bash",
+            "gemini-pre-write",
+            "gemini-stop",
+        ],
     )
+    p_hook_int.add_argument("--etiket", "--tag", dest="etiket", default="")
     p_hook_int.add_argument("--baton-managed", action="store_true", default=False)
 
     args = parser.parse_args()
@@ -3884,6 +4134,10 @@ def main() -> None:
         "hooks": cmd_hooks,
         "toplu": cmd_toplu,
         "batch": cmd_toplu,
+        "sunucu": cmd_sunucu,
+        "server": cmd_sunucu,
+        "yonlendir": cmd_yonlendir,
+        "steer": cmd_yonlendir,
     }
     if args.command in command_handlers:
         command_handlers[args.command](args)

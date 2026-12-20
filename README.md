@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 123 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 130 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -88,6 +88,8 @@ Claude hands the task to the `baton-relay:ajan-yonetici` subagent. The subagent 
 |---|---|
 | `/baton-relay:devret <task>` | The subagent runs the full loop and returns a short, evidence-backed result. |
 | `/baton-relay:incele <topic>` | Read-only second-opinion review, architecture evaluation or root-cause diagnosis by Gemini (no `--yaz`, optional `--freeform`). |
+| `/baton-relay:karsit-incele [ref\|tag]` | Skeptical, evidence-first read-only adversarial diff review via `baton incele --rapor`. |
+| `/baton-relay:durum` | Compact status snapshot of recent tasks, stalled flags, pending questions, and shared board. |
 | Ask Claude to "give this to Gemini" | The `ajan` skill triggers and Claude drives the loop itself. |
 | Ask for several independent tasks | Claude starts them in parallel. The skill tells Claude not to run tasks that touch the same files at the same time. |
 
@@ -125,30 +127,32 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--maks-token N`, `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
+| `yonlendir <tag>` (`steer`) | mid-turn steering | `-m TEXT` (sends live steering note to `gemini:<tag>`, delivered over NDJSON with `--canli-girdi` or MCP) |
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
 | `pano yaz\|oku\|sil` | board set\|get\|del | `<key> [<value>]`, `--proje` (`--project`), `--yazar`, `--json` |
-| `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--max-budget-usd`, `--fallback-model`, `--json` (hardened read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
+| `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--oturum-kaydet` (`--persist-session`), `--max-budget-usd`, `--fallback-model`, `--json` (hardened read-only `plan` mode + prompt-cache optimization; blocked when `BATON_DEPTH>=1`) |
 | `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG`, `--channel` (experimental Claude Code channel push; supports `resources/subscribe` & `tasks/*`) |
 | `aktar <tag>` (`handoff`) | session handoff / quota rescue | `--yeni-etiket TAG`, `--model`, `--effort`, `--maks-token N`, `-m NOTE`, `--bekle` |
 | `durum [<tag>]` | status | `--aktif`, `--son N`, `--tumu`, `--json` |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
 | `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
 | `geri-al <tag>` (`rollback`) | roll back worktree round | `--tur N` (`--round N`), `--json` |
-| `incele` (`review`) | adversarial git-diff review | `--base REF`, `--gorev TAG`, `--odak TEXT`, `--etiket TAG`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--bekle` (always read-only, `--serbest-cikti`) |
+| `incele` (`review`) | adversarial git-diff review | `--base REF`, `--gorev TAG`, `--odak TEXT`, `--etiket TAG`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (always read-only) |
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (includes thinking/cache hit rates & error breakdown) |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
 | `dogrula <tag>` | verify loop | `--test CMD` (optional when set in `.baton.json`), `--tur N` (default 3), `--cwd DIR` (defaults to task worktree), `--zaman-asimi SECONDS` |
-| `izle [<tag>]` | live event stream or dashboard | `--tumu` (`--all`), `--aralik` (`--interval`), `--tek-kare` (`--once`) |
+| `izle [<tag>]` | live event stream or dashboard | `--tumu` (`--all`), `--aralik` (`--interval`), `--tek-kare` (`--once`), `--claude-ajanlari` (`--with-claude`) |
 | `iptal <tag>` | cancel running task (SIGTERM, then SIGKILL after 5 s; exit 1 if not running) | |
 | `temizle` | delete old tasks, worktrees, agy sessions, and bridge rows | `--gun DAYS` (default 7), `--agy-temizleme` (`--keep-agy-sessions`) |
 | `sikistir <tag>` (`compact`) | compact a finished task's `agy` session | |
 | `hooks install\|status\|remove` | manage directory-safe Claude Code hooks | `--scope project\|user`, `--dizin DIR`, `--json` |
-| `toplu <plan>` (`batch`) | declarative parallel DAG runner & conflict matrix | `--es-zamanli N` (`--concurrency`), `--onizle` (`--dry-run`), `--json` |
+| `toplu <plan>` (`batch`) | declarative parallel DAG runner & conflict matrix | `--es-zamanli N` (`--concurrency`), `--sunucu` (`--server`), `--onizle` (`--dry-run`), `--json` |
+| `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | manage shared local `agy server` | `--json` |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
 | `doktor` (`doctor`) | check Python, `agy` + quota, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |
@@ -172,6 +176,9 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 | `AJAN_TAKILMA_SURESI` | `180` | Idle seconds before `durum` / `izle --tumu` flags a running task as `STALLED?` |
 | `AJAN_KOPRU_DB` | `$AJAN_DIZIN/kopru.db` | Shared SQLite bridge database path |
 | `AJAN_CLAUDE` | `claude` | Path to the `claude` binary for reverse advisory (`baton claude` / `claude_danis`) |
+| `AJAN_KOTA_UYARI` / `AJAN_KOTA_KONTROL` / `AJAN_KOTA_KAPALI` | `0.10` / off / off | Gemini 5h low-quota warning threshold, live preflight on `baslat`, or disable quota checks (`1`) |
+| `AJAN_GEMINI_HOOKS` | `1` | Write Gemini-side portable `hooks.json` (`PreToolUse`/`Stop`) in task-scoped `.agents/plugins/baton/` (`0` disables) |
+| `AJAN_SUNUCU` / `AJAN_CANLI_GIRDI` | off | Default `--sunucu` (shared `agy server`) / `--canli-girdi` (NDJSON live steering) on `baslat` |
 
 ### Two-way MCP bridge (optional setup)
 

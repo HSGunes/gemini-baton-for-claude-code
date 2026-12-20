@@ -91,6 +91,10 @@ def normalize_project_config(
     if isinstance(kopru, bool):
         cfg["kopru"] = kopru
 
+    sunucu = raw.get("sunucu", raw.get("server"))
+    if isinstance(sunucu, bool):
+        cfg["sunucu"] = sunucu
+
     ek_raw = raw.get("ek_kural", raw.get("extra_rules"))
     if isinstance(ek_raw, str) and ek_raw.strip():
         cfg["ek_kural"] = ek_raw.strip()

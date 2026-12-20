@@ -7,7 +7,9 @@ from datetime import datetime
 import json
 import os
 import re
+import shutil
 import sqlite3
+import subprocess
 import sys
 import time
 from typing import Any
@@ -17,6 +19,8 @@ from baton import kota, mesajlar, ortam
 import baton_kopru
 
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
+_CLAUDE_AGENTS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
+_CLAUDE_AGENTS_TTL = 10.0
 
 _ANSI_RESET = "\033[0m"
 _ANSI_BOLD = "\033[1m"
@@ -427,11 +431,64 @@ def format_stats(stats: dict[str, Any], *, show_errors: bool = False) -> str:
     return "\n".join(lines)
 
 
+def collect_claude_agents(
+    *, timeout: float = 2.0, force: bool = False
+) -> list[dict[str, Any]]:
+    """Query `claude agents --json` fail-open with a short 10s cache."""
+    global _CLAUDE_AGENTS_CACHE
+    now = time.monotonic()
+    if (
+        not force
+        and _CLAUDE_AGENTS_CACHE is not None
+        and (now - _CLAUDE_AGENTS_CACHE[0]) < _CLAUDE_AGENTS_TTL
+    ):
+        return [dict(it) for it in _CLAUDE_AGENTS_CACHE[1]]
+    cl_bin = baton_kopru.get_claude_binary()
+    if not cl_bin or shutil.which(cl_bin) is None:
+        return []
+    try:
+        proc = subprocess.run(
+            [cl_bin, "agents", "--json"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(0.5, float(timeout)),
+        )
+    except Exception:
+        return []
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return []
+    try:
+        data = json.loads(proc.stdout.strip())
+    except ValueError:
+        return []
+    if not isinstance(data, list):
+        return []
+    cleaned: list[dict[str, Any]] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        cleaned.append(
+            {
+                "sessionId": str(item.get("sessionId") or ""),
+                "name": str(item.get("name") or ""),
+                "kind": str(item.get("kind") or ""),
+                "status": str(item.get("status") or ""),
+                "cwd": str(item.get("cwd") or ""),
+                "pid": item.get("pid"),
+            }
+        )
+    _CLAUDE_AGENTS_CACHE = (now, cleaned)
+    return [dict(it) for it in cleaned]
+
+
 def collect_dashboard_snapshot(
     state_root: str,
     *,
     max_tasks: int = 20,
     quota_cache_only: bool = False,
+    include_claude_agents: bool = False,
 ) -> dict[str, Any]:
     """Collect a read-only snapshot of active/recent tasks, questions, and board."""
     kopru_db = baton_kopru.get_kopru_db_path(state_root)
@@ -497,7 +554,7 @@ def collect_dashboard_snapshot(
     quota_brief = kota.format_quota_brief(
         kota.fetch_agy_quota(state_root, cache_only=quota_cache_only)
     )
-    return {
+    snap: dict[str, Any] = {
         "zaman": datetime.now().strftime("%H:%M:%S"),
         "aktif": aktif_sayisi,
         "kota": quota_brief,
@@ -505,6 +562,9 @@ def collect_dashboard_snapshot(
         "bekleyen_sorular": pending_questions,
         "pano": board_entries,
     }
+    if include_claude_agents:
+        snap["claude_ajanlari"] = collect_claude_agents()
+    return snap
 
 
 def _colorize(text: str, code: str, use_ansi: bool) -> str:
@@ -602,6 +662,22 @@ def render_dashboard_frame(
                 f"  - {item['anahtar']} ({item['yazar']}): {item['deger']}"
             )
 
+    if "claude_ajanlari" in snapshot:
+        cl_list = snapshot.get("claude_ajanlari") or []
+        lines.append("")
+        lines.append(
+            _colorize(mesajlar.tr("dash_claude_agents"), _ANSI_BOLD + _ANSI_CYAN, use_ansi)
+        )
+        if not cl_list:
+            lines.append(mesajlar.tr("dash_no_claude_agents"))
+        else:
+            for ag in cl_list[:8]:
+                nm = ag.get("name") or ag.get("sessionId") or "-"
+                kind = ag.get("kind") or "-"
+                st = ag.get("status") or "-"
+                cwd_b = os.path.basename(str(ag.get("cwd") or "").rstrip("/")) or "-"
+                lines.append(f"  - [{kind}/{st}] {nm[:48]} ({cwd_b})")
+
     return "\n".join(lines)
 
 
@@ -610,11 +686,14 @@ def watch_all_tasks(
     *,
     aralik: float = 1.0,
     tek_kare: bool = False,
+    include_claude_agents: bool = False,
 ) -> None:
     """Render the live control-tower view once or continuously until Ctrl+C."""
     use_ansi = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
     if tek_kare:
-        snap = collect_dashboard_snapshot(state_root)
+        snap = collect_dashboard_snapshot(
+            state_root, include_claude_agents=include_claude_agents
+        )
         print(render_dashboard_frame(snap, use_ansi=use_ansi))
         return
     interval = max(0.2, float(aralik))
@@ -628,7 +707,9 @@ def watch_all_tasks(
             if live_q:
                 last_live_quota = now_m
             snap = collect_dashboard_snapshot(
-                state_root, quota_cache_only=not live_q
+                state_root,
+                quota_cache_only=not live_q,
+                include_claude_agents=include_claude_agents,
             )
             frame = render_dashboard_frame(snap, use_ansi=use_ansi)
             if use_ansi:
