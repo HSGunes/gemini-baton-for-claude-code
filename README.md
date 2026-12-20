@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 110 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 113 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -131,7 +131,8 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
 | `pano yaz\|oku\|sil` | board set\|get\|del | `<key> [<value>]`, `--proje` (`--project`), `--yazar`, `--json` |
 | `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--json` (read-only `plan` mode; blocked when `BATON_DEPTH>=1`) |
-| `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG` |
+| `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG`, `--channel` (experimental Claude Code channel push) |
+| `aktar <tag>` (`handoff`) | session handoff / quota rescue | `--yeni-etiket TAG`, `--model`, `--effort`, `--maks-token N`, `-m NOTE`, `--bekle` |
 | `durum [<tag>]` | status | `--json` |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
 | `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |

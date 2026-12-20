@@ -559,6 +559,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "conversation_id": None,
         "hata": None,
     }
+    devir_kaynak = getattr(args, "_devir_kaynak", None)
+    if devir_kaynak:
+        initial_meta["devir_kaynak"] = str(devir_kaynak)
     ortam.save_meta(task_dir, initial_meta)
 
     # 6. Bekçi sürecini başlat
@@ -2267,6 +2270,153 @@ def cmd_claude(args: argparse.Namespace) -> None:
     print(sonuc.get("yanit") or "")
 
 
+def _extract_task_section_from_gemini_md(task_dir: str) -> str:
+    gmd_path = os.path.join(task_dir, "GEMINI.md")
+    if not os.path.isfile(gmd_path):
+        return ""
+    try:
+        txt = open(gmd_path, "r", encoding="utf-8").read()
+    except OSError:
+        return ""
+    for marker in ("\n## Görev\n", "\n## Task\n", "## Görev\n", "## Task\n"):
+        idx = txt.find(marker)
+        if idx != -1:
+            return txt[idx + len(marker) :].strip()
+    return txt.strip()
+
+
+def _pick_handoff_tag(state_root: str, src_tag: str, requested: str) -> str:
+    if requested.strip():
+        return requested.strip()
+    suffix = "-devir"
+    base = src_tag[: max(1, 64 - len(suffix))] + suffix
+    if not os.path.exists(os.path.join(state_root, base)):
+        return base
+    i = 2
+    while True:
+        extra = f"-devir-{i}"
+        cand = src_tag[: max(1, 64 - len(extra))] + extra
+        if not os.path.exists(os.path.join(state_root, cand)):
+            return cand
+        i += 1
+
+
+def cmd_aktar(args: argparse.Namespace) -> None:
+    """Bitmiş/hatalı/kota-dışı bir görevi temiz bağlamla yeni bir oturuma veya modele devreder."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    src_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(src_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    src_meta = ortam.load_meta(src_dir)
+    if not src_meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if src_meta.get("durum") == "calisiyor" and ortam.gorev_canli(src_meta):
+        print(
+            mesajlar.tr("err_handoff_running", etiket=etiket), file=sys.stderr
+        )
+        sys.exit(1)
+
+    new_tag = _pick_handoff_tag(
+        state_root, etiket, str(getattr(args, "yeni_etiket", "") or "")
+    )
+    ortam.require_task_dir(new_tag, state_root)
+
+    src_rapor: dict[str, Any] = {}
+    rapor_path = os.path.join(src_dir, "rapor.json")
+    if os.path.isfile(rapor_path):
+        try:
+            loaded = json.load(open(rapor_path, "r", encoding="utf-8"))
+            if isinstance(loaded, dict):
+                src_rapor = loaded
+        except Exception:
+            pass
+
+    orig_goal = _extract_task_section_from_gemini_md(src_dir)
+    src_status = ortam.effective_task_status(src_meta)
+    src_err = str(src_meta.get("hata") or "").strip()
+    src_rounds = int(src_meta.get("tur", 1))
+    written = list(src_meta.get("yazilan_dosyalar") or [])
+    if not written and isinstance(src_rapor.get("degisen_dosyalar"), list):
+        written = [str(x) for x in src_rapor["degisen_dosyalar"]]
+    open_issues = [str(x) for x in (src_rapor.get("acik_konular") or [])]
+    diff_stat = ""
+    if src_meta.get("worktree_path") or src_meta.get("git_repo_root"):
+        d_info = worktree.collect_task_diff(src_meta, src_dir, stat_only=True)
+        if not d_info.get("error"):
+            diff_stat = str(d_info.get("stat") or "").strip()
+
+    extra_note = str(getattr(args, "mesaj", "") or "").strip()
+    is_en = mesajlar.get_lang() == "en"
+    parts = [
+        (
+            f"Session handoff from task `{etiket}` (status: `{src_status}`, rounds: {src_rounds}"
+            + (f", error: {src_err}" if src_err else "")
+            + ")."
+        )
+        if is_en
+        else (
+            f"`{etiket}` görevinden oturum devri (durum: `{src_status}`, tur: {src_rounds}"
+            + (f", hata: {src_err}" if src_err else "")
+            + ")."
+        )
+    ]
+    if written:
+        lbl = "Changed / written files" if is_en else "Değişen / yazılan dosyalar"
+        parts.append(f"{lbl}:\n" + "\n".join(f"- {f}" for f in written[:30]))
+    if diff_stat:
+        parts.append(f"diff --stat:\n```\n{diff_stat}\n```")
+    if open_issues:
+        lbl = "Open issues" if is_en else "Açık konular"
+        parts.append(f"{lbl}:\n" + "\n".join(f"- {a}" for a in open_issues[:20]))
+    if extra_note:
+        lbl = "Additional instruction" if is_en else "Ek not"
+        parts.append(f"{lbl}:\n{extra_note}")
+    if orig_goal:
+        lbl = "Original goal" if is_en else "Özgün görev"
+        parts.append(f"{lbl}:\n{orig_goal}")
+    handoff_prompt = "\n\n".join(parts)
+
+    src_wt = str(src_meta.get("worktree_path") or "")
+    has_live_wt = bool(src_wt and os.path.isdir(src_wt))
+    yaz_list = list(src_meta.get("yaz") or [])
+    oku_list = list(src_meta.get("oku") or [])
+    gecici_izin = bool(src_meta.get("gecici_izin") or has_live_wt)
+
+    ns = argparse.Namespace(
+        etiket=new_tag,
+        gorev_dosyalari=None,
+        mesaj=handoff_prompt,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=yaz_list,
+        oku=oku_list,
+        komut=list(src_meta.get("komut") or []),
+        sure=getattr(args, "sure", None) or src_meta.get("sure"),
+        sandbox=bool(src_meta.get("sandbox", len(src_meta.get("komut") or []) == 0)),
+        izin_ekle=False,
+        gecici_izin=gecici_izin,
+        serbest_cikti=bool(src_meta.get("serbest_cikti", False)),
+        kopru=bool(src_meta.get("kopru", True)),
+        kopru_yok=not bool(src_meta.get("kopru", True)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=src_meta.get("hareketsiz_sure"),
+        maks_token=(
+            getattr(args, "maks_token", None)
+            if getattr(args, "maks_token", None) is not None
+            else src_meta.get("maks_token")
+        ),
+        bekle=bool(getattr(args, "bekle", False)),
+        _devir_kaynak=etiket,
+    )
+    cmd_baslat(ns)
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Stdio JSON-RPC 2.0 MCP sunucusunu başlatır."""
     state_root = ortam.get_state_root()
@@ -2276,6 +2426,7 @@ def cmd_mcp(args: argparse.Namespace) -> None:
         rol=getattr(args, "rol", "hepsi") or "hepsi",
         etiket=getattr(args, "etiket", "") or "",
         state_root=state_root,
+        channel=bool(getattr(args, "channel", False)),
     )
 
 
@@ -2954,6 +3105,53 @@ def main() -> None:
         default="hepsi",
     )
     p_mcp.add_argument("--etiket", "--tag", dest="etiket", default="")
+    p_mcp.add_argument(
+        "--channel",
+        action="store_true",
+        help=mesajlar.tr("help_arg_mcp_channel"),
+    )
+
+    # 16b. aktar (handoff / quota rescue)
+    p_aktar = subparsers.add_parser(
+        "aktar",
+        aliases=["handoff", "transfer"],
+        help=mesajlar.tr("help_cmd_aktar"),
+        description=mesajlar.tr("help_cmd_aktar"),
+    )
+    p_aktar.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_aktar.add_argument(
+        "--yeni-etiket",
+        "--new-tag",
+        dest="yeni_etiket",
+        default="",
+        help=mesajlar.tr("help_arg_new_tag"),
+    )
+    p_aktar.add_argument("--model", default=None)
+    p_aktar.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+    )
+    p_aktar.add_argument("--sure", "--max-time", dest="sure", default=None)
+    p_aktar.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_aktar.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        dest="mesaj",
+        default="",
+        help=mesajlar.tr("help_arg_handoff_note"),
+    )
+    p_aktar.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
 
     # 17. doktor
     p_doktor = subparsers.add_parser(
@@ -3013,6 +3211,9 @@ def main() -> None:
         "board": cmd_pano,
         "claude": cmd_claude,
         "mcp": cmd_mcp,
+        "aktar": cmd_aktar,
+        "handoff": cmd_aktar,
+        "transfer": cmd_aktar,
         "doktor": doktor.cmd_doktor,
         "doctor": doktor.cmd_doktor,
     }

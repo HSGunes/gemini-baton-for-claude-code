@@ -12,6 +12,7 @@ baton_kopru - Claude ve Gemini (agy) arasında iki yönlü haberleşme katmanı.
 
 from __future__ import annotations
 
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 import io
@@ -1745,6 +1746,14 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                         "Wait timeout in seconds (default 180).",
                     ),
                 },
+                "secenekler": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": _t(
+                        "İsteğe bağlı çoktan seçmeli seçenek listesi (MCP elicitation destekliyse kullanılır).",
+                        "Optional choice list (used when client supports MCP elicitation).",
+                    ),
+                },
             },
             "required": ["soru"],
         },
@@ -1865,6 +1874,132 @@ def _peek_peer_messages(
     return [m for m in items if m.get("gonderen") != sender]
 
 
+def build_elicitation_request(
+    req_id: str, message: str, requested_schema: dict[str, Any]
+) -> dict[str, Any]:
+    """MCP elicitation/create JSON-RPC 2.0 isteğini oluşturur."""
+    return {
+        "jsonrpc": "2.0",
+        "id": req_id,
+        "method": "elicitation/create",
+        "params": {
+            "message": message,
+            "requestedSchema": requested_schema,
+        },
+    }
+
+
+def parse_elicitation_response(resp: dict[str, Any]) -> dict[str, Any]:
+    """İstemcinin elicitation/create yanıtını ayrıştırır."""
+    if not isinstance(resp, dict) or "error" in resp:
+        return {"action": "decline", "yanit": ""}
+    result = resp.get("result")
+    if not isinstance(result, dict):
+        return {"action": "decline", "yanit": ""}
+    action = str(result.get("action") or "decline").strip().lower()
+    content = result.get("content")
+    yanit = ""
+    if isinstance(content, dict):
+        raw_val = content.get("yanit")
+        if raw_val is None and content:
+            raw_val = next(iter(content.values()))
+        if raw_val is not None:
+            yanit = str(raw_val).strip()
+    return {"action": action, "yanit": yanit}
+
+
+def _snapshot_channel_state(db_path: str) -> tuple[set[str], int]:
+    """Kanal yoklama döngüsü için başlangıç soru ve mesaj konumunu yakalar."""
+    seen_q: set[str] = set()
+    last_msg_id = 0
+    if not os.path.isfile(db_path):
+        return seen_q, last_msg_id
+    try:
+        with _db_conn(db_path) as conn:
+            for r in conn.execute(
+                "SELECT id FROM sorular WHERE durum = 'bekliyor'"
+            ).fetchall():
+                seen_q.add(str(r["id"]))
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS max_id FROM mesajlar"
+            ).fetchone()
+            if row:
+                last_msg_id = int(row["max_id"] or 0)
+    except Exception:
+        pass
+    return seen_q, last_msg_id
+
+
+def _poll_channel_events(
+    db_path: str,
+    seen_q_ids: set[str],
+    last_msg_id: int,
+    sender: str,
+    etiket: str = "",
+) -> tuple[list[dict[str, Any]], int]:
+    """Yeni bekleyen sorular ve Claude mesajlarını Claude Code channel biçiminde döner."""
+    events: list[dict[str, Any]] = []
+    if not os.path.isfile(db_path):
+        return events, last_msg_id
+    targets = ["claude", "hepsi"]
+    if sender and sender not in targets:
+        targets.append(sender)
+    if etiket and etiket.strip():
+        scoped = f"claude:{etiket.strip()}"
+        if scoped not in targets:
+            targets.append(scoped)
+    placeholders = ",".join("?" for _ in targets)
+    try:
+        with _db_conn(db_path) as conn:
+            q_rows = conn.execute(
+                "SELECT id, etiket, soru, baglam, sorulma_zamani FROM sorular "
+                "WHERE durum = 'bekliyor' ORDER BY sorulma_zamani ASC"
+            ).fetchall()
+            for r in q_rows:
+                qid = str(r["id"])
+                if qid in seen_q_ids:
+                    continue
+                seen_q_ids.add(qid)
+                ctx_ek = f" ({r['baglam']})" if r["baglam"] else ""
+                events.append(
+                    {
+                        "content": f"[{r['etiket']}] SORU ({qid}): {r['soru']}{ctx_ek}",
+                        "meta": {
+                            "type": "question",
+                            "soru_id": qid,
+                            "etiket": str(r["etiket"]),
+                            "zaman": str(r["sorulma_zamani"]),
+                        },
+                    }
+                )
+            m_rows = conn.execute(
+                f"SELECT id, kanal, gonderen, alici, konu, icerik, zaman "
+                f"FROM mesajlar WHERE id > ? AND alici IN ({placeholders}) "
+                f"AND gonderen != ? ORDER BY id ASC",
+                [last_msg_id, *targets, sender],
+            ).fetchall()
+            for r in m_rows:
+                mid = int(r["id"])
+                if mid > last_msg_id:
+                    last_msg_id = mid
+                konu_ek = f" [{r['konu']}]" if r["konu"] else ""
+                events.append(
+                    {
+                        "content": f"({r['kanal']}) {r['gonderen']}{konu_ek}: {r['icerik']}",
+                        "meta": {
+                            "type": "message",
+                            "id": mid,
+                            "kanal": str(r["kanal"]),
+                            "gonderen": str(r["gonderen"]),
+                            "zaman": str(r["zaman"]),
+                        },
+                    }
+                )
+    except Exception:
+        pass
+    return events, last_msg_id
+
+
 def handle_mcp_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
@@ -1874,6 +2009,7 @@ def handle_mcp_tool_call(
     etiket: str = "",
     state_root: str | None = None,
     progress_cb: Any = None,
+    elicitation_cb: Any = None,
 ) -> tuple[dict[str, Any], bool]:
     """MCP araç çağrısını işler; (sonuç_sözlüğü, is_error) döner."""
     args = arguments if isinstance(arguments, dict) else {}
@@ -2032,7 +2168,56 @@ def handle_mcp_tool_call(
             }, True
         baglam = str(args.get("baglam") or "")
         zaman_asimi = args.get("zaman_asimi")
+        raw_sec = args.get("secenekler")
+        secenekler = (
+            [str(s).strip() for s in raw_sec if str(s).strip()]
+            if isinstance(raw_sec, list)
+            else []
+        )
         et = etiket or str(args.get("etiket") or "genel")
+        if (
+            callable(elicitation_cb)
+            and os.environ.get("BATON_CANLI_KOORDINATOR") != "1"
+        ):
+            el_res = elicitation_cb(soru, baglam, secenekler)
+            if isinstance(el_res, dict):
+                act = str(el_res.get("action") or "").lower()
+                ans_txt = str(el_res.get("yanit") or "").strip()
+                if act == "accept" and ans_txt:
+                    qid = f"el-{uuid.uuid4().hex[:8]}"
+                    try:
+                        ac = soru_ac(
+                            db_path,
+                            etiket=et,
+                            soru=soru,
+                            baglam=baglam,
+                            gonderen="gemini",
+                        )
+                        if ac.get("id"):
+                            qid = str(ac["id"])
+                            soru_yanitla(
+                                db_path,
+                                yanit=ans_txt,
+                                soru_id=qid,
+                                etiket=et,
+                                yanitlayan="elicitation",
+                            )
+                    except Exception:
+                        pass
+                    return {
+                        "id": qid,
+                        "etiket": et,
+                        "durum": "yanitlandi",
+                        "yanit": ans_txt,
+                        "kaynak": "elicitation",
+                    }, False
+                if act == "cancel":
+                    return {
+                        "etiket": et,
+                        "durum": "iptal",
+                        "yanit": None,
+                        "kaynak": "elicitation",
+                    }, False
         sonuc = soru_ac_ve_bekle(
             db_path,
             etiket=et,
@@ -2465,6 +2650,8 @@ def handle_mcp_request(
     etiket: str = "",
     state_root: str | None = None,
     notify_cb: Any = None,
+    elicitation_cb: Any = None,
+    channel: bool = False,
 ) -> dict[str, Any] | None:
     """Tek bir JSON-RPC 2.0 isteğini işler; bildirimse None döner."""
     req_id = req.get("id")
@@ -2479,16 +2666,19 @@ def handle_mcp_request(
 
     if method == "initialize":
         proto = str(params.get("protocolVersion") or "2025-11-25")
+        caps: dict[str, Any] = {
+            "tools": {},
+            "resources": {},
+            "prompts": {},
+        }
+        if channel and rol in ("claude", "hepsi"):
+            caps["experimental"] = {"claude/channel": {}}
         return {
             "jsonrpc": "2.0",
             "id": req_id,
             "result": {
                 "protocolVersion": proto,
-                "capabilities": {
-                    "tools": {},
-                    "resources": {},
-                    "prompts": {},
-                },
+                "capabilities": caps,
                 "serverInfo": {"name": "baton-bridge", "version": "0.11.0"},
                 "instructions": _t(
                     "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
@@ -2545,6 +2735,7 @@ def handle_mcp_request(
             etiket=etiket,
             state_root=state_root,
             progress_cb=progress_cb,
+            elicitation_cb=elicitation_cb,
         )
         result_obj: dict[str, Any] = {
             "content": [
@@ -2728,29 +2919,126 @@ def run_mcp_server(
     stdin: Any = None,
     stdout: Any = None,
     state_root: str | None = None,
+    channel: bool = False,
+    channel_poll_interval: float = 0.5,
 ) -> None:
     """Stdio üzerinden JSON-RPC 2.0 MCP sunucusunu çalıştırır."""
     in_stream = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     write_lock = threading.Lock()
+    pending_reqs: deque[tuple[dict[str, Any], str]] = deque()
+    client_supports_elicitation = False
+    elicit_counter = 0
+    current_mode = "ndjson"
 
-    while True:
-        req, mode = _read_mcp_message_ex(in_stream)
-        if req is None:
-            break
+    def _emit_raw(msg: dict[str, Any], _mode: str) -> None:
+        with write_lock:
+            _write_mcp_message(out_stream, msg, _mode)
 
-        def _notify(msg: dict[str, Any], _mode: str = mode) -> None:
-            with write_lock:
-                _write_mcp_message(out_stream, msg, _mode)
-
-        resp = handle_mcp_request(
-            req,
-            db_path=db_path,
-            rol=rol,
-            etiket=etiket,
-            state_root=state_root,
-            notify_cb=_notify,
+    stop_channel = threading.Event()
+    channel_thread: threading.Thread | None = None
+    if channel and rol in ("claude", "hepsi"):
+        sender = (
+            f"{rol}:{etiket}" if (etiket and rol in ("gemini", "claude")) else rol
         )
-        if resp is not None:
-            with write_lock:
-                _write_mcp_message(out_stream, resp, mode)
+        seen_q, last_msg_id = _snapshot_channel_state(db_path)
+
+        def _channel_loop() -> None:
+            nonlocal last_msg_id
+            poll_s = max(0.05, float(channel_poll_interval))
+            while not stop_channel.wait(poll_s):
+                events, last_msg_id = _poll_channel_events(
+                    db_path, seen_q, last_msg_id, sender, etiket=etiket
+                )
+                for ev in events:
+                    try:
+                        _emit_raw(
+                            {
+                                "jsonrpc": "2.0",
+                                "method": "notifications/claude/channel",
+                                "params": ev,
+                            },
+                            current_mode,
+                        )
+                    except Exception:
+                        return
+
+        channel_thread = threading.Thread(target=_channel_loop, daemon=True)
+        channel_thread.start()
+
+    try:
+        while True:
+            if pending_reqs:
+                req, mode = pending_reqs.popleft()
+            else:
+                req, mode = _read_mcp_message_ex(in_stream)
+            if req is None:
+                break
+            current_mode = mode
+
+            if req.get("method") == "initialize":
+                params = req.get("params") if isinstance(req.get("params"), dict) else {}
+                c_caps = params.get("capabilities")
+                if isinstance(c_caps, dict) and "elicitation" in c_caps:
+                    client_supports_elicitation = True
+
+            def _notify(msg: dict[str, Any], _mode: str = mode) -> None:
+                _emit_raw(msg, _mode)
+
+            elicitation_cb = None
+            if client_supports_elicitation:
+
+                def _elicit(
+                    soru: str,
+                    baglam: str,
+                    secenekler: list[str],
+                    _mode: str = mode,
+                ) -> dict[str, Any]:
+                    nonlocal elicit_counter
+                    elicit_counter += 1
+                    el_id = f"elicit-{elicit_counter}"
+                    prop: dict[str, Any] = {
+                        "type": "string",
+                        "description": _t("Soru yanıtı.", "Answer to the question."),
+                    }
+                    if secenekler:
+                        prop["enum"] = secenekler
+                    schema = {
+                        "type": "object",
+                        "properties": {"yanit": prop},
+                        "required": ["yanit"],
+                    }
+                    msg = f"{soru}\n\n{baglam}" if baglam else soru
+                    _emit_raw(
+                        build_elicitation_request(el_id, msg, schema), _mode
+                    )
+                    while True:
+                        nxt, nxt_mode = _read_mcp_message_ex(in_stream)
+                        if nxt is None:
+                            return {"action": "decline", "yanit": ""}
+                        if (
+                            nxt.get("id") == el_id
+                            and "method" not in nxt
+                            and ("result" in nxt or "error" in nxt)
+                        ):
+                            return parse_elicitation_response(nxt)
+                        pending_reqs.append((nxt, nxt_mode))
+
+                elicitation_cb = _elicit
+
+            resp = handle_mcp_request(
+                req,
+                db_path=db_path,
+                rol=rol,
+                etiket=etiket,
+                state_root=state_root,
+                notify_cb=_notify,
+                elicitation_cb=elicitation_cb,
+                channel=channel,
+            )
+            if resp is not None:
+                _emit_raw(resp, mode)
+    finally:
+        stop_channel.set()
+        if channel_thread is not None:
+            channel_thread.join(timeout=2.0)
