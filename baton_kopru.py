@@ -18,6 +18,8 @@ from datetime import datetime, timedelta
 import io
 import json
 import os
+import re
+import select
 import shutil
 import sqlite3
 import subprocess
@@ -34,6 +36,7 @@ DEFAULT_CLAUDE_TIMEOUT = 120.0
 DEFAULT_MAX_DEPTH = 1
 MAX_MCP_CONTENT_LENGTH = 10_000_000
 _INITIALIZED_DBS: set[tuple[str, int]] = set()
+_ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
 
 
 def _now_iso() -> str:
@@ -138,11 +141,12 @@ CREATE INDEX IF NOT EXISTS idx_sorular_etiket_durum
     ON sorular (etiket, durum, sorulma_zamani);
 
 CREATE TABLE IF NOT EXISTS pano (
-    anahtar TEXT PRIMARY KEY,
+    anahtar TEXT NOT NULL,
     deger TEXT NOT NULL,
     yazar TEXT NOT NULL,
     guncelleme TEXT NOT NULL,
-    proje TEXT NOT NULL DEFAULT ''
+    proje TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (proje, anahtar)
 );
 """
 
@@ -158,13 +162,35 @@ def _ensure_schema(
             clean = stmt.strip()
             if clean:
                 conn.execute(clean)
-        cols = {
-            str(r[1]) for r in conn.execute("PRAGMA table_info(pano)").fetchall()
-        }
+        info_rows = conn.execute("PRAGMA table_info(pano)").fetchall()
+        cols = {str(r[1]) for r in info_rows}
         if "proje" not in cols:
             conn.execute(
                 "ALTER TABLE pano ADD COLUMN proje TEXT NOT NULL DEFAULT ''"
             )
+            info_rows = conn.execute("PRAGMA table_info(pano)").fetchall()
+        pk_cols = [str(r[1]) for r in info_rows if int(r[5] or 0) > 0]
+        if set(pk_cols) != {"proje", "anahtar"}:
+            conn.execute(
+                """
+                CREATE TABLE pano_v2 (
+                    anahtar TEXT NOT NULL,
+                    deger TEXT NOT NULL,
+                    yazar TEXT NOT NULL,
+                    guncelleme TEXT NOT NULL,
+                    proje TEXT NOT NULL DEFAULT '',
+                    PRIMARY KEY (proje, anahtar)
+                )
+                """
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO pano_v2 (anahtar, deger, yazar, guncelleme, proje)
+                SELECT anahtar, deger, yazar, guncelleme, COALESCE(proje, '') FROM pano
+                """
+            )
+            conn.execute("DROP TABLE pano")
+            conn.execute("ALTER TABLE pano_v2 RENAME TO pano")
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pano_proje ON pano (proje, anahtar)"
         )
@@ -229,19 +255,42 @@ def _connect(db_path: str) -> sqlite3.Connection:
 
 
 def _is_safe_child_dir(state_root: str, tag: str) -> str | None:
-    if not tag or tag in (".", "..") or "/" in tag or "\\" in tag:
+    if (
+        not tag
+        or "\x00" in tag
+        or tag in (".", "..")
+        or "/" in tag
+        or "\\" in tag
+    ):
         return None
-    real_root = os.path.realpath(os.path.abspath(state_root))
-    candidate = os.path.join(real_root, tag)
-    real_cand = os.path.realpath(candidate)
     try:
+        real_root = os.path.realpath(os.path.abspath(state_root))
+        candidate = os.path.join(real_root, tag)
+        real_cand = os.path.realpath(candidate)
         if os.path.commonpath([real_root, real_cand]) != real_root:
             return None
-    except ValueError:
+    except (ValueError, OSError):
         return None
     if real_cand == real_root:
         return None
     return real_cand
+
+
+def _normalize_proje(proje: str) -> str:
+    raw = (proje or "").strip()
+    if not raw or "\x00" in raw:
+        return ""
+    if (
+        raw in (".", "..")
+        or raw.startswith(("~", "/", "./", "../"))
+        or os.path.sep in raw
+        or os.path.exists(raw)
+    ):
+        try:
+            return os.path.realpath(os.path.abspath(os.path.expanduser(raw)))
+        except OSError:
+            return raw.rstrip("/") or raw
+    return raw
 
 
 # ---------------------------------------------------------------------------
@@ -390,93 +439,125 @@ def pano_yaz(
     yazar: str = "bilinmiyor",
     proje: str = "",
 ) -> dict[str, Any]:
-    """Ortak koordinasyon panosuna anahtar/değer yazar veya günceller."""
+    """Ortak koordinasyon panosuna (proje, anahtar) kapsamıyla yazar veya günceller."""
     key = anahtar.strip()
     if not key:
         raise ValueError(_t("Anahtar boş olamaz.", "Key cannot be empty."))
     zaman = _now_iso()
     yazar_val = (yazar or "bilinmiyor").strip() or "bilinmiyor"
-    proje_val = (proje or "").strip()
+    proje_val = _normalize_proje(proje)
     with _db_conn(db_path, write=True) as conn:
         conn.execute(
             """
             INSERT INTO pano (anahtar, deger, yazar, guncelleme, proje)
             VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(anahtar) DO UPDATE SET
+            ON CONFLICT(proje, anahtar) DO UPDATE SET
                 deger = excluded.deger,
                 yazar = excluded.yazar,
-                guncelleme = excluded.guncelleme,
-                proje = CASE WHEN excluded.proje != '' THEN excluded.proje ELSE pano.proje END
+                guncelleme = excluded.guncelleme
             """,
             (key, str(deger), yazar_val, zaman, proje_val),
         )
-        row = conn.execute(
-            "SELECT proje FROM pano WHERE anahtar = ?",
-            (key,),
-        ).fetchone()
-        saved_proje = str(row["proje"] or "") if row else proje_val
     return {
         "anahtar": key,
         "deger": str(deger),
         "yazar": yazar_val,
         "guncelleme": zaman,
-        "proje": saved_proje,
+        "proje": proje_val,
     }
 
 
 def pano_oku(
     db_path: str, anahtar: str = "", proje: str = ""
 ) -> list[dict[str, Any]]:
-    """Ortak panodan tek bir anahtarı veya tüm kayıtları okur."""
+    """Ortak panodan tek bir anahtarı veya tüm kayıtları okur; proje kapsamı globali gölgeler."""
     if not os.path.isfile(db_path):
         return []
     key = (anahtar or "").strip()
-    proje_val = (proje or "").strip()
+    proje_val = _normalize_proje(proje)
     with _db_conn(db_path) as conn:
         if key:
             if proje_val:
                 rows = conn.execute(
                     "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
-                    "WHERE anahtar = ? AND (proje = ? OR proje = '')",
-                    (key, proje_val),
+                    "WHERE anahtar = ? AND proje IN (?, '') "
+                    "ORDER BY CASE WHEN proje = ? THEN 0 ELSE 1 END ASC",
+                    (key, proje_val, proje_val),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano WHERE anahtar = ?",
+                    "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
+                    "WHERE anahtar = ? ORDER BY proje ASC",
                     (key,),
                 ).fetchall()
         elif proje_val:
             rows = conn.execute(
                 "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
-                "WHERE proje IN (?, '') ORDER BY anahtar ASC",
-                (proje_val,),
+                "WHERE proje IN (?, '') "
+                "ORDER BY anahtar ASC, CASE WHEN proje = ? THEN 0 ELSE 1 END ASC",
+                (proje_val, proje_val),
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano ORDER BY anahtar ASC"
+                "SELECT anahtar, deger, yazar, guncelleme, proje FROM pano "
+                "ORDER BY anahtar ASC, proje ASC"
             ).fetchall()
-    return [
-        {
-            "anahtar": str(r["anahtar"]),
-            "deger": str(r["deger"]),
-            "yazar": str(r["yazar"]),
-            "guncelleme": str(r["guncelleme"]),
-            "proje": str(r["proje"] or ""),
-        }
-        for r in rows
-    ]
+    out: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+    for r in rows:
+        k_val = str(r["anahtar"])
+        if proje_val and k_val in seen_keys:
+            continue
+        seen_keys.add(k_val)
+        out.append(
+            {
+                "anahtar": k_val,
+                "deger": str(r["deger"]),
+                "yazar": str(r["yazar"]),
+                "guncelleme": str(r["guncelleme"]),
+                "proje": str(r["proje"] or ""),
+            }
+        )
+    return out
 
 
-def pano_sil(db_path: str, anahtar: str) -> dict[str, Any]:
-    """Ortak panodan belirtilen anahtarı siler."""
+def pano_sil(
+    db_path: str, anahtar: str, proje: str = "", *, tumu_projeler: bool = False
+) -> dict[str, Any]:
+    """Ortak panodan belirtilen anahtarı (proje kapsamına saygı göstererek) siler."""
     key = (anahtar or "").strip()
     if not key:
         raise ValueError(_t("Anahtar boş olamaz.", "Key cannot be empty."))
+    proje_val = _normalize_proje(proje)
     if not os.path.isfile(db_path):
-        return {"anahtar": key, "silindi": False}
+        return {"anahtar": key, "proje": proje_val, "silindi": False}
     with _db_conn(db_path, write=True) as conn:
-        cur = conn.execute("DELETE FROM pano WHERE anahtar = ?", (key,))
-        return {"anahtar": key, "silindi": int(cur.rowcount or 0) > 0}
+        if proje_val:
+            cur = conn.execute(
+                "DELETE FROM pano WHERE anahtar = ? AND proje = ?",
+                (key, proje_val),
+            )
+        elif tumu_projeler:
+            cur = conn.execute("DELETE FROM pano WHERE anahtar = ?", (key,))
+        else:
+            cur = conn.execute(
+                "DELETE FROM pano WHERE anahtar = ? AND proje = ''",
+                (key,),
+            )
+            if int(cur.rowcount or 0) == 0:
+                rows = conn.execute(
+                    "SELECT proje FROM pano WHERE anahtar = ?", (key,)
+                ).fetchall()
+                if len(rows) == 1:
+                    cur = conn.execute(
+                        "DELETE FROM pano WHERE anahtar = ? AND proje = ?",
+                        (key, str(rows[0]["proje"] or "")),
+                    )
+        return {
+            "anahtar": key,
+            "proje": proje_val,
+            "silindi": int(cur.rowcount or 0) > 0,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -825,7 +906,17 @@ def kopru_temizle(
     ).isoformat(timespec="seconds")
     with _db_conn(db_path, write=True) as conn:
         cur_m = conn.execute(
-            "DELETE FROM mesajlar WHERE okundu = 1 AND zaman < ?",
+            """
+            DELETE FROM mesajlar
+            WHERE zaman < ?
+              AND (
+                  okundu = 1
+                  OR (
+                      alici = 'hepsi'
+                      AND EXISTS (SELECT 1 FROM mesaj_okuma mo WHERE mo.mesaj_id = mesajlar.id)
+                  )
+              )
+            """,
             (cutoff_iso,),
         )
         conn.execute(
@@ -846,22 +937,41 @@ def kopru_temizle(
         }
 
 
+def _effective_status_safe(meta: dict[str, Any]) -> str:
+    try:
+        from baton import ortam as _ortam
+
+        return _ortam.effective_task_status(meta)
+    except Exception:
+        return str(meta.get("durum") or "bilinmiyor")
+
+
 def gorev_durumu_ozetle(
-    state_root: str, db_path: str, etiket: str = ""
+    state_root: str,
+    db_path: str,
+    etiket: str = "",
+    *,
+    sadece_aktif: bool = False,
+    limit: int = 20,
+    arsiv_dahil: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Ortak MCP araçları için $AJAN_DIZIN altındaki görevlerin salt-okunur durum
-    özetini döner (paralel çalışan ajanlar birbirinin dosya kapsamını görebilir).
+    özetini döner (aktifler önce, son güncellenenler üstte, varsayılan limit=20).
     """
     if not os.path.isdir(state_root):
         return []
+    single_tag = (etiket or "").strip()
     targets = (
-        [etiket.strip()]
-        if (etiket and etiket.strip())
+        [single_tag]
+        if single_tag
         else sorted(os.listdir(state_root))
     )
-    out: list[dict[str, Any]] = []
+    safe_limit = max(1, min(200, int(limit)))
+    entries: list[tuple[int, float, dict[str, Any]]] = []
     for name in targets:
+        if not single_tag and not arsiv_dahil and _ARCHIVE_SUFFIX_RE.search(name):
+            continue
         tdir = _is_safe_child_dir(state_root, name)
         if tdir is None:
             continue
@@ -873,12 +983,20 @@ def gorev_durumu_ozetle(
                 meta = json.load(f)
             if not isinstance(meta, dict):
                 continue
+            mtime = os.path.getmtime(meta_path)
         except Exception:
             continue
-        bekleyen = bekleyen_sorulari_getir(db_path, etiket=name)
+        eff_durum = _effective_status_safe(meta)
+        if sadece_aktif and eff_durum != "calisiyor":
+            continue
+        bekleyen = (
+            bekleyen_sorulari_getir(db_path, etiket=name)
+            if eff_durum == "calisiyor" or bool(single_tag)
+            else []
+        )
         item: dict[str, Any] = {
             "etiket": name,
-            "durum": meta.get("durum"),
+            "durum": eff_durum,
             "tur": meta.get("tur", 1),
             "model": meta.get("model"),
             "son_adim": meta.get("son_adim"),
@@ -888,8 +1006,10 @@ def gorev_durumu_ozetle(
         }
         if bekleyen:
             item["bekleyen_soru"] = bekleyen[0]
-        out.append(item)
-    return out
+        rank = 0 if eff_durum == "calisiyor" else 1
+        entries.append((rank, -mtime, item))
+    entries.sort(key=lambda t: (t[0], t[1]))
+    return [t[2] for t in entries[:safe_limit]]
 
 
 def gorev_raporu_oku(
@@ -1407,7 +1527,9 @@ def _tool_annotations(
     }
 
 
-def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
+def _build_mcp_tools(
+    rol: str, *, etiket: str = "", allow_elicitation: bool = False
+) -> list[dict[str, Any]]:
     common: list[dict[str, Any]] = [
         {
             "name": "mesaj_gonder",
@@ -1564,6 +1686,7 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "anahtar": {"type": "string"},
+                    "proje": {"type": "string"},
                 },
                 "required": ["anahtar"],
             },
@@ -1571,6 +1694,7 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "anahtar": {"type": "string"},
+                    "proje": {"type": "string"},
                     "silindi": {"type": "boolean"},
                 },
             },
@@ -1613,14 +1737,16 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "etiket": {"type": "string"},
+                    "sadece_aktif": {"type": "boolean"},
+                    "limit": {"type": "integer"},
                 },
             },
             "outputSchema": {
                 "type": "object",
                 "properties": {
-                    "gorevler": {"type": "array"},
+                    "gorevler": {"type": "array", "items": {"type": "object"}},
                     "adet": {"type": "integer"},
-                    "yeni_mesajlar": {"type": "array"},
+                    "yeni_mesajlar": {"type": "array", "items": {"type": "object"}},
                 },
             },
         },
@@ -1648,9 +1774,10 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                     "tur": {"type": "integer"},
                     "sure_s": {"type": "number"},
                     "rapor": {"type": ["object", "null"]},
-                    "reddedilen_eylemler": {"type": "array"},
-                    "kopru_sorulari": {"type": "array"},
-                    "kopru_mesajlari": {"type": "array"},
+                    "hata": {"type": ["string", "null"]},
+                    "reddedilen_eylemler": {"type": "array", "items": {}},
+                    "kopru_sorulari": {"type": "array", "items": {"type": "object"}},
+                    "kopru_mesajlari": {"type": "array", "items": {"type": "object"}},
                 },
             },
         },
@@ -1708,7 +1835,9 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                 "properties": {
                     "etiket": {"type": "string"},
                     "temiz": {"type": "boolean"},
-                    "bulgular": {"type": "array"},
+                    "uyari_sayisi": {"type": "integer"},
+                    "dosyalar": {"type": "array", "items": {"type": "string"}},
+                    "bulgular": {"type": "array", "items": {"type": "object"}},
                 },
             },
         },
@@ -1762,8 +1891,15 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
             "properties": {
                 "id": {"type": "string"},
                 "etiket": {"type": "string"},
+                "gonderen": {"type": "string"},
+                "soru": {"type": "string"},
+                "baglam": {"type": "string"},
                 "durum": {"type": "string"},
                 "yanit": {"type": ["string", "null"]},
+                "yanitlayan": {"type": ["string", "null"]},
+                "sorulma_zamani": {"type": "string"},
+                "yanit_zamani": {"type": ["string", "null"]},
+                "kaynak": {"type": "string"},
                 "mesaj": {"type": "string"},
             },
         },
@@ -1832,18 +1968,34 @@ def _build_mcp_tools(rol: str, *, etiket: str = "") -> list[dict[str, Any]]:
                 "properties": {
                     "id": {"type": "string"},
                     "etiket": {"type": "string"},
+                    "gonderen": {"type": "string"},
+                    "soru": {"type": "string"},
+                    "baglam": {"type": "string"},
                     "durum": {"type": "string"},
                     "yanit": {"type": ["string", "null"]},
+                    "yanitlayan": {"type": ["string", "null"]},
+                    "sorulma_zamani": {"type": "string"},
+                    "yanit_zamani": {"type": ["string", "null"]},
                 },
             },
         },
     ]
 
     if rol == "gemini":
+        # Global agy MCP sunucusu delege edilmiş görev içinde (BATON_DEPTH>=max, etiketsiz)
+        # tekrar yüklendiğinde görev-kapsamlı baton_bridge ile 10 aracı çiftleme.
+        if (
+            get_depth() >= get_max_depth()
+            and not (etiket and etiket.strip())
+            and not allow_elicitation
+            and os.environ.get("BATON_CANLI_KOORDINATOR") != "1"
+        ):
+            return []
         active_gemini: list[dict[str, Any]] = []
         has_live_coord = (
             os.environ.get("BATON_CANLI_KOORDINATOR") == "1"
             or bool(etiket and etiket.strip())
+            or allow_elicitation
         )
         if has_live_coord:
             active_gemini.append(claude_sor_tool)
@@ -1975,7 +2127,8 @@ def _poll_channel_events(
             m_rows = conn.execute(
                 f"SELECT id, kanal, gonderen, alici, konu, icerik, zaman "
                 f"FROM mesajlar WHERE id > ? AND alici IN ({placeholders}) "
-                f"AND gonderen != ? ORDER BY id ASC",
+                f"AND gonderen != ? AND gonderen != 'claude' "
+                f"AND COALESCE(konu, '') NOT LIKE 'soru:%' ORDER BY id ASC",
                 [last_msg_id, *targets, sender],
             ).fetchall()
             for r in m_rows:
@@ -1988,7 +2141,7 @@ def _poll_channel_events(
                         "content": f"({r['kanal']}) {r['gonderen']}{konu_ek}: {r['icerik']}",
                         "meta": {
                             "type": "message",
-                            "id": mid,
+                            "id": str(mid),
                             "kanal": str(r["kanal"]),
                             "gonderen": str(r["gonderen"]),
                             "zaman": str(r["zaman"]),
@@ -1998,6 +2151,26 @@ def _poll_channel_events(
     except Exception:
         pass
     return events, last_msg_id
+
+
+def _safe_int(val: Any, default: int) -> int:
+    if val is None or isinstance(val, bool):
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"invalid integer: {val!r}") from e
+
+
+def _safe_float(val: Any, default: float | None = None) -> float | None:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        raise ValueError(f"invalid number: {val!r}")
+    try:
+        return float(val)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"invalid number: {val!r}") from e
 
 
 def handle_mcp_tool_call(
@@ -2010,11 +2183,19 @@ def handle_mcp_tool_call(
     state_root: str | None = None,
     progress_cb: Any = None,
     elicitation_cb: Any = None,
+    allow_elicitation: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """MCP araç çağrısını işler; (sonuç_sözlüğü, is_error) döner."""
     args = arguments if isinstance(arguments, dict) else {}
     sender = f"{rol}:{etiket}" if (etiket and rol in ("gemini", "claude")) else rol
-    allowed_tools = {t["name"] for t in _build_mcp_tools(rol, etiket=etiket)}
+    allowed_tools = {
+        t["name"]
+        for t in _build_mcp_tools(
+            rol,
+            etiket=etiket,
+            allow_elicitation=allow_elicitation or callable(elicitation_cb),
+        )
+    }
     if tool_name not in allowed_tools:
         return {
             "hata": _t(
@@ -2024,7 +2205,7 @@ def handle_mcp_tool_call(
         }, True
 
     eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
-    default_proje = os.environ.get("BATON_PROJE", "").strip()
+    default_proje = _normalize_proje(os.environ.get("BATON_PROJE", ""))
 
     if tool_name == "mesaj_gonder":
         alici = str(args.get("alici") or "").strip()
@@ -2058,7 +2239,10 @@ def handle_mcp_tool_call(
             target_alici = ""
         sadece_okunmamis = bool(args.get("sadece_okunmamis", True))
         okundu_isaretle = bool(args.get("okundu_isaretle", True))
-        limit = int(args.get("limit", 20))
+        try:
+            limit = _safe_int(args.get("limit"), 20)
+        except ValueError as e:
+            return {"hata": str(e)}, True
         items = mesajlari_oku(
             db_path,
             kanal=kanal,
@@ -2098,7 +2282,8 @@ def handle_mcp_tool_call(
             return {
                 "hata": _t("anahtar zorunludur.", "anahtar is required.")
             }, True
-        return pano_sil(db_path, anahtar=anahtar), False
+        proje = str(args.get("proje") or default_proje).strip()
+        return pano_sil(db_path, anahtar=anahtar, proje=proje), False
 
     if tool_name == "sorulari_listele":
         et = str(args.get("etiket") or "")
@@ -2110,7 +2295,14 @@ def handle_mcp_tool_call(
 
     if tool_name == "gorev_durumu":
         et = str(args.get("etiket") or "")
-        items = gorev_durumu_ozetle(eff_root, db_path, etiket=et)
+        sadece_aktif = bool(args.get("sadece_aktif", False))
+        try:
+            limit = _safe_int(args.get("limit"), 20)
+        except ValueError as e:
+            return {"hata": str(e)}, True
+        items = gorev_durumu_ozetle(
+            eff_root, db_path, etiket=et, sadece_aktif=sadece_aktif, limit=limit
+        )
         res = {"gorevler": items, "adet": len(items)}
         unread = _peek_peer_messages(db_path, rol, etiket, sender)
         if unread:
@@ -2137,7 +2329,10 @@ def handle_mcp_tool_call(
                 "hata": _t("etiket zorunludur.", "etiket is required.")
             }, True
         stat_only = bool(args.get("stat_only", True))
-        maks_karakter = int(args.get("maks_karakter", 12000) or 12000)
+        try:
+            maks_karakter = _safe_int(args.get("maks_karakter"), 12000)
+        except ValueError as e:
+            return {"hata": str(e)}, True
         diff_out = gorev_diff_oku(
             eff_root, et, stat_only=stat_only, maks_karakter=maks_karakter
         )
@@ -2167,7 +2362,10 @@ def handle_mcp_tool_call(
                 "hata": _t("soru zorunludur.", "soru is required.")
             }, True
         baglam = str(args.get("baglam") or "")
-        zaman_asimi = args.get("zaman_asimi")
+        try:
+            zaman_asimi = _safe_float(args.get("zaman_asimi"), None)
+        except ValueError as e:
+            return {"hata": str(e)}, True
         raw_sec = args.get("secenekler")
         secenekler = (
             [str(s).strip() for s in raw_sec if str(s).strip()]
@@ -2179,9 +2377,14 @@ def handle_mcp_tool_call(
             callable(elicitation_cb)
             and os.environ.get("BATON_CANLI_KOORDINATOR") != "1"
         ):
-            el_res = elicitation_cb(soru, baglam, secenekler)
+            el_res = elicitation_cb(
+                soru,
+                baglam,
+                secenekler,
+                zaman_asimi if zaman_asimi is not None else get_default_soru_timeout(),
+            )
             if isinstance(el_res, dict):
-                act = str(el_res.get("action") or "").lower()
+                act = str(el_res.get("action") or "decline").lower()
                 ans_txt = str(el_res.get("yanit") or "").strip()
                 if act == "accept" and ans_txt:
                     qid = f"el-{uuid.uuid4().hex[:8]}"
@@ -2202,6 +2405,11 @@ def handle_mcp_tool_call(
                                 etiket=et,
                                 yanitlayan="elicitation",
                             )
+                            with _db_conn(db_path, write=True) as conn:
+                                conn.execute(
+                                    "UPDATE mesajlar SET okundu = 1 WHERE konu IN (?, ?)",
+                                    (f"soru:{qid}", f"yanit:{qid}"),
+                                )
                     except Exception:
                         pass
                     return {
@@ -2211,6 +2419,13 @@ def handle_mcp_tool_call(
                         "yanit": ans_txt,
                         "kaynak": "elicitation",
                     }, False
+                if act == "timeout":
+                    return {
+                        "etiket": et,
+                        "durum": "zaman_asimi",
+                        "yanit": None,
+                        "kaynak": "elicitation",
+                    }, False
                 if act == "cancel":
                     return {
                         "etiket": et,
@@ -2218,12 +2433,18 @@ def handle_mcp_tool_call(
                         "yanit": None,
                         "kaynak": "elicitation",
                     }, False
+                return {
+                    "etiket": et,
+                    "durum": "reddedildi",
+                    "yanit": None,
+                    "kaynak": "elicitation",
+                }, False
         sonuc = soru_ac_ve_bekle(
             db_path,
             etiket=et,
             soru=soru,
             baglam=baglam,
-            zaman_asimi=float(zaman_asimi) if zaman_asimi is not None else None,
+            zaman_asimi=zaman_asimi,
             gonderen="gemini",
             progress_cb=progress_cb,
         )
@@ -2266,7 +2487,10 @@ def handle_mcp_tool_call(
             if isinstance(raw_dosyalar, list)
             else None
         )
-        zaman_asimi = args.get("zaman_asimi")
+        try:
+            zaman_asimi = _safe_float(args.get("zaman_asimi"), DEFAULT_CLAUDE_TIMEOUT)
+        except ValueError as e:
+            return {"hata": str(e)}, True
         sonuc = claude_danis_calistir(
             soru=soru,
             baglam=str(args.get("baglam") or ""),
@@ -2276,9 +2500,7 @@ def handle_mcp_tool_call(
             oturum_id=str(args.get("oturum_id") or ""),
             dosyalar=dosyalar,
             zaman_asimi=(
-                float(zaman_asimi)
-                if zaman_asimi is not None
-                else DEFAULT_CLAUDE_TIMEOUT
+                zaman_asimi if zaman_asimi is not None else DEFAULT_CLAUDE_TIMEOUT
             ),
             db_path=db_path,
             progress_cb=progress_cb,
@@ -2652,6 +2874,7 @@ def handle_mcp_request(
     notify_cb: Any = None,
     elicitation_cb: Any = None,
     channel: bool = False,
+    allow_elicitation: bool = False,
 ) -> dict[str, Any] | None:
     """Tek bir JSON-RPC 2.0 isteğini işler; bildirimse None döner."""
     req_id = req.get("id")
@@ -2671,8 +2894,16 @@ def handle_mcp_request(
             "resources": {},
             "prompts": {},
         }
+        instructions = _t(
+            "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
+            "Baton bridge provides local task, board, message, live Q&A, diff, and static audit access between Claude and Gemini.",
+        )
         if channel and rol in ("claude", "hepsi"):
             caps["experimental"] = {"claude/channel": {}}
+            instructions += " " + _t(
+                'Gelen canlı soru ve mesajlar <channel source="baton-bridge" ...> etiketleriyle ulaşır; sorulara soru_yanitla, mesajlara mesaj_gonder ile yanıt ver.',
+                'Incoming live questions and peer messages arrive in <channel source="baton-bridge" ...> tags; reply to questions via soru_yanitla and messages via mesaj_gonder.',
+            )
         return {
             "jsonrpc": "2.0",
             "id": req_id,
@@ -2680,10 +2911,7 @@ def handle_mcp_request(
                 "protocolVersion": proto,
                 "capabilities": caps,
                 "serverInfo": {"name": "baton-bridge", "version": "0.11.0"},
-                "instructions": _t(
-                    "Baton köprüsü Claude ve Gemini arasında yerel görev, pano, mesaj, canlı soru-cevap, diff ve statik denetim erişimi sağlar.",
-                    "Baton bridge provides local task, board, message, live Q&A, diff, and static audit access between Claude and Gemini.",
-                ),
+                "instructions": instructions,
             },
         }
 
@@ -2694,7 +2922,13 @@ def handle_mcp_request(
         return {
             "jsonrpc": "2.0",
             "id": req_id,
-            "result": {"tools": _build_mcp_tools(rol, etiket=etiket)},
+            "result": {
+                "tools": _build_mcp_tools(
+                    rol,
+                    etiket=etiket,
+                    allow_elicitation=allow_elicitation or callable(elicitation_cb),
+                )
+            },
         }
 
     if method == "tools/call":
@@ -2736,6 +2970,7 @@ def handle_mcp_request(
             state_root=state_root,
             progress_cb=progress_cb,
             elicitation_cb=elicitation_cb,
+            allow_elicitation=allow_elicitation,
         )
         result_obj: dict[str, Any] = {
             "content": [
@@ -2937,7 +3172,13 @@ def run_mcp_server(
 
     stop_channel = threading.Event()
     channel_thread: threading.Thread | None = None
-    if channel and rol in ("claude", "hepsi"):
+    channel_started = False
+
+    def _start_channel_if_needed() -> None:
+        nonlocal channel_thread, channel_started
+        if channel_started or not (channel and rol in ("claude", "hepsi")):
+            return
+        channel_started = True
         sender = (
             f"{rol}:{etiket}" if (etiket and rol in ("gemini", "claude")) else rol
         )
@@ -2979,7 +3220,9 @@ def run_mcp_server(
             if req.get("method") == "initialize":
                 params = req.get("params") if isinstance(req.get("params"), dict) else {}
                 c_caps = params.get("capabilities")
-                if isinstance(c_caps, dict) and "elicitation" in c_caps:
+                if isinstance(c_caps, dict) and isinstance(
+                    c_caps.get("elicitation"), dict
+                ):
                     client_supports_elicitation = True
 
             def _notify(msg: dict[str, Any], _mode: str = mode) -> None:
@@ -2992,6 +3235,7 @@ def run_mcp_server(
                     soru: str,
                     baglam: str,
                     secenekler: list[str],
+                    timeout_s: float = DEFAULT_SORU_TIMEOUT,
                     _mode: str = mode,
                 ) -> dict[str, Any]:
                     nonlocal elicit_counter
@@ -3012,10 +3256,34 @@ def run_mcp_server(
                     _emit_raw(
                         build_elicitation_request(el_id, msg, schema), _mode
                     )
+                    deadline = time.monotonic() + max(0.1, float(timeout_s))
+                    raw_fd: int | None = None
+                    try:
+                        raw_fd = in_stream.fileno()
+                    except Exception:
+                        raw_fd = None
                     while True:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            return {"action": "timeout", "yanit": ""}
+                        if raw_fd is not None:
+                            try:
+                                rlist, _, _ = select.select(
+                                    [raw_fd], [], [], min(0.5, remaining)
+                                )
+                                if not rlist:
+                                    continue
+                            except (OSError, ValueError):
+                                pass
                         nxt, nxt_mode = _read_mcp_message_ex(in_stream)
                         if nxt is None:
-                            return {"action": "decline", "yanit": ""}
+                            return {"action": "cancel", "yanit": ""}
+                        if (
+                            nxt.get("method") == "notifications/cancelled"
+                            and isinstance(nxt.get("params"), dict)
+                            and nxt["params"].get("requestId") == req.get("id")
+                        ):
+                            return {"action": "cancel", "yanit": ""}
                         if (
                             nxt.get("id") == el_id
                             and "method" not in nxt
@@ -3026,18 +3294,33 @@ def run_mcp_server(
 
                 elicitation_cb = _elicit
 
-            resp = handle_mcp_request(
-                req,
-                db_path=db_path,
-                rol=rol,
-                etiket=etiket,
-                state_root=state_root,
-                notify_cb=_notify,
-                elicitation_cb=elicitation_cb,
-                channel=channel,
-            )
+            try:
+                resp = handle_mcp_request(
+                    req,
+                    db_path=db_path,
+                    rol=rol,
+                    etiket=etiket,
+                    state_root=state_root,
+                    notify_cb=_notify,
+                    elicitation_cb=elicitation_cb,
+                    channel=channel,
+                    allow_elicitation=client_supports_elicitation,
+                )
+            except Exception as e:
+                req_id = req.get("id")
+                resp = (
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "error": {"code": -32603, "message": str(e)},
+                    }
+                    if req_id is not None
+                    else None
+                )
             if resp is not None:
                 _emit_raw(resp, mode)
+            if req.get("method") == "initialize":
+                _start_channel_if_needed()
     finally:
         stop_channel.set()
         if channel_thread is not None:

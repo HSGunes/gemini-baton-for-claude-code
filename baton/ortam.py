@@ -284,6 +284,10 @@ def require_task_dir(etiket: str, state_root: str | None = None) -> str:
         sys.exit(1)
 
 
+def _save_meta_unlocked(task_dir: str, meta: dict[str, Any]) -> None:
+    _atomic_write_json(task_dir, "meta.json", meta)
+
+
 def _record_bekci_pid(
     task_dir: str, fallback_meta: dict[str, Any], bekci_pid: int
 ) -> None:
@@ -292,7 +296,7 @@ def _record_bekci_pid(
         latest_meta = load_meta(task_dir) or dict(fallback_meta)
         if latest_meta.get("bekci_pid") != bekci_pid:
             latest_meta["bekci_pid"] = bekci_pid
-            save_meta(task_dir, latest_meta)
+            _save_meta_unlocked(task_dir, latest_meta)
 
 
 def _append_dogrulama_record(
@@ -339,8 +343,10 @@ def _is_izle_active(task_dir: str, etiket: str) -> bool:
 
 
 def save_meta(task_dir: str, meta: dict[str, Any]) -> None:
-    """meta.json dosyasını benzersiz geçici dosya üzerinden atomik olarak yazar."""
-    _atomic_write_json(task_dir, "meta.json", meta)
+    """meta.json dosyasını süreçler arası kilit ve geçici dosya üzerinden atomik olarak yazar."""
+    os.makedirs(task_dir, exist_ok=True)
+    with file_lock(os.path.join(task_dir, ".meta.lock")):
+        _save_meta_unlocked(task_dir, meta)
 
 
 def load_meta(task_dir: str) -> dict[str, Any] | None:

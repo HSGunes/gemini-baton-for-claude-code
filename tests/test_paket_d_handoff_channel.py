@@ -132,9 +132,12 @@ def test_baton_aktar_handoff_and_worktree_inplace(tmp_path: Any) -> None:
     new_meta = json.loads((new_dir / "meta.json").read_text(encoding="utf-8"))
     assert new_meta["devir_kaynak"] == "kota_g"
     assert new_meta["model"] == "flash"
-    # Worktree in-place devralınmış olmalı (yeni boş worktree açılmadı)
-    assert new_meta["worktree_path"] is None
+    # Worktree sahipliği ve ana depo izolasyonu yeni göreve aktarılmalı
+    assert new_meta["worktree_path"] == str(state_dir / "kota_g" / "worktree")
+    assert new_meta["worktree_repo_root"] is not None
     assert str(state_dir / "kota_g" / "worktree") in new_meta["yaz"]
+    sess_cfg = json.loads((new_dir / "oturum_ayarlari.json").read_text(encoding="utf-8"))
+    assert f"write_file({os.path.realpath(str(repo))})" not in sess_cfg["permissions"]["allow"]
     gmd = (new_dir / "GEMINI.md").read_text(encoding="utf-8")
     assert "429 quota exhausted" in gmd
     assert "Özgün hedef: parser ekle" in gmd

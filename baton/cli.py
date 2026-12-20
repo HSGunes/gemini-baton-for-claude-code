@@ -6,6 +6,7 @@ import argparse
 from datetime import datetime
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -112,12 +113,13 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         print(mesajlar.tr("err_config_invalid", err=e), file=sys.stderr)
         sys.exit(1)
 
+    force_readonly = bool(getattr(args, "_force_readonly", False))
     if raw_yaz:
         yaz_list = raw_yaz
         oku_list = raw_oku if raw_oku else list(cfg.get("oku") or [])
         komut_list = raw_komut if raw_komut else list(cfg.get("komut") or [])
         is_readonly_override = False
-    elif raw_oku:
+    elif raw_oku or force_readonly:
         # Salt-okunur çağrıda .baton.json içindeki yaz, komut ve worktree ayarlarını devralma.
         yaz_list = []
         oku_list = raw_oku
@@ -153,6 +155,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         args.sure = str(cfg["sure"])
 
     raw_idle = getattr(args, "hareketsiz_sure", None)
+    if raw_idle is not None and float(raw_idle) <= 0:
+        print(mesajlar.tr("err_invalid_idle_timeout"), file=sys.stderr)
+        sys.exit(1)
     hareketsiz_sure = (
         float(raw_idle)
         if raw_idle is not None
@@ -290,8 +295,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         print(mesajlar.tr("err_task_input_required"), file=sys.stderr)
         sys.exit(1)
 
-    # 2. Canlı görev kontrolü
-    if os.path.exists(task_dir):
+    # 2. Canlı görev kontrolü (arşivleme izin denetiminden sonraya bırakılır)
+    needs_archive = os.path.exists(task_dir)
+    if needs_archive:
         meta = ortam.load_meta(task_dir)
         if meta and meta.get("durum") == "calisiyor":
             pid = meta.get("pid")
@@ -301,7 +307,54 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                     file=sys.stderr,
                 )
                 sys.exit(3)
-        # Bitmiş veya ölü görev varsa arşivle
+
+    # 3. İzin ön kontrolü (mevcut bitmiş görevi arşivlemeden önce!)
+    handoff_wt = getattr(args, "_handoff_wt", None)
+    handoff_exclude = (
+        [str(handoff_wt["worktree_repo_root"])]
+        if isinstance(handoff_wt, dict) and handoff_wt.get("worktree_repo_root")
+        else None
+    )
+    session_settings: dict[str, Any] | None = None
+    if gecici_izin:
+        try:
+            session_settings = izinler.build_session_settings(
+                yaz_list,
+                komut_list,
+                settings_path,
+                exclude_write_dirs=handoff_exclude,
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+    else:
+        missing_permissions = izinler.check_permissions(
+            yaz_list, komut_list, settings_path
+        )
+        if missing_permissions:
+            if izin_ekle:
+                try:
+                    bak = izinler.add_permissions(
+                        missing_permissions, settings_path
+                    )
+                except ValueError as e:
+                    print(str(e), file=sys.stderr)
+                    sys.exit(1)
+                print(mesajlar.tr("permissions_added", bak=bak))
+                for r in missing_permissions:
+                    print(f"  + {r}")
+            else:
+                print(
+                    mesajlar.tr("err_missing_permissions"),
+                    file=sys.stderr,
+                )
+                for r in missing_permissions:
+                    print(f"  {r}", file=sys.stderr)
+                print(mesajlar.tr("hint_add_permissions"), file=sys.stderr)
+                sys.exit(2)
+
+    # Bitmiş veya ölü görev varsa şimdi arşivle
+    if needs_archive:
         old_meta = ortam.load_meta(task_dir)
         if old_meta and old_meta.get("durum") == "calisiyor":
             old_meta["durum"] = "kayip"
@@ -340,50 +393,28 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                     str(old_meta["worktree_repo_root"]), archived_wt
                 )
 
-    # 3. İzin ön kontrolü
-    session_settings: dict[str, Any] | None = None
-    if gecici_izin:
-        try:
-            session_settings = izinler.build_session_settings(
-                yaz_list, komut_list, settings_path
-            )
-        except ValueError as e:
-            print(str(e), file=sys.stderr)
-            sys.exit(1)
-    else:
-        missing_permissions = izinler.check_permissions(
-            yaz_list, komut_list, settings_path
-        )
-        if missing_permissions:
-            if izin_ekle:
-                try:
-                    bak = izinler.add_permissions(
-                        missing_permissions, settings_path
-                    )
-                except ValueError as e:
-                    print(str(e), file=sys.stderr)
-                    sys.exit(1)
-                print(mesajlar.tr("permissions_added", bak=bak))
-                for r in missing_permissions:
-                    print(f"  + {r}")
-            else:
-                print(
-                    mesajlar.tr("err_missing_permissions"),
-                    file=sys.stderr,
-                )
-                for r in missing_permissions:
-                    print(f"  {r}", file=sys.stderr)
-                print(mesajlar.tr("hint_add_permissions"), file=sys.stderr)
-                sys.exit(2)
-
     # 4. Dizin, isteğe bağlı worktree ve GEMINI.md hazırlığı
     os.makedirs(task_dir, exist_ok=True)
     wt_path: str | None = None
     wt_branch: str | None = None
+    wt_repo_root: str | None = None
+    handoff_checkpoints: list[dict[str, Any]] = []
     orijinal_yaz: list[str] = []
     effective_yaz_list = list(yaz_list)
     effective_oku_list = list(oku_list)
-    if worktree_opt is not None and git_repo_root and wt_branch_requested:
+    if isinstance(handoff_wt, dict) and handoff_wt.get("worktree_path"):
+        wt_path = str(handoff_wt["worktree_path"])
+        wt_branch = str(handoff_wt.get("worktree_branch") or "") or None
+        wt_repo_root = (
+            str(handoff_wt.get("worktree_repo_root") or "") or git_repo_root
+        )
+        if wt_repo_root:
+            git_repo_root = wt_repo_root
+        if handoff_wt.get("git_base_sha"):
+            git_base_sha = str(handoff_wt["git_base_sha"])
+        orijinal_yaz = list(handoff_wt.get("orijinal_yaz") or [])
+        handoff_checkpoints = list(handoff_wt.get("checkpoints") or [])
+    elif worktree_opt is not None and git_repo_root and wt_branch_requested:
         try:
             wt_path, wt_branch = worktree.create_worktree(
                 git_repo_root,
@@ -396,6 +427,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
                 mesajlar.tr("err_worktree_create", err=e), file=sys.stderr
             )
             sys.exit(1)
+        wt_repo_root = git_repo_root
+        # Mevcut bir dal check-out edildiyse taban SHA o dalın HEAD'i olmalıdır.
+        wt_head_sha = worktree.git_head_sha(wt_path)
+        if wt_head_sha:
+            git_base_sha = wt_head_sha
         orijinal_yaz = list(yaz_list)
         effective_yaz_list = worktree.remap_paths_to_worktree(
             yaz_list, git_repo_root, wt_path
@@ -414,7 +450,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             )
         except ValueError as e:
             worktree.remove_worktree(
-                git_repo_root, wt_path, branch_name=wt_branch
+                git_repo_root, wt_path, branch_name=wt_branch, etiket=etiket
             )
             shutil.rmtree(task_dir, ignore_errors=True)
             print(str(e), file=sys.stderr)
@@ -525,7 +561,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "kopru": use_kopru,
         "worktree_path": wt_path,
         "worktree_branch": wt_branch,
-        "worktree_repo_root": git_repo_root if wt_path else None,
+        "worktree_repo_root": wt_repo_root if wt_path else None,
         "git_repo_root": git_repo_root,
         "git_base_sha": git_base_sha,
         "git_dirty_before": git_dirty_before,
@@ -562,6 +598,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     devir_kaynak = getattr(args, "_devir_kaynak", None)
     if devir_kaynak:
         initial_meta["devir_kaynak"] = str(devir_kaynak)
+    if handoff_checkpoints:
+        initial_meta["checkpoints"] = handoff_checkpoints
+        last_cp = handoff_checkpoints[-1]
+        if isinstance(last_cp, dict) and last_cp.get("sha"):
+            initial_meta["aktif_checkpoint_sha"] = str(last_cp["sha"])
     ortam.save_meta(task_dir, initial_meta)
 
     # 6. Bekçi sürecini başlat
@@ -577,10 +618,15 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     ortam._record_bekci_pid(task_dir, initial_meta, bekci_proc.pid)
 
     if args.bekle:
-        code = wait_for_tasks([etiket], zaman_asimi=None)
+        wait_to = getattr(args, "_bekle_zaman_asimi", None)
+        code = wait_for_tasks([etiket], zaman_asimi=wait_to)
+        if getattr(args, "_bekle_return", False):
+            return code
         sys.exit(code)
     else:
         print(mesajlar.tr("task_started_bg", etiket=etiket))
+        if getattr(args, "_bekle_return", False):
+            return 0
         sys.exit(0)
 
 
@@ -835,6 +881,9 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
 
 def cmd_durum(args: argparse.Namespace) -> None:
     state_root = ortam.get_state_root()
+    sadece_aktif = bool(getattr(args, "aktif", False))
+    son_limit = getattr(args, "son", None)
+    tumu = bool(getattr(args, "tumu", False))
     etiketler: list[str] = []
     if args.etiket is not None:
         ortam.require_task_dir(args.etiket, state_root)
@@ -842,6 +891,8 @@ def cmd_durum(args: argparse.Namespace) -> None:
     else:
         if os.path.exists(state_root):
             for entry in sorted(os.listdir(state_root)):
+                if not tumu and baton_kopru._ARCHIVE_SUFFIX_RE.search(entry):
+                    continue
                 tdir = os.path.join(state_root, entry)
                 if os.path.isdir(tdir) and os.path.exists(
                     os.path.join(tdir, "meta.json")
@@ -849,6 +900,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
                     etiketler.append(entry)
 
     items: list[dict[str, Any]] = []
+    mtimes: dict[str, float] = {}
     kopru_db = baton_kopru.get_kopru_db_path(state_root)
     for etiket in etiketler:
         task_dir = os.path.join(state_root, etiket)
@@ -857,6 +909,12 @@ def cmd_durum(args: argparse.Namespace) -> None:
             continue
 
         durum = ortam.effective_task_status(meta)
+        if sadece_aktif and durum != "calisiyor":
+            continue
+        try:
+            mtimes[etiket] = os.path.getmtime(os.path.join(task_dir, "meta.json"))
+        except OSError:
+            mtimes[etiket] = 0.0
 
         sure = meta.get("sure_s", 0)
         tokens = (
@@ -913,6 +971,15 @@ def cmd_durum(args: argparse.Namespace) -> None:
         if bekleyen_sorular:
             item_entry["bekleyen_soru"] = bekleyen_sorular[0]
         items.append(item_entry)
+
+    if args.etiket is None and son_limit is not None and int(son_limit) > 0:
+        items.sort(
+            key=lambda it: (
+                0 if it["durum"] == "calisiyor" else 1,
+                -mtimes.get(str(it["etiket"]), 0.0),
+            )
+        )
+        items = items[: int(son_limit)]
 
     if args.json:
         if args.etiket:
@@ -1502,6 +1569,13 @@ def cmd_geri_al(args: argparse.Namespace) -> None:
                 file=sys.stderr,
             )
         sys.exit(1)
+    meta["aktif_checkpoint_sha"] = str(res.get("sha") or "")
+    meta["checkpoints"] = [
+        cp
+        for cp in (meta.get("checkpoints") or [])
+        if isinstance(cp, dict) and int(cp.get("tur", 0)) <= tur
+    ]
+    ortam.save_meta(task_dir, meta)
     if getattr(args, "json", False):
         print(json.dumps(res, indent=2, ensure_ascii=False))
         return
@@ -1515,23 +1589,60 @@ def cmd_geri_al(args: argparse.Namespace) -> None:
     )
 
 
+def _make_markdown_fence(text: str) -> str:
+    runs = [len(m.group(0)) for m in re.finditer(r"`{3,}", text or "")]
+    return "`" * (max(runs) + 1 if runs else 3)
+
+
 def cmd_incele(args: argparse.Namespace) -> None:
-    """Mevcut git diff için salt-okunur karşıt inceleme görevi başlatır."""
-    target_dir = os.path.abspath(
-        os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
-    )
-    repo_root = worktree.find_git_root(target_dir)
-    if not repo_root:
-        print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
-        sys.exit(1)
-    base_ref = str(getattr(args, "base", "") or "").strip()
-    diff_info = worktree.collect_repo_diff(repo_root, base_ref=base_ref)
-    if diff_info.get("error") == "invalid_ref":
-        print(
-            mesajlar.tr("err_review_invalid_ref", ref=base_ref),
-            file=sys.stderr,
+    """Mevcut git diff veya belirli bir baton görevinin diff'i için salt-okunur karşıt inceleme başlatır."""
+    state_root = ortam.get_state_root()
+    src_task = str(getattr(args, "gorev", "") or "").strip()
+    if src_task:
+        src_dir = ortam.require_task_dir(src_task, state_root)
+        if not os.path.exists(src_dir):
+            print(mesajlar.tr("err_task_not_found", etiket=src_task), file=sys.stderr)
+            sys.exit(1)
+        src_meta = ortam.load_meta(src_dir)
+        if not src_meta:
+            print(mesajlar.tr("err_meta_read", etiket=src_task), file=sys.stderr)
+            sys.exit(1)
+        t_diff = worktree.collect_task_diff(src_meta, src_dir, stat_only=False)
+        if t_diff.get("error") == "not_git":
+            print(mesajlar.tr("err_diff_not_git", etiket=src_task), file=sys.stderr)
+            sys.exit(1)
+        repo_root = str(
+            src_meta.get("worktree_path")
+            if src_meta.get("worktree_path")
+            and os.path.isdir(str(src_meta.get("worktree_path")))
+            else (t_diff.get("repo_root") or src_meta.get("git_repo_root") or "")
         )
-        sys.exit(1)
+        raw_d = str(t_diff.get("diff") or "")
+        cap = 18000
+        diff_info = {
+            "has_changes": bool(t_diff.get("has_changes")),
+            "stat": str(t_diff.get("stat") or ""),
+            "diff": raw_d[:cap] if len(raw_d) > cap else raw_d,
+            "untracked": list(t_diff.get("untracked") or []),
+            "kirpildi": len(raw_d) > cap,
+            "base_ref": f"task:{src_task}",
+        }
+    else:
+        target_dir = os.path.abspath(
+            os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
+        )
+        repo_root = worktree.find_git_root(target_dir)
+        if not repo_root:
+            print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
+            sys.exit(1)
+        base_ref = str(getattr(args, "base", "") or "").strip()
+        diff_info = worktree.collect_repo_diff(repo_root, base_ref=base_ref)
+        if diff_info.get("error") == "invalid_ref":
+            print(
+                mesajlar.tr("err_review_invalid_ref", ref=base_ref),
+                file=sys.stderr,
+            )
+            sys.exit(1)
     if not diff_info.get("has_changes"):
         print(
             mesajlar.tr(
@@ -1542,11 +1653,18 @@ def cmd_incele(args: argparse.Namespace) -> None:
 
     etiket = str(getattr(args, "etiket", "") or "").strip()
     if not etiket:
-        etiket = f"incele-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        base_tag = f"incele-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+        etiket = base_tag
+        idx = 2
+        while os.path.exists(os.path.join(state_root, etiket)):
+            etiket = f"{base_tag}-{idx}"
+            idx += 1
     focus = str(getattr(args, "odak", "") or "").strip()
     stat_txt = str(diff_info.get("stat") or "")
     diff_txt = str(diff_info.get("diff") or "")
     untracked = list(diff_info.get("untracked") or [])
+    stat_fence = _make_markdown_fence(stat_txt)
+    diff_fence = _make_markdown_fence(diff_txt)
     trunc_note = (
         "\n[Diff truncated; read full files directly under the repo path.]\n"
         if diff_info.get("kirpildi")
@@ -1566,8 +1684,8 @@ def cmd_incele(args: argparse.Namespace) -> None:
             "widened tolerances, skips), scope creep, and security or secret issues.\n"
             "Rank findings by severity (HIGH/MEDIUM/LOW) with `file:line` evidence and separate "
             "unverified assumptions.\n\n"
-            f"### diff --stat\n```\n{stat_txt}\n```{untracked_block}\n\n"
-            f"### diff\n```diff\n{diff_txt}\n```{trunc_note}"
+            f"### diff --stat\n{stat_fence}\n{stat_txt}\n{stat_fence}{untracked_block}\n\n"
+            f"### diff\n{diff_fence}diff\n{diff_txt}\n{diff_fence}{trunc_note}"
         )
     else:
         focus_line = f"\nOdak alanı: {focus}\n" if focus else ""
@@ -1578,10 +1696,12 @@ def cmd_incele(args: argparse.Namespace) -> None:
             "kapsam kayması ve güvenlik/gizli anahtar risklerini ara.\n"
             "Bulguları önem sırasına (YÜKSEK/ORTA/DÜŞÜK) göre `dosya:satır` kanıtıyla raporla ve "
             "doğrulanmamış varsayımları ayrı belirt.\n\n"
-            f"### diff --stat\n```\n{stat_txt}\n```{untracked_block}\n\n"
-            f"### diff\n```diff\n{diff_txt}\n```{trunc_note}"
+            f"### diff --stat\n{stat_fence}\n{stat_txt}\n{stat_fence}{untracked_block}\n\n"
+            f"### diff\n{diff_fence}diff\n{diff_txt}\n{diff_fence}{trunc_note}"
         )
 
+    show_report = bool(getattr(args, "rapor", False))
+    want_wait = bool(getattr(args, "bekle", False)) or show_report
     ns = argparse.Namespace(
         etiket=etiket,
         gorev_dosyalari=None,
@@ -1604,9 +1724,15 @@ def cmd_incele(args: argparse.Namespace) -> None:
         sonra=[],
         hareketsiz_sure=None,
         maks_token=getattr(args, "maks_token", None),
-        bekle=bool(getattr(args, "bekle", False)),
+        bekle=want_wait,
+        _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
+        _bekle_return=show_report,
     )
-    cmd_baslat(ns)
+    code = cmd_baslat(ns)
+    if show_report:
+        if code == 0:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+        sys.exit(int(code or 0))
 
 
 def cmd_denetle(args: argparse.Namespace) -> None:
@@ -1673,8 +1799,9 @@ def cmd_uygula(args: argparse.Namespace) -> None:
             print(msg, file=sys.stderr)
         sys.exit(1)
 
-    if not onizle and not res.get("no_changes"):
-        meta["worktree_uygulandi"] = True
+    if not onizle and (not res.get("no_changes") or res.get("cleaned")):
+        if not res.get("no_changes"):
+            meta["worktree_uygulandi"] = True
         if res.get("cleaned"):
             meta["worktree_path"] = None
         ortam.save_meta(task_dir, meta)
@@ -1899,7 +2026,7 @@ def cmd_iptal(args: argparse.Namespace) -> None:
 
 
 def cmd_temizle(args: argparse.Namespace) -> None:
-    gun = args.gun
+    gun = max(0, int(args.gun))
     state_root = ortam.get_state_root()
     if not os.path.exists(state_root):
         print(mesajlar.tr("no_tasks_to_clean"))
@@ -1921,12 +2048,34 @@ def cmd_temizle(args: argparse.Namespace) -> None:
         try:
             mtime = os.path.getmtime(tdir)
             if mtime < cutoff:
-                if meta.get("worktree_path") and meta.get("worktree_repo_root"):
+                devredilen = str(meta.get("worktree_devredildi") or "").strip()
+                wt_transferred_alive = bool(
+                    devredilen
+                    and os.path.isdir(os.path.join(state_root, devredilen))
+                )
+                if (
+                    meta.get("worktree_path")
+                    and meta.get("worktree_repo_root")
+                    and not wt_transferred_alive
+                ):
                     worktree.remove_worktree(
                         str(meta["worktree_repo_root"]),
                         str(meta["worktree_path"]),
+                        branch_name=str(meta.get("worktree_branch") or ""),
+                        etiket=str(meta.get("etiket") or entry),
                     )
-                shutil.rmtree(tdir)
+                if wt_transferred_alive:
+                    # Devredilen worktree alt dizini yeni görev tarafından kullanılıyor olabilir; yalnız üst dosyaları sil.
+                    for item in os.listdir(tdir):
+                        if item == "worktree":
+                            continue
+                        p_item = os.path.join(tdir, item)
+                        if os.path.isdir(p_item) and not os.path.islink(p_item):
+                            shutil.rmtree(p_item)
+                        else:
+                            os.unlink(p_item)
+                else:
+                    shutil.rmtree(tdir)
                 print(mesajlar.tr("task_deleted", entry=entry))
                 cleaned += 1
         except Exception:
@@ -2189,11 +2338,22 @@ def cmd_mesaj(args: argparse.Namespace) -> None:
             )
 
 
+def _normalize_cli_proje(raw_proje: str) -> str:
+    val = (raw_proje or "").strip()
+    if not val:
+        return ""
+    norm = baton_kopru._normalize_proje(val)
+    if norm and os.path.exists(norm):
+        return worktree.find_git_root(norm) or norm
+    return norm
+
+
 def cmd_pano(args: argparse.Namespace) -> None:
     """Ortak koordinasyon panosu (yaz / oku / sil)."""
     state_root = ortam.get_state_root()
     db_path = baton_kopru.get_kopru_db_path(state_root)
     sub = args.pano_command
+    proje_norm = _normalize_cli_proje(getattr(args, "proje", "") or "")
     if sub in ("yaz", "set"):
         try:
             res = baton_kopru.pano_yaz(
@@ -2201,7 +2361,7 @@ def cmd_pano(args: argparse.Namespace) -> None:
                 anahtar=args.anahtar,
                 deger=args.deger,
                 yazar=getattr(args, "yazar", "") or "claude",
-                proje=getattr(args, "proje", "") or "",
+                proje=proje_norm,
             )
         except ValueError as e:
             print(str(e), file=sys.stderr)
@@ -2211,7 +2371,7 @@ def cmd_pano(args: argparse.Namespace) -> None:
         items = baton_kopru.pano_oku(
             db_path,
             anahtar=getattr(args, "anahtar", "") or "",
-            proje=getattr(args, "proje", "") or "",
+            proje=proje_norm,
         )
         if getattr(args, "json", False):
             print(json.dumps(items, indent=2, ensure_ascii=False))
@@ -2230,7 +2390,9 @@ def cmd_pano(args: argparse.Namespace) -> None:
             )
     elif sub in ("sil", "del", "rm", "delete"):
         try:
-            res = baton_kopru.pano_sil(db_path, anahtar=args.anahtar)
+            res = baton_kopru.pano_sil(
+                db_path, anahtar=args.anahtar, proje=proje_norm
+            )
         except ValueError as e:
             print(str(e), file=sys.stderr)
             sys.exit(1)
@@ -2248,6 +2410,10 @@ def cmd_claude(args: argparse.Namespace) -> None:
     """Ters yön: başsız salt-okunur Claude danışmanlığı (Gemini -> Claude)."""
     state_root = ortam.get_state_root()
     db_path = baton_kopru.get_kopru_db_path(state_root)
+    raw_to = getattr(args, "zaman_asimi", None)
+    eff_to = (
+        float(raw_to) if raw_to is not None else baton_kopru.DEFAULT_CLAUDE_TIMEOUT
+    )
     sonuc = baton_kopru.claude_danis_calistir(
         soru=args.mesaj,
         baglam=getattr(args, "baglam", "") or "",
@@ -2255,10 +2421,7 @@ def cmd_claude(args: argparse.Namespace) -> None:
         model=getattr(args, "model", "") or "",
         effort=getattr(args, "effort", "") or "",
         oturum_id=getattr(args, "oturum_id", "") or "",
-        zaman_asimi=float(
-            getattr(args, "zaman_asimi", None)
-            or baton_kopru.DEFAULT_CLAUDE_TIMEOUT
-        ),
+        zaman_asimi=eff_to,
         db_path=db_path,
     )
     if getattr(args, "json", False):
@@ -2275,7 +2438,8 @@ def _extract_task_section_from_gemini_md(task_dir: str) -> str:
     if not os.path.isfile(gmd_path):
         return ""
     try:
-        txt = open(gmd_path, "r", encoding="utf-8").read()
+        with open(gmd_path, "r", encoding="utf-8") as f:
+            txt = f.read()
     except OSError:
         return ""
     for marker in ("\n## Görev\n", "\n## Task\n", "## Görev\n", "## Task\n"):
@@ -2328,7 +2492,8 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     rapor_path = os.path.join(src_dir, "rapor.json")
     if os.path.isfile(rapor_path):
         try:
-            loaded = json.load(open(rapor_path, "r", encoding="utf-8"))
+            with open(rapor_path, "r", encoding="utf-8") as rf:
+                loaded = json.load(rf)
             if isinstance(loaded, dict):
                 src_rapor = loaded
         except Exception:
@@ -2342,6 +2507,19 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     if not written and isinstance(src_rapor.get("degisen_dosyalar"), list):
         written = [str(x) for x in src_rapor["degisen_dosyalar"]]
     open_issues = [str(x) for x in (src_rapor.get("acik_konular") or [])]
+    prior_summary = str(src_rapor.get("ozet") or "").strip()
+    prior_tests = [str(x) for x in (src_rapor.get("calistirilan_testler") or [])]
+    prior_design = str(src_rapor.get("tasarim_notlari") or "").strip()
+    followups_tail = ""
+    takip_path = os.path.join(src_dir, "takip_gecmisi.md")
+    if os.path.isfile(takip_path):
+        try:
+            with open(takip_path, "r", encoding="utf-8") as tf:
+                t_lines = tf.read().splitlines()
+            if t_lines:
+                followups_tail = "\n".join(t_lines[-25:]).strip()
+        except OSError:
+            pass
     diff_stat = ""
     if src_meta.get("worktree_path") or src_meta.get("git_repo_root"):
         d_info = worktree.collect_task_diff(src_meta, src_dir, stat_only=True)
@@ -2363,14 +2541,26 @@ def cmd_aktar(args: argparse.Namespace) -> None:
             + ")."
         )
     ]
+    if prior_summary:
+        lbl = "Previous summary" if is_en else "Önceki özet"
+        parts.append(f"{lbl}:\n{prior_summary[:600]}")
     if written:
         lbl = "Changed / written files" if is_en else "Değişen / yazılan dosyalar"
         parts.append(f"{lbl}:\n" + "\n".join(f"- {f}" for f in written[:30]))
     if diff_stat:
         parts.append(f"diff --stat:\n```\n{diff_stat}\n```")
+    if prior_tests:
+        lbl = "Executed tests" if is_en else "Çalıştırılan testler"
+        parts.append(f"{lbl}:\n" + "\n".join(f"- {t}" for t in prior_tests[:15]))
+    if prior_design:
+        lbl = "Design notes" if is_en else "Tasarım notları"
+        parts.append(f"{lbl}:\n{prior_design[:400]}")
     if open_issues:
         lbl = "Open issues" if is_en else "Açık konular"
         parts.append(f"{lbl}:\n" + "\n".join(f"- {a}" for a in open_issues[:20]))
+    if followups_tail:
+        lbl = "Recent follow-ups" if is_en else "Son takip mesajları"
+        parts.append(f"{lbl}:\n{followups_tail}")
     if extra_note:
         lbl = "Additional instruction" if is_en else "Ek not"
         parts.append(f"{lbl}:\n{extra_note}")
@@ -2381,9 +2571,29 @@ def cmd_aktar(args: argparse.Namespace) -> None:
 
     src_wt = str(src_meta.get("worktree_path") or "")
     has_live_wt = bool(src_wt and os.path.isdir(src_wt))
-    yaz_list = list(src_meta.get("yaz") or [])
-    oku_list = list(src_meta.get("oku") or [])
+    handoff_wt: dict[str, Any] | None = None
+    if has_live_wt:
+        yaz_list = list(src_meta.get("yaz") or [])
+        oku_list = list(src_meta.get("oku") or [])
+        handoff_wt = {
+            "worktree_path": src_wt,
+            "worktree_branch": src_meta.get("worktree_branch"),
+            "worktree_repo_root": src_meta.get("worktree_repo_root")
+            or src_meta.get("git_repo_root"),
+            "orijinal_yaz": list(src_meta.get("orijinal_yaz") or []),
+            "git_base_sha": src_meta.get("git_base_sha"),
+            "checkpoints": list(src_meta.get("checkpoints") or []),
+        }
+        src_meta["worktree_devredildi"] = new_tag
+        ortam.save_meta(src_dir, src_meta)
+    elif src_meta.get("worktree_repo_root"):
+        yaz_list = list(src_meta.get("orijinal_yaz") or [])
+        oku_list = list(src_meta.get("oku") or [])
+    else:
+        yaz_list = list(src_meta.get("yaz") or [])
+        oku_list = list(src_meta.get("oku") or [])
     gecici_izin = bool(src_meta.get("gecici_izin") or has_live_wt)
+    force_readonly = not yaz_list and not oku_list
 
     ns = argparse.Namespace(
         etiket=new_tag,
@@ -2413,6 +2623,8 @@ def cmd_aktar(args: argparse.Namespace) -> None:
         ),
         bekle=bool(getattr(args, "bekle", False)),
         _devir_kaynak=etiket,
+        _handoff_wt=handoff_wt,
+        _force_readonly=force_readonly,
     )
     cmd_baslat(ns)
 
@@ -2604,6 +2816,28 @@ def main() -> None:
     )
     p_durum.add_argument("etiket", nargs="?", help=mesajlar.tr("help_arg_etiket"))
     p_durum.add_argument(
+        "--aktif",
+        "--active",
+        dest="aktif",
+        action="store_true",
+        help=mesajlar.tr("help_arg_durum_aktif"),
+    )
+    p_durum.add_argument(
+        "--son",
+        "--limit",
+        dest="son",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_durum_son"),
+    )
+    p_durum.add_argument(
+        "--tumu",
+        "--all",
+        dest="tumu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_durum_tumu"),
+    )
+    p_durum.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
@@ -2751,6 +2985,13 @@ def main() -> None:
         "--base", default="", help=mesajlar.tr("help_arg_review_base")
     )
     p_incele.add_argument(
+        "--gorev",
+        "--task",
+        dest="gorev",
+        default="",
+        help=mesajlar.tr("help_arg_review_task"),
+    )
+    p_incele.add_argument(
         "--etiket",
         "--tag",
         dest="etiket",
@@ -2779,6 +3020,21 @@ def main() -> None:
         type=int,
         default=None,
         help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_incele.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_incele.add_argument(
+        "--rapor",
+        "--show-report",
+        dest="rapor",
+        action="store_true",
+        help=mesajlar.tr("help_arg_review_report"),
     )
     p_incele.add_argument(
         "--kopru-yok",
@@ -3063,6 +3319,13 @@ def main() -> None:
         description=mesajlar.tr("help_cmd_pano_sil"),
     )
     p_pano_sil.add_argument("anahtar")
+    p_pano_sil.add_argument(
+        "--proje",
+        "--project",
+        dest="proje",
+        default="",
+        help=mesajlar.tr("help_arg_pano_proje"),
+    )
 
     # 15. claude (ters yön salt-okunur danışmanlık)
     p_claude = subparsers.add_parser(

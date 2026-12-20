@@ -60,14 +60,28 @@ def normalize_project_config(
         cfg["sure"] = sure.strip()
 
     idle_raw = raw.get("hareketsiz_sure", raw.get("idle_timeout"))
-    if isinstance(idle_raw, (int, float)) and not isinstance(idle_raw, bool):
-        if float(idle_raw) > 0:
-            cfg["hareketsiz_sure"] = float(idle_raw)
+    if idle_raw is not None:
+        if (
+            isinstance(idle_raw, bool)
+            or not isinstance(idle_raw, (int, float))
+            or float(idle_raw) <= 0
+        ):
+            raise ValueError(
+                f"invalid hareketsiz_sure '{idle_raw}' (must be a positive number)"
+            )
+        cfg["hareketsiz_sure"] = float(idle_raw)
 
     maks_token_raw = raw.get("maks_token", raw.get("max_tokens"))
-    if isinstance(maks_token_raw, int) and not isinstance(maks_token_raw, bool):
-        if maks_token_raw > 0:
-            cfg["maks_token"] = int(maks_token_raw)
+    if maks_token_raw is not None:
+        if (
+            isinstance(maks_token_raw, bool)
+            or not isinstance(maks_token_raw, int)
+            or maks_token_raw <= 0
+        ):
+            raise ValueError(
+                f"invalid maks_token '{maks_token_raw}' (must be a positive integer)"
+            )
+        cfg["maks_token"] = int(maks_token_raw)
 
     wt = raw.get("worktree")
     if isinstance(wt, bool):

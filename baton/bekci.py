@@ -203,10 +203,20 @@ def run_bekci(etiket: str) -> None:
     ]
 
     model_id = katalog.resolve_model(meta.get("model"))
+    effort_val = str(meta.get("effort") or "").strip()
+    m_tier = katalog.GEMINI_MODEL_RE.fullmatch(model_id)
+    if m_tier and effort_val:
+        if m_tier.group(3) != effort_val:
+            cand_id = katalog.resolve_model(f"{m_tier.group(2)}-{effort_val}")
+            m_cand = katalog.GEMINI_MODEL_RE.fullmatch(cand_id)
+            if m_cand and m_cand.group(3) == effort_val:
+                model_id = cand_id
+        # Seviye soneki taşıyan Gemini modellerinde ayrı --effort çakışır; aktarma.
+        effort_val = ""
     cmd.extend(["--model", model_id])
 
-    if meta.get("effort"):
-        cmd.extend(["--effort", str(meta["effort"])])
+    if effort_val:
+        cmd.extend(["--effort", effort_val])
 
     # --add-dir listesi
     add_dirs: list[str] = []
@@ -427,16 +437,49 @@ def run_bekci(etiket: str) -> None:
         if token_limit <= 0 or token_exceeded[0]:
             return False
         tt = meta.get("token_toplami") or {}
-        cur_total = int(tt.get("total_tokens", 0) or 0)
-        if cur_total <= 0:
-            cur_total = int(tt.get("input_tokens", 0) or 0) + int(
-                tt.get("output_tokens", 0) or 0
-            )
+        tot_field = int(tt.get("total_tokens", 0) or 0)
+        io_sum = int(tt.get("input_tokens", 0) or 0) + int(
+            tt.get("output_tokens", 0) or 0
+        )
+        cur_total = max(tot_field, io_sum)
         if cur_total > token_limit:
             token_exceeded[0] = True
             token_used_at_stop[0] = cur_total
             return True
         return False
+
+    token_keys = (
+        "input_tokens",
+        "output_tokens",
+        "thinking_tokens",
+        "cache_read_tokens",
+        "total_tokens",
+    )
+    prev_round_tokens: dict[str, int] = {
+        k: (
+            int((meta.get("token_toplami") or {}).get(k, 0) or 0)
+            if int(meta.get("tur", 1)) > 1
+            else 0
+        )
+        for k in token_keys
+    }
+    step_usage_by_idx: dict[int, dict[str, int]] = {}
+    round_usage_max: dict[str, int] = {k: 0 for k in token_keys}
+
+    def _apply_round_tokens() -> bool:
+        changed = False
+        tt = meta.setdefault("token_toplami", {})
+        for k in token_keys:
+            step_sum = sum(u.get(k, 0) for u in step_usage_by_idx.values())
+            round_val = max(step_sum, round_usage_max[k])
+            new_val = prev_round_tokens[k] + round_val
+            if new_val != int(tt.get(k, 0) or 0) or (
+                k in ("input_tokens", "output_tokens", "total_tokens")
+                and k not in tt
+            ):
+                tt[k] = new_val
+                changed = True
+        return changed
 
     yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
     calistirilan_komutlar: list[str] = list(
@@ -483,23 +526,32 @@ def run_bekci(etiket: str) -> None:
             usage = su.get("usage")
 
             with meta_lock:
+                meta_dirty = False
                 if cid and not meta.get("conversation_id"):
                     meta["conversation_id"] = cid
+                    meta_dirty = True
 
+                prev_son_adim = meta.get("son_adim")
                 if tool_name:
                     if rapor.is_write_tool(tool_name):
                         p = rapor.extract_file_path(params)
                         if p and p not in yazilan_dosyalar:
                             yazilan_dosyalar.append(p)
                             meta["yazilan_dosyalar"] = yazilan_dosyalar
+                            meta_dirty = True
                         detail = os.path.basename(p) if p else ""
                         meta["son_adim"] = f"{tool_name} {detail}".strip()
                     elif rapor.is_command_tool(tool_name):
                         cmd_str = rapor.extract_command(params)
-                        if cmd_str and cmd_str not in calistirilan_komutlar:
-                            calistirilan_komutlar.append(cmd_str)
-                            meta["calistirilan_komutlar"] = calistirilan_komutlar
-                        detail = cmd_str.split()[0] if cmd_str else ""
+                        if cmd_str:
+                            short_cmd = cmd_str.splitlines()[0].strip()[:160]
+                            if short_cmd and short_cmd not in calistirilan_komutlar:
+                                calistirilan_komutlar.append(short_cmd)
+                                meta["calistirilan_komutlar"] = calistirilan_komutlar
+                                meta_dirty = True
+                            detail = short_cmd.split()[0] if short_cmd else ""
+                        else:
+                            detail = ""
                         meta["son_adim"] = f"{tool_name} {detail}".strip()
                     elif "mcp" in tool_name.lower():
                         mcp_tool = (
@@ -521,16 +573,25 @@ def run_bekci(etiket: str) -> None:
                 else:
                     meta["son_adim"] = f"adım {step_index}"
 
-                if isinstance(usage, dict):
-                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
-                        if k in usage and usage[k] is not None:
-                            meta["token_toplami"][k] = max(
-                                meta["token_toplami"].get(k, 0), int(usage[k])
-                            )
+                if meta.get("son_adim") != prev_son_adim:
+                    meta_dirty = True
 
-                ortam.save_meta(task_dir, meta)
-                hit_budget = _check_token_budget()
+                usage_updated = False
+                if isinstance(usage, dict):
+                    s_idx = int(step_index) if isinstance(step_index, int) else 0
+                    slot = step_usage_by_idx.setdefault(s_idx, {})
+                    for k in token_keys:
+                        if k in usage and usage[k] is not None:
+                            slot[k] = max(slot.get(k, 0), int(usage[k]))
+                            usage_updated = True
+                    if _apply_round_tokens():
+                        meta_dirty = True
+
+                if meta_dirty:
+                    ortam.save_meta(task_dir, meta)
+                hit_budget = _check_token_budget() if usage_updated else False
             if hit_budget:
+                stop_watchdog.set()
                 _terminate_agy_group()
                 break
 
@@ -556,14 +617,18 @@ def run_bekci(etiket: str) -> None:
                         if act not in reddedilen_eylemler:
                             reddedilen_eylemler.append(act)
                     meta["reddedilen_eylemler"] = reddedilen_eylemler
+                usage_updated = False
                 if isinstance(usage, dict):
-                    for k in ["input_tokens", "output_tokens", "total_tokens"]:
+                    for k in token_keys:
                         if k in usage and usage[k] is not None:
-                            meta["token_toplami"][k] = max(
-                                meta["token_toplami"].get(k, 0), int(usage[k])
+                            round_usage_max[k] = max(
+                                round_usage_max[k], int(usage[k])
                             )
-                hit_budget = _check_token_budget()
+                            usage_updated = True
+                    _apply_round_tokens()
+                hit_budget = _check_token_budget() if usage_updated else False
             if hit_budget:
+                stop_watchdog.set()
                 _terminate_agy_group()
                 break
 
@@ -586,123 +651,138 @@ def run_bekci(etiket: str) -> None:
 
     # İptal kontrolü (dışarıdan iptal edilmiş veya SIGTERM alınmış olabilir)
     latest_meta = ortam.load_meta(task_dir)
-    if sigterm_received[0] or (latest_meta and latest_meta.get("durum") == "iptal"):
-        meta["durum"] = "iptal"
-    elif idle_timed_out[0]:
-        meta["durum"] = "hata"
-        meta["hata"] = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
-    elif token_exceeded[0]:
-        meta["durum"] = "hata"
-        meta["hata"] = mesajlar.tr(
-            "err_token_budget",
-            used=token_used_at_stop[0],
-            limit=token_limit,
-        )
-    else:
-        if result_status == "SUCCESS" and final_response.strip():
-            meta["durum"] = "bitti"
-        else:
+    with meta_lock:
+        if sigterm_received[0] or (latest_meta and latest_meta.get("durum") == "iptal"):
+            meta["durum"] = "iptal"
+        elif token_exceeded[0]:
             meta["durum"] = "hata"
-            if result_error:
-                try:
-                    needs_nl = (
-                        os.path.isfile(hata_path)
-                        and os.path.getsize(hata_path) > 0
-                    )
-                    if needs_nl:
-                        with open(hata_path, "rb") as hf_check:
-                            hf_check.seek(-1, os.SEEK_END)
-                            needs_nl = hf_check.read(1) != b"\n"
-                    with open(hata_path, "a", encoding="utf-8") as hf:
-                        if needs_nl:
-                            hf.write("\n")
-                        hf.write(result_error + "\n")
-                except OSError:
-                    pass
-            first_err_line = next(
-                (ln.strip() for ln in result_error.splitlines() if ln.strip()),
-                "",
+            meta["hata"] = mesajlar.tr(
+                "err_token_budget",
+                used=token_used_at_stop[0],
+                limit=token_limit,
             )
-            last_err = rapor.get_last_error_from_log(hata_path)
-            if result_status and result_status != "SUCCESS":
-                if first_err_line:
-                    meta["hata"] = f"{result_status}: {first_err_line}"
-                else:
-                    meta["hata"] = str(result_status)
-            elif first_err_line:
-                meta["hata"] = first_err_line
-            elif last_err:
-                meta["hata"] = last_err
-            elif agy_proc.returncode not in (0, None):
-                meta["hata"] = f"agy çıkış kodu: {agy_proc.returncode}"
-            elif not final_response.strip():
-                meta["hata"] = "Boş yanıt döndü"
+        elif idle_timed_out[0]:
+            meta["durum"] = "hata"
+            meta["hata"] = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
+        else:
+            if result_status == "SUCCESS" and final_response.strip():
+                meta["durum"] = "bitti"
             else:
-                meta["hata"] = "Bilinmeyen hata"
+                meta["durum"] = "hata"
+                if result_error:
+                    try:
+                        needs_nl = (
+                            os.path.isfile(hata_path)
+                            and os.path.getsize(hata_path) > 0
+                        )
+                        if needs_nl:
+                            with open(hata_path, "rb") as hf_check:
+                                hf_check.seek(-1, os.SEEK_END)
+                                needs_nl = hf_check.read(1) != b"\n"
+                        with open(hata_path, "a", encoding="utf-8") as hf:
+                            if needs_nl:
+                                hf.write("\n")
+                            hf.write(result_error + "\n")
+                    except OSError:
+                        pass
+                first_err_line = next(
+                    (ln.strip() for ln in result_error.splitlines() if ln.strip()),
+                    "",
+                )
+                last_err = rapor.get_last_error_from_log(hata_path)
+                if result_status and result_status != "SUCCESS":
+                    if first_err_line:
+                        meta["hata"] = f"{result_status}: {first_err_line}"
+                    else:
+                        meta["hata"] = str(result_status)
+                elif first_err_line:
+                    meta["hata"] = first_err_line
+                elif last_err:
+                    meta["hata"] = last_err
+                elif agy_proc.returncode not in (0, None):
+                    meta["hata"] = f"agy çıkış kodu: {agy_proc.returncode}"
+                elif not final_response.strip():
+                    meta["hata"] = "Boş yanıt döndü"
+                else:
+                    meta["hata"] = "Bilinmeyen hata"
 
-    elapsed = round(time.time() - start_time, 2)
-    tur = meta.get("tur", 1)
-    if tur > 1:
-        meta["sure_s"] = elapsed
-    else:
-        meta["sure_s"] = (
-            float(result_duration) if result_duration is not None else elapsed
+        elapsed = round(time.time() - start_time, 2)
+        tur = meta.get("tur", 1)
+        if tur > 1:
+            meta["sure_s"] = elapsed
+        else:
+            meta["sure_s"] = (
+                float(result_duration) if result_duration is not None else elapsed
+            )
+
+        prev_total = sum(
+            float(t.get("sure_s", 0.0)) for t in meta.get("turler", [])
         )
+        meta["toplam_sure_s"] = round(prev_total + meta["sure_s"], 2)
 
-    prev_total = sum(
-        float(t.get("sure_s", 0.0)) for t in meta.get("turler", [])
-    )
-    meta["toplam_sure_s"] = round(prev_total + meta["sure_s"], 2)
-
-    fd_y, tmp_y = tempfile.mkstemp(
-        prefix=f"yanit.md.{os.getpid()}.", suffix=".tmp", dir=task_dir
-    )
-    try:
-        with os.fdopen(fd_y, "w", encoding="utf-8") as yf:
-            yf.write(final_response)
-            yf.flush()
-            os.fsync(yf.fileno())
-        os.replace(tmp_y, yanit_path)
-    except Exception:
-        if os.path.exists(tmp_y):
+        preserve_prior_output = (
+            tur > 1
+            and token_exceeded[0]
+            and not final_response.strip()
+            and os.path.isfile(yanit_path)
+            and os.path.getsize(yanit_path) > 0
+            and os.path.isfile(rapor_path)
+        )
+        if not preserve_prior_output:
+            fd_y, tmp_y = tempfile.mkstemp(
+                prefix=f"yanit.md.{os.getpid()}.", suffix=".tmp", dir=task_dir
+            )
             try:
-                os.unlink(tmp_y)
-            except OSError:
+                with os.fdopen(fd_y, "w", encoding="utf-8") as yf:
+                    yf.write(final_response)
+                    yf.flush()
+                    os.fsync(yf.fileno())
+                os.replace(tmp_y, yanit_path)
+            except Exception:
+                if os.path.exists(tmp_y):
+                    try:
+                        os.unlink(tmp_y)
+                    except OSError:
+                        pass
+                raise
+
+            parsed_rapor = rapor.extract_rapor(
+                final_response,
+                yazilan_dosyalar,
+                calistirilan_komutlar,
+                structured_output=structured_output,
+                reconcile_observed=True,
+            )
+            if reddedilen_eylemler:
+                parsed_rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
+            if token_exceeded[0] or (
+                meta["durum"] == "hata" and parsed_rapor.get("basarili") is None
+            ):
+                parsed_rapor["basarili"] = False
+
+            ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
+
+        wt_cp_path = str(meta.get("worktree_path") or "")
+        if wt_cp_path and os.path.isdir(wt_cp_path) and meta["durum"] != "iptal":
+            try:
+                existing_cps = meta.get("checkpoints") or []
+                active_cp = str(meta.get("aktif_checkpoint_sha") or "").strip()
+                if active_cp:
+                    parent_sha = active_cp
+                elif existing_cps and isinstance(existing_cps[-1], dict):
+                    parent_sha = str(existing_cps[-1].get("sha") or "")
+                else:
+                    parent_sha = str(meta.get("git_base_sha") or "HEAD")
+                cp = worktree.create_round_checkpoint(
+                    wt_cp_path, etiket, int(meta.get("tur", 1)), parent_sha
+                )
+                if cp is not None:
+                    meta.setdefault("checkpoints", []).append(cp)
+                    meta["aktif_checkpoint_sha"] = cp["sha"]
+            except Exception:
                 pass
-        raise
 
-    parsed_rapor = rapor.extract_rapor(
-        final_response,
-        yazilan_dosyalar,
-        calistirilan_komutlar,
-        structured_output=structured_output,
-        reconcile_observed=True,
-    )
-    if reddedilen_eylemler:
-        parsed_rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
-    if meta["durum"] == "hata" and parsed_rapor.get("basarili") is None:
-        parsed_rapor["basarili"] = False
-
-    ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
-
-    wt_cp_path = str(meta.get("worktree_path") or "")
-    if wt_cp_path and os.path.isdir(wt_cp_path) and not sigterm_received[0]:
-        try:
-            existing_cps = meta.get("checkpoints") or []
-            parent_sha = (
-                str(existing_cps[-1].get("sha") or "")
-                if existing_cps and isinstance(existing_cps[-1], dict)
-                else str(meta.get("git_base_sha") or "HEAD")
-            )
-            cp = worktree.create_round_checkpoint(
-                wt_cp_path, etiket, int(meta.get("tur", 1)), parent_sha
-            )
-            if cp is not None:
-                meta.setdefault("checkpoints", []).append(cp)
-        except Exception:
-            pass
-
-    ortam.save_meta(task_dir, meta)
+        ortam.save_meta(task_dir, meta)
     baton_kopru.sorulari_iptal_et(
         baton_kopru.get_kopru_db_path(state_root), etiket
     )

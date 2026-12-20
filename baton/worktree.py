@@ -77,7 +77,9 @@ def git_head_sha(repo_root: str) -> str | None:
 def git_dirty_files(repo_root: str) -> list[str]:
     """Return sorted repo-relative paths of currently modified or untracked files."""
     try:
-        proc = _run_git(repo_root, ["status", "--porcelain", "-z"], timeout=10.0)
+        proc = _run_git(
+            repo_root, ["status", "--porcelain", "-z", "-uall"], timeout=10.0
+        )
     except Exception:
         return []
     if proc.returncode != 0:
@@ -136,6 +138,14 @@ def _local_branch_exists(repo_root: str, branch_name: str) -> bool:
         return False
 
 
+def _sanitize_ref_segment(etiket: str) -> str:
+    clean = re.sub(r"\.{2,}", "_", (etiket or "").strip())
+    clean = re.sub(r"[^A-Za-z0-9._-]", "_", clean).strip(".")
+    if clean.endswith(".lock"):
+        clean = clean[:-5] + "_lock"
+    return clean or "task"
+
+
 def make_worktree_branch_name(
     repo_root: str, etiket: str, requested: str | None
 ) -> str:
@@ -146,10 +156,13 @@ def make_worktree_branch_name(
             raise ValueError(cleaned)
         return cleaned
     ts = datetime.now().strftime("%Y%m%d-%H%M%S")
-    base = f"baton/{etiket}-{ts}"
+    safe_tag = _sanitize_ref_segment(etiket)
+    base = f"baton/{safe_tag}-{ts}"
     candidate = base
     i = 1
-    while _local_branch_exists(repo_root, candidate):
+    while _local_branch_exists(repo_root, candidate) or not _is_valid_branch_name(
+        candidate
+    ):
         candidate = f"{base}-{i}"
         i += 1
     return candidate
@@ -191,21 +204,27 @@ def repair_worktree(repo_root: str, new_worktree_dir: str) -> None:
 def _cleanup_checkpoint_refs(repo_root: str, etiket: str) -> None:
     if not etiket:
         return
-    prefix = f"refs/baton/checkpoints/{etiket}/"
-    try:
-        proc = _run_git(
-            repo_root,
-            ["for-each-ref", "--format=%(refname)", prefix],
-            timeout=5.0,
-        )
-        if proc.returncode != 0:
-            return
-        for ref in proc.stdout.splitlines():
-            clean_ref = ref.strip()
-            if clean_ref.startswith(prefix):
-                _run_git(repo_root, ["update-ref", "-d", clean_ref], timeout=5.0)
-    except Exception:
-        pass
+    prefixes = [f"refs/baton/checkpoints/{_sanitize_ref_segment(etiket)}/"]
+    raw_prefix = f"refs/baton/checkpoints/{etiket}/"
+    if raw_prefix not in prefixes:
+        prefixes.append(raw_prefix)
+    for prefix in prefixes:
+        try:
+            proc = _run_git(
+                repo_root,
+                ["for-each-ref", "--format=%(refname)", prefix],
+                timeout=5.0,
+            )
+            if proc.returncode != 0:
+                continue
+            for ref in proc.stdout.splitlines():
+                clean_ref = ref.strip()
+                if clean_ref.startswith(prefix):
+                    _run_git(
+                        repo_root, ["update-ref", "-d", clean_ref], timeout=5.0
+                    )
+        except Exception:
+            pass
 
 
 def remove_worktree(
@@ -287,7 +306,15 @@ def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
     try:
         proc = _run_git(
             git_dir,
-            ["diff", "--no-index", "--", "/dev/null", rel_path],
+            [
+                "-c",
+                "core.quotepath=false",
+                "diff",
+                "--no-index",
+                "--",
+                "/dev/null",
+                rel_path,
+            ],
             timeout=15.0,
         )
     except Exception:
@@ -299,6 +326,7 @@ def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
 
 def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
     real_root = os.path.realpath(git_dir)
+    abs_root = os.path.abspath(git_dir)
     rels: list[str] = []
     seen: set[str] = set()
     for raw in raw_paths:
@@ -310,6 +338,29 @@ def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
             if os.path.isabs(candidate)
             else os.path.abspath(os.path.join(real_root, candidate))
         )
+        # Keep in-repo symlinks even if their target points outside the repo.
+        if os.path.islink(abs_p):
+            parent_real = os.path.realpath(os.path.dirname(abs_p))
+            try:
+                if os.path.commonpath([real_root, parent_real]) == real_root:
+                    rel_parent = os.path.relpath(parent_real, real_root)
+                    base = os.path.basename(abs_p)
+                    rel = base if rel_parent == "." else os.path.join(rel_parent, base)
+                    if rel not in seen:
+                        seen.add(rel)
+                        rels.append(rel)
+                    continue
+            except ValueError:
+                pass
+            try:
+                if os.path.commonpath([abs_root, abs_p]) == abs_root and abs_p != abs_root:
+                    rel = os.path.relpath(abs_p, abs_root)
+                    if rel not in seen:
+                        seen.add(rel)
+                        rels.append(rel)
+                    continue
+            except ValueError:
+                pass
         real_p = os.path.realpath(abs_p)
         try:
             common = os.path.commonpath([real_root, real_p])
@@ -527,27 +578,65 @@ def collect_repo_diff(
 ) -> dict[str, Any]:
     """Collect a bounded repository diff (against base_ref or HEAD) for adversarial review."""
     ref = (base_ref or "").strip()
+    is_unborn = False
     if ref:
-        chk = _run_git(repo_root, ["rev-parse", "--verify", ref], timeout=5.0)
+        chk = _run_git(
+            repo_root, ["rev-parse", "--verify", f"{ref}^{{commit}}"], timeout=5.0
+        )
+        if chk.returncode != 0:
+            chk = _run_git(repo_root, ["rev-parse", "--verify", ref], timeout=5.0)
         if chk.returncode != 0:
             return {"error": "invalid_ref", "ref": ref}
         diff_target = [ref]
         label = ref
     else:
         head_sha = git_head_sha(repo_root)
-        diff_target = ["HEAD"] if head_sha else []
-        label = "HEAD" if head_sha else "INDEX"
+        if head_sha:
+            diff_target = ["HEAD"]
+            label = "HEAD"
+        else:
+            is_unborn = True
+            diff_target = []
+            label = "INDEX"
 
-    stat_proc = _run_git(
-        repo_root,
-        ["-c", "core.quotepath=false", "diff", "--stat", *diff_target],
-        timeout=15.0,
-    )
-    diff_proc = _run_git(
-        repo_root,
-        ["-c", "core.quotepath=false", "diff", *diff_target],
-        timeout=30.0,
-    )
+    stat_parts: list[str] = []
+    diff_parts: list[str] = []
+    if is_unborn:
+        for extra in (["--cached"], []):
+            sp = _run_git(
+                repo_root,
+                ["-c", "core.quotepath=false", "diff", "--stat", *extra, "--"],
+                timeout=15.0,
+            )
+            if sp.returncode == 0 and sp.stdout.strip():
+                stat_parts.append(sp.stdout.rstrip())
+            dp = _run_git(
+                repo_root,
+                ["-c", "core.quotepath=false", "diff", *extra, "--"],
+                timeout=30.0,
+            )
+            if dp.returncode == 0 and dp.stdout.strip():
+                diff_parts.append(dp.stdout.rstrip())
+    else:
+        stat_proc = _run_git(
+            repo_root,
+            ["-c", "core.quotepath=false", "diff", "--stat", *diff_target, "--"],
+            timeout=15.0,
+        )
+        if stat_proc.returncode != 0:
+            return {"error": "invalid_ref", "ref": label}
+        if stat_proc.stdout.strip():
+            stat_parts.append(stat_proc.stdout.rstrip())
+        diff_proc = _run_git(
+            repo_root,
+            ["-c", "core.quotepath=false", "diff", *diff_target, "--"],
+            timeout=30.0,
+        )
+        if diff_proc.returncode != 0:
+            return {"error": "invalid_ref", "ref": label}
+        if diff_proc.stdout.strip():
+            diff_parts.append(diff_proc.stdout.rstrip())
+
     untracked_proc = _run_git(
         repo_root,
         [
@@ -559,13 +648,18 @@ def collect_repo_diff(
         ],
         timeout=15.0,
     )
-    stat_text = stat_proc.stdout.rstrip() if stat_proc.returncode == 0 else ""
-    raw_diff = diff_proc.stdout.rstrip() if diff_proc.returncode == 0 else ""
     untracked = (
         [ln.strip() for ln in untracked_proc.stdout.splitlines() if ln.strip()]
         if untracked_proc.returncode == 0
         else []
     )
+    for ufile in untracked[:30]:
+        udiff = _untracked_no_index_diff(repo_root, ufile).rstrip()
+        if udiff:
+            diff_parts.append(udiff)
+
+    stat_text = "\n".join(stat_parts)
+    raw_diff = "\n".join(diff_parts)
     cap = max(500, min(100_000, int(maks_karakter)))
     kirpildi = len(raw_diff) > cap
     diff_text = raw_diff[:cap] if kirpildi else raw_diff
@@ -586,13 +680,8 @@ def create_round_checkpoint(
     """Snapshot a worktree round into a pinned commit using a temp GIT_INDEX_FILE (non-invasive)."""
     if not wt_path or not os.path.isdir(wt_path) or not parent_sha:
         return None
-    fd, tmp_idx = tempfile.mkstemp(prefix="baton-idx-")
-    os.close(fd)
-    try:
-        # Remove empty file so git creates a fresh index instead of failing on 0-byte file.
-        os.unlink(tmp_idx)
-    except OSError:
-        pass
+    tmp_dir = tempfile.mkdtemp(prefix="baton-idx-")
+    tmp_idx = os.path.join(tmp_dir, "index")
     env = dict(os.environ)
     env["GIT_INDEX_FILE"] = tmp_idx
     if not env.get("GIT_AUTHOR_NAME"):
@@ -631,26 +720,27 @@ def create_round_checkpoint(
         if ct.returncode != 0 or not ct.stdout.strip():
             return None
         commit_sha = ct.stdout.strip()
-        ref_name = f"refs/baton/checkpoints/{etiket}/r{int(tur)}"
-        _run_git(wt_path, ["update-ref", ref_name, commit_sha], timeout=10.0)
+        ref_name = (
+            f"refs/baton/checkpoints/{_sanitize_ref_segment(etiket)}/r{int(tur)}"
+        )
+        ur = _run_git(wt_path, ["update-ref", ref_name, commit_sha], timeout=10.0)
+        if ur.returncode != 0:
+            return None
         return {
             "tur": int(tur),
             "sha": commit_sha,
             "parent": parent_sha,
+            "ref": ref_name,
             "zaman": datetime.now().isoformat(timespec="seconds"),
         }
     except Exception:
         return None
     finally:
-        if os.path.exists(tmp_idx):
-            try:
-                os.unlink(tmp_idx)
-            except OSError:
-                pass
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def _find_checkpoint(meta: dict[str, Any], tur: int) -> dict[str, Any] | None:
-    for cp in meta.get("checkpoints") or []:
+    for cp in reversed(meta.get("checkpoints") or []):
         if isinstance(cp, dict) and int(cp.get("tur", -1)) == int(tur):
             return cp
     return None
@@ -663,10 +753,12 @@ def collect_round_diff(
     cp = _find_checkpoint(meta, tur)
     if cp is None:
         return {"error": "checkpoint_not_found", "tur": int(tur)}
-    git_dir = str(
-        meta.get("worktree_path")
-        if meta.get("worktree_path") and os.path.isdir(str(meta.get("worktree_path")))
-        else (meta.get("worktree_repo_root") or meta.get("git_repo_root") or "")
+    wt_raw = str(meta.get("worktree_path") or "")
+    wt_exists = bool(wt_raw and os.path.isdir(wt_raw))
+    git_dir = (
+        wt_raw
+        if wt_exists
+        else str(meta.get("worktree_repo_root") or meta.get("git_repo_root") or "")
     )
     if not git_dir or not os.path.isdir(git_dir):
         return {"error": "not_git"}
@@ -677,17 +769,17 @@ def collect_round_diff(
         ["-c", "core.quotepath=false", "diff", "--name-only", parent_sha, sha],
         timeout=15.0,
     )
-    files = (
-        [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
-        if names_proc.returncode == 0
-        else []
-    )
+    if names_proc.returncode != 0:
+        return {"error": "checkpoint_not_found", "tur": int(tur)}
+    files = [ln.strip() for ln in names_proc.stdout.splitlines() if ln.strip()]
     stat_proc = _run_git(
         git_dir,
         ["-c", "core.quotepath=false", "diff", "--stat", parent_sha, sha],
         timeout=15.0,
     )
-    stat_text = stat_proc.stdout.rstrip() if stat_proc.returncode == 0 else ""
+    if stat_proc.returncode != 0:
+        return {"error": "checkpoint_not_found", "tur": int(tur)}
+    stat_text = stat_proc.stdout.rstrip()
     diff_text = ""
     if not stat_only:
         diff_proc = _run_git(
@@ -695,11 +787,13 @@ def collect_round_diff(
             ["-c", "core.quotepath=false", "diff", parent_sha, sha],
             timeout=30.0,
         )
-        diff_text = diff_proc.stdout.rstrip() if diff_proc.returncode == 0 else ""
+        if diff_proc.returncode != 0:
+            return {"error": "checkpoint_not_found", "tur": int(tur)}
+        diff_text = diff_proc.stdout.rstrip()
     return {
         "etiket": meta.get("etiket"),
         "tur": int(tur),
-        "is_worktree": True,
+        "is_worktree": wt_exists,
         "repo_root": git_dir,
         "base_sha": parent_sha,
         "checkpoint_sha": sha,
@@ -714,7 +808,7 @@ def collect_round_diff(
 def rollback_worktree_to_round(
     meta: dict[str, Any], tur: int
 ) -> dict[str, Any]:
-    """Restore a task worktree's working files to a round checkpoint while keeping HEAD untouched."""
+    """Restore a task worktree's working files to a round checkpoint and reset HEAD/index to base_sha."""
     wt_path = str(meta.get("worktree_path") or "")
     if not wt_path or not os.path.isdir(wt_path):
         return {"ok": False, "error": "no_worktree"}
@@ -725,15 +819,27 @@ def rollback_worktree_to_round(
     r1 = _run_git(wt_path, ["read-tree", "--reset", "-u", sha], timeout=15.0)
     if r1.returncode != 0:
         return {"ok": False, "error": (r1.stderr or r1.stdout).strip()}
-    _run_git(wt_path, ["clean", "-fd"], timeout=15.0)
-    r3 = _run_git(wt_path, ["reset", "--mixed", "HEAD"], timeout=15.0)
+    r2 = _run_git(wt_path, ["clean", "-fd"], timeout=15.0)
+    if r2.returncode != 0:
+        return {"ok": False, "error": (r2.stderr or r2.stdout).strip()}
+    reset_target = str(meta.get("git_base_sha") or "HEAD")
+    r3 = _run_git(wt_path, ["reset", "--mixed", reset_target], timeout=15.0)
     if r3.returncode != 0:
         return {"ok": False, "error": (r3.stderr or r3.stdout).strip()}
+    # Prune abandoned checkpoint refs for rounds > tur
+    pruned_refs: list[str] = []
+    for old_cp in meta.get("checkpoints") or []:
+        if isinstance(old_cp, dict) and int(old_cp.get("tur", 0)) > int(tur):
+            ref = str(old_cp.get("ref") or "")
+            if ref:
+                _run_git(wt_path, ["update-ref", "-d", ref], timeout=5.0)
+                pruned_refs.append(ref)
     return {
         "ok": True,
         "etiket": meta.get("etiket"),
         "tur": int(tur),
         "sha": sha,
+        "pruned_refs": pruned_refs,
     }
 
 

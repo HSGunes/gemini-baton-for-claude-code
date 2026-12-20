@@ -74,14 +74,32 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     if db_exists:
         try:
             pending_q = len(baton_kopru.bekleyen_sorulari_getir(kopru_db))
-            unread_m = len(
-                baton_kopru.mesajlari_oku(
-                    kopru_db,
-                    sadece_okunmamis=True,
-                    limit=200,
-                    okundu_isaretle=False,
-                )
+            raw_unread = baton_kopru.mesajlari_oku(
+                kopru_db,
+                sadece_okunmamis=True,
+                limit=200,
+                okundu_isaretle=False,
             )
+            # Okunmuş yayın mesajlarını (mesaj_okuma'da kaydı olanlar) hariç tut.
+            unread_m = 0
+            if raw_unread:
+                import sqlite3 as _sq
+
+                with _sq.connect(kopru_db, timeout=2.0) as _c:
+                    read_bcast = {
+                        int(r[0])
+                        for r in _c.execute(
+                            "SELECT DISTINCT mesaj_id FROM mesaj_okuma"
+                        ).fetchall()
+                    }
+                unread_m = sum(
+                    1
+                    for m in raw_unread
+                    if not (
+                        m.get("alici") == "hepsi"
+                        and int(m.get("id", 0)) in read_bcast
+                    )
+                )
         except Exception:
             pass
 

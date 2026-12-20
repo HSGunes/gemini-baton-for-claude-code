@@ -252,8 +252,8 @@ def build_gemini_md(
 def _paths_match(existing: str, candidate: str) -> bool:
     if existing == candidate:
         return True
-    e_norm = existing.replace("\\", "/").lstrip("./")
-    c_norm = candidate.replace("\\", "/").lstrip("./")
+    e_norm = re.sub(r"^(?:\./)+", "", existing.replace("\\", "/"))
+    c_norm = re.sub(r"^(?:\./)+", "", candidate.replace("\\", "/"))
     if e_norm == c_norm:
         return True
     try:
@@ -262,7 +262,9 @@ def _paths_match(existing: str, candidate: str) -> bool:
     except OSError:
         pass
     if e_norm and c_norm:
-        if c_norm.endswith("/" + e_norm) or e_norm.endswith("/" + c_norm):
+        if "/" in e_norm and c_norm.endswith("/" + e_norm):
+            return True
+        if "/" in c_norm and e_norm.endswith("/" + c_norm):
             return True
     return False
 

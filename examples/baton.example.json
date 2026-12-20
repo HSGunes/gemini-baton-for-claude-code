@@ -1,9 +1,8 @@
 {
-  "model": "neon",
-  "effort": "medium",
+  "model": "neon-medium",
   "sure": "30m",
-  "hareketsiz_sure": 180,
-  "maks_token": 200000,
+  "hareketsiz_sure": 360,
+  "maks_token": 500000,
   "worktree": true,
   "kopru": true,
   "dogrulama_komutu": "python3 -m pytest -q",

@@ -121,9 +121,18 @@ def test_pano_migration_project_scope_delete_and_prune(tmp_path: Any) -> None:
     baton_kopru.pano_yaz(db_path, "k_a", "val_a", yazar="claude", proje="/repo/alpha")
     baton_kopru.pano_yaz(db_path, "k_b", "val_b", yazar="claude", proje="/repo/beta")
     baton_kopru.pano_yaz(db_path, "k_g", "val_g", yazar="claude", proje="")
-    # Proje belirtmeden güncelleme mevcut projeyi korumalı
-    updated = baton_kopru.pano_yaz(db_path, "k_a", "val_a2", yazar="gemini")
+    # Aynı projede güncelleme proje kapsamını korur; farklı projede aynı anahtar birbirini ezmez
+    updated = baton_kopru.pano_yaz(db_path, "k_a", "val_a2", yazar="gemini", proje="/repo/alpha")
     assert updated["proje"] == "/repo/alpha"
+    baton_kopru.pano_yaz(db_path, "k_a", "val_beta_same_key", yazar="claude", proje="/repo/beta")
+    beta_same = baton_kopru.pano_oku(db_path, anahtar="k_a", proje="/repo/beta")
+    assert beta_same[0]["deger"] == "val_beta_same_key"
+    alpha_same = baton_kopru.pano_oku(db_path, anahtar="k_a", proje="/repo/alpha")
+    assert alpha_same[0]["deger"] == "val_a2"
+    # Proje B'den silme Proje A'nın anahtarını etkilemez
+    sil_b = baton_kopru.pano_sil(db_path, "k_a", proje="/repo/beta")
+    assert sil_b["silindi"] is True
+    assert baton_kopru.pano_oku(db_path, anahtar="k_a", proje="/repo/alpha")[0]["deger"] == "val_a2"
 
     alpha_items = baton_kopru.pano_oku(db_path, proje="/repo/alpha")
     assert {it["anahtar"] for it in alpha_items} == {"eski_global", "k_a", "k_g"}
@@ -157,7 +166,7 @@ def test_pano_migration_project_scope_delete_and_prune(tmp_path: Any) -> None:
         "pano_sil", {"anahtar": "k_b"}, db_path=db_path, rol="claude"
     )
     assert sil_err is False
-    assert sil_res == {"anahtar": "k_b", "silindi": True}
+    assert sil_res == {"anahtar": "k_b", "proje": "", "silindi": True}
 
 
 def test_claude_danis_cwd_inference_en_prompt_cost_and_read_audit(

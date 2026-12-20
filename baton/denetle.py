@@ -75,7 +75,16 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
             continue
         if cur is None:
             continue
-        if line.startswith("deleted file mode "):
+        if line.startswith("@@ "):
+            cur_hunk = {"removed": [], "added": []}
+            cur["hunks"].append(cur_hunk)
+        elif cur_hunk is not None:
+            if line.startswith("+"):
+                cur_hunk["added"].append(line[1:])
+                cur["added_count"] += 1
+            elif line.startswith("-"):
+                cur_hunk["removed"].append(line[1:])
+        elif line.startswith("deleted file mode "):
             cur["deleted"] = True
         elif line.startswith("--- "):
             src = line[4:].strip().strip('"')
@@ -89,15 +98,6 @@ def _parse_unified_diff(diff_text: str) -> list[dict[str, Any]]:
                 cur["path"] = target[2:]
             elif target and not target.startswith("/"):
                 cur["path"] = target
-        elif line.startswith("@@ "):
-            cur_hunk = {"removed": [], "added": []}
-            cur["hunks"].append(cur_hunk)
-        elif cur_hunk is not None:
-            if line.startswith("+") and not line.startswith("+++"):
-                cur_hunk["added"].append(line[1:])
-                cur["added_count"] += 1
-            elif line.startswith("-") and not line.startswith("---"):
-                cur_hunk["removed"].append(line[1:])
 
     if cur is not None:
         files.append(cur)
