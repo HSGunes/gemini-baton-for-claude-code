@@ -15,6 +15,7 @@ from typing import Any
 
 from baton import (
     bekci,
+    denetle,
     doktor,
     istatistik,
     izinler,
@@ -23,8 +24,40 @@ from baton import (
     ortam,
     rapor,
     worktree,
+    yapilandirma,
 )
 import baton_kopru
+
+
+def _detect_dep_cycle(
+    state_root: str, root_etiket: str, direct_deps: list[str]
+) -> list[str] | None:
+    """Detect dependency cycles if root_etiket depends on direct_deps."""
+    visiting: list[str] = [root_etiket]
+    visited: set[str] = set()
+
+    def _dfs(node: str, deps: list[str]) -> list[str] | None:
+        for dep in deps:
+            if dep in visiting:
+                idx = visiting.index(dep)
+                return [*visiting[idx:], dep]
+            if dep in visited:
+                continue
+            visiting.append(dep)
+            dep_meta = ortam.load_meta(os.path.join(state_root, dep))
+            next_deps = (
+                [str(x) for x in dep_meta.get("sonra", [])]
+                if dep_meta and isinstance(dep_meta.get("sonra"), list)
+                else []
+            )
+            cyc = _dfs(dep, next_deps)
+            if cyc:
+                return cyc
+            visiting.pop()
+            visited.add(dep)
+        return None
+
+    return _dfs(root_etiket, direct_deps)
 
 
 def cmd_baslat(args: argparse.Namespace) -> None:
@@ -60,14 +93,97 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         sys.exit(1)
     settings_path = ortam.get_settings_path()
 
-    yaz_list = [
+    raw_yaz = [
         os.path.abspath(os.path.expanduser(p)) for p in (args.yaz or [])
     ]
-    oku_list = [
+    raw_oku = [
         os.path.abspath(os.path.expanduser(p)) for p in (args.oku or [])
     ]
-    komut_list = [c.strip() for c in (args.komut or []) if c.strip()]
+    raw_komut = [c.strip() for c in (args.komut or []) if c.strip()]
+    task_file_roots = [
+        os.path.abspath(os.path.expanduser(p))
+        for p in (args.gorev_dosyalari or [])
+    ]
+    try:
+        cfg_path, cfg = yapilandirma.find_project_config(
+            [*raw_yaz, *raw_oku, *task_file_roots]
+        )
+    except ValueError as e:
+        print(mesajlar.tr("err_config_invalid", err=e), file=sys.stderr)
+        sys.exit(1)
+
+    if raw_yaz:
+        yaz_list = raw_yaz
+    elif raw_oku:
+        # Salt-okunur çağrıda (.baton.json içindeki) yaz dizinlerini asla devralma.
+        yaz_list = []
+    else:
+        yaz_list = list(cfg.get("yaz") or [])
+    oku_list = raw_oku if raw_oku else list(cfg.get("oku") or [])
+    komut_list = raw_komut if raw_komut else list(cfg.get("komut") or [])
+
+    if args.model is None and cfg.get("model"):
+        args.model = str(cfg["model"])
+    if args.effort is None and cfg.get("effort"):
+        args.effort = str(cfg["effort"])
+    if args.sure is None and cfg.get("sure"):
+        args.sure = str(cfg["sure"])
+
+    raw_idle = getattr(args, "hareketsiz_sure", None)
+    hareketsiz_sure = (
+        float(raw_idle)
+        if raw_idle is not None
+        else cfg.get("hareketsiz_sure")
+    )
+    cfg_extra_rules = cfg.get("ek_kural")
+    cfg_verify_cmd = cfg.get("dogrulama_komutu")
+
+    worktree_yok = bool(getattr(args, "worktree_yok", False))
     worktree_opt = getattr(args, "worktree", None)
+    if worktree_yok:
+        worktree_opt = None
+    elif worktree_opt is None and cfg.get("worktree") is True:
+        worktree_opt = worktree.WORKTREE_AUTO
+
+    deps_list: list[str] = []
+    for raw_dep in (getattr(args, "sonra", None) or []):
+        dep = str(raw_dep).strip()
+        if not dep:
+            continue
+        ortam.require_task_dir(dep, state_root)
+        if dep == etiket:
+            print(mesajlar.tr("err_dep_self", etiket=etiket), file=sys.stderr)
+            sys.exit(1)
+        if dep not in deps_list:
+            deps_list.append(dep)
+    needs_dep_wait = False
+    if deps_list:
+        cyc = _detect_dep_cycle(state_root, etiket, deps_list)
+        if cyc:
+            print(
+                mesajlar.tr("err_dep_cycle", cycle=" -> ".join(cyc)),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        for dep in deps_list:
+            dep_dir = os.path.join(state_root, dep)
+            if not os.path.isdir(dep_dir):
+                print(mesajlar.tr("err_dep_not_found", dep=dep), file=sys.stderr)
+                sys.exit(1)
+            dep_meta = ortam.load_meta(dep_dir)
+            dep_status = (
+                ortam.effective_task_status(dep_meta) if dep_meta else "kayip"
+            )
+            if dep_status in ("hata", "iptal", "kayip"):
+                print(
+                    mesajlar.tr(
+                        "err_dep_failed", dep=dep, durum=dep_status
+                    ),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            if dep_status != "bitti":
+                needs_dep_wait = True
 
     git_repo_root = worktree.resolve_repo_for_task(yaz_list, oku_list)
     git_base_sha = (
@@ -253,6 +369,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     for aktif_etiket, yeni_d, aktif_d in ortam._find_parallel_write_overlaps(
         state_root, etiket, effective_yaz_list
     ):
+        if aktif_etiket in deps_list:
+            continue
         print(
             mesajlar.tr(
                 "warn_parallel_write_overlap",
@@ -288,6 +406,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         use_kopru = False
     elif env_kopru_raw in ("0", "false", "no", "hayir"):
         use_kopru = False
+    elif "kopru" in cfg:
+        use_kopru = bool(cfg["kopru"])
     else:
         use_kopru = True
     script_path = ortam.get_cli_entrypoint()
@@ -306,6 +426,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         kopru=use_kopru,
         worktree_path=wt_path,
         worktree_branch=wt_branch,
+        extra_rules=cfg_extra_rules,
     )
     gemini_path = os.path.join(task_dir, "GEMINI.md")
     with open(gemini_path, "w", encoding="utf-8") as gf:
@@ -343,6 +464,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "git_repo_root": git_repo_root,
         "git_base_sha": git_base_sha,
         "git_dirty_before": git_dirty_before,
+        "config_path": cfg_path,
+        "dogrulama_komutu": cfg_verify_cmd,
+        "hareketsiz_sure": hareketsiz_sure,
+        "sonra": deps_list,
+        "sonra_bekleniyor": needs_dep_wait,
         "durum": "calisiyor",
         "baslangic_zamani": datetime.now().isoformat(),
         "pid": None,
@@ -350,7 +476,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "tur": 1,
         "turler": [],
         "dogrulama": [],
-        "son_adim": None,
+        "son_adim": (
+            mesajlar.tr("step_waiting_deps", deps=", ".join(deps_list))
+            if needs_dep_wait
+            else None
+        ),
         "yazilan_dosyalar": [],
         "calistirilan_komutlar": [],
         "reddedilen_eylemler": [],
@@ -483,7 +613,7 @@ def cmd_devam(args: argparse.Namespace) -> None:
 
 def cmd_dogrula(args: argparse.Namespace) -> None:
     etiket = args.etiket
-    komut = args.test
+    komut = getattr(args, "test", None)
     state_root = ortam.get_state_root()
     task_dir = ortam.require_task_dir(etiket, state_root)
     if not os.path.exists(task_dir):
@@ -493,6 +623,25 @@ def cmd_dogrula(args: argparse.Namespace) -> None:
     meta = ortam.load_meta(task_dir)
     if not meta:
         print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+
+    if not komut:
+        komut = meta.get("dogrulama_komutu")
+    if not komut:
+        try:
+            _, cfg = yapilandirma.find_project_config(
+                [
+                    str(meta.get("worktree_path") or ""),
+                    str(meta.get("git_repo_root") or ""),
+                    *[str(p) for p in (meta.get("yaz") or [])],
+                ]
+            )
+            komut = cfg.get("dogrulama_komutu")
+        except ValueError as e:
+            print(mesajlar.tr("err_config_invalid", err=e), file=sys.stderr)
+            sys.exit(1)
+    if not komut:
+        print(mesajlar.tr("err_verify_cmd_missing"), file=sys.stderr)
         sys.exit(1)
 
     # 1. ETIKET "bitti", "hata" ya da "kayip" durumunda olmalı (canlı çalışıyorsa önce bekle)
@@ -626,10 +775,16 @@ def cmd_durum(args: argparse.Namespace) -> None:
             if durum == "calisiyor"
             else []
         )
+        stalled = False
+        idle_s = 0.0
         if bekleyen_sorular:
             son_adim = mesajlar.tr(
                 "step_waiting_answer", soru_id=bekleyen_sorular[0]["id"]
             )
+        elif durum == "calisiyor":
+            stalled, idle_s = ortam.is_task_stalled(task_dir, meta)
+            if stalled:
+                son_adim = mesajlar.tr("step_stalled", sn=int(idle_s))
         model = meta.get("model") or "-"
         tur = meta.get("tur", 1)
 
@@ -656,6 +811,9 @@ def cmd_durum(args: argparse.Namespace) -> None:
         if meta.get("worktree_path"):
             item_entry["worktree_path"] = meta.get("worktree_path")
             item_entry["worktree_branch"] = meta.get("worktree_branch")
+        if durum == "calisiyor":
+            item_entry["takili"] = stalled
+            item_entry["hareketsiz_s"] = idle_s
         if bekleyen_sorular:
             item_entry["bekleyen_soru"] = bekleyen_sorular[0]
         items.append(item_entry)
@@ -1034,15 +1192,26 @@ def cmd_diff(args: argparse.Namespace) -> None:
         print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
         sys.exit(1)
     stat_only = bool(getattr(args, "stat", False))
-    result = worktree.collect_task_diff(meta, task_dir, stat_only=stat_only)
+    run_audit = bool(getattr(args, "denetle", False))
+    result = worktree.collect_task_diff(
+        meta, task_dir, stat_only=stat_only and not run_audit
+    )
     if result.get("error") == "not_git":
         print(mesajlar.tr("err_diff_not_git", etiket=etiket), file=sys.stderr)
         sys.exit(1)
+    audit_res = (
+        denetle.audit_task_diff(meta, result) if run_audit else None
+    )
     if getattr(args, "json", False):
+        if audit_res is not None:
+            result["denetim"] = audit_res
         print(json.dumps(result, indent=2, ensure_ascii=False))
         sys.exit(0)
     if not result.get("has_changes"):
         print(mesajlar.tr("no_diff_changes", etiket=etiket))
+        if audit_res is not None:
+            print()
+            print(denetle.format_audit(audit_res))
         sys.exit(0)
     if stat_only:
         if result.get("stat"):
@@ -1054,17 +1223,120 @@ def cmd_diff(args: argparse.Namespace) -> None:
                 print(f"  + {uf}")
     else:
         print(result.get("diff") or result.get("stat") or "")
+    if audit_res is not None:
+        print()
+        print(denetle.format_audit(audit_res))
+
+
+def cmd_denetle(args: argparse.Namespace) -> None:
+    """Görev diff'ini statik olarak denetler (test gevşetme, kapsam, silme, gizli anahtar)."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    diff_res = worktree.collect_task_diff(meta, task_dir, stat_only=False)
+    if diff_res.get("error") == "not_git":
+        print(mesajlar.tr("err_diff_not_git", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    audit_res = denetle.audit_task_diff(meta, diff_res)
+    if getattr(args, "json", False):
+        print(json.dumps(audit_res, indent=2, ensure_ascii=False))
+    else:
+        print(denetle.format_audit(audit_res))
+    if getattr(args, "siki", False) and audit_res["uyari_sayisi"] > 0:
+        sys.exit(1)
+
+
+def cmd_uygula(args: argparse.Namespace) -> None:
+    """Worktree görevindeki değişiklikleri ana depoya güvenli şekilde uygular."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr("err_apply_running", etiket=etiket), file=sys.stderr
+        )
+        sys.exit(1)
+    yontem = str(getattr(args, "yontem", "patch") or "patch")
+    onizle = bool(getattr(args, "onizle", False))
+    temizle = bool(getattr(args, "temizle", False))
+    res = worktree.apply_worktree(
+        meta, task_dir, yontem=yontem, onizle=onizle, temizle=temizle
+    )
+    if not res.get("ok"):
+        err_key = str(res.get("error_key") or "err_apply_conflict")
+        if err_key == "err_apply_dirty_repo":
+            msg = mesajlar.tr(
+                err_key, files=", ".join(res.get("dirty") or [])
+            )
+        elif err_key == "err_apply_conflict":
+            msg = mesajlar.tr(err_key, detail=res.get("detail") or "")
+        else:
+            msg = mesajlar.tr(err_key, etiket=etiket)
+        if getattr(args, "json", False):
+            print(json.dumps({**res, "hata": msg}, indent=2, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
+        sys.exit(1)
+
+    if not onizle and not res.get("no_changes"):
+        meta["worktree_uygulandi"] = True
+        if res.get("cleaned"):
+            meta["worktree_path"] = None
+        ortam.save_meta(task_dir, meta)
+
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    if res.get("no_changes"):
+        print(mesajlar.tr("apply_no_changes", etiket=etiket))
+    elif onizle:
+        print(
+            mesajlar.tr(
+                "apply_dry_run_ok",
+                yontem=yontem,
+                adet=len(res.get("files") or []),
+            )
+        )
+        for fpath in res.get("files") or []:
+            print(f"  - {fpath}")
+    else:
+        print(
+            mesajlar.tr(
+                "apply_done",
+                yontem=yontem,
+                etiket=etiket,
+                adet=len(res.get("files") or []),
+            )
+        )
 
 
 def cmd_istatistik(args: argparse.Namespace) -> None:
-    """Son N gündeki görev başarı, süre, token ve reddedilen eylem istatistiklerini gösterir."""
+    """Son N gündeki görev başarı, süre, token, hata ve reddedilen eylem istatistiklerini gösterir."""
     state_root = ortam.get_state_root()
     gun = int(getattr(args, "gun", 30))
     stats = istatistik.collect_stats(state_root, gun=gun)
     if getattr(args, "json", False):
         print(json.dumps(stats, indent=2, ensure_ascii=False))
         return
-    print(istatistik.format_stats(stats))
+    print(
+        istatistik.format_stats(
+            stats, show_errors=bool(getattr(args, "hatalar", False))
+        )
+    )
 
 
 def cmd_izle(args: argparse.Namespace) -> None:
@@ -1704,6 +1976,29 @@ def main() -> None:
         help=mesajlar.tr("help_arg_worktree"),
     )
     p_baslat.add_argument(
+        "--worktree-yok",
+        "--no-worktree",
+        dest="worktree_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_worktree_yok"),
+    )
+    p_baslat.add_argument(
+        "--sonra",
+        "--after",
+        dest="sonra",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_sonra"),
+    )
+    p_baslat.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
@@ -1814,6 +2109,66 @@ def main() -> None:
         "--stat", action="store_true", help=mesajlar.tr("help_arg_stat")
     )
     p_diff.add_argument(
+        "--denetle",
+        "--audit",
+        dest="denetle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_denetle_flag"),
+    )
+    p_diff.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6b2. denetle
+    p_denetle = subparsers.add_parser(
+        "denetle",
+        aliases=["audit"],
+        help=mesajlar.tr("help_cmd_denetle"),
+        description=mesajlar.tr("help_cmd_denetle"),
+    )
+    p_denetle.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_denetle.add_argument(
+        "--siki",
+        "--strict",
+        dest="siki",
+        action="store_true",
+        help=mesajlar.tr("help_arg_siki"),
+    )
+    p_denetle.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6b3. uygula
+    p_uygula = subparsers.add_parser(
+        "uygula",
+        aliases=["apply"],
+        help=mesajlar.tr("help_cmd_uygula"),
+        description=mesajlar.tr("help_cmd_uygula"),
+    )
+    p_uygula.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_uygula.add_argument(
+        "--yontem",
+        "--method",
+        dest="yontem",
+        choices=["patch", "merge", "squash"],
+        default="patch",
+        help=mesajlar.tr("help_arg_apply_method"),
+    )
+    p_uygula.add_argument(
+        "--onizle",
+        "--dry-run",
+        dest="onizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_apply_dry_run"),
+    )
+    p_uygula.add_argument(
+        "--temizle",
+        "--cleanup",
+        dest="temizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_apply_cleanup"),
+    )
+    p_uygula.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
@@ -1831,6 +2186,13 @@ def main() -> None:
         type=int,
         default=30,
         help=mesajlar.tr("help_arg_stats_gun"),
+    )
+    p_stats.add_argument(
+        "--hatalar",
+        "--errors",
+        dest="hatalar",
+        action="store_true",
+        help=mesajlar.tr("help_arg_stats_errors"),
     )
     p_stats.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
@@ -1904,7 +2266,7 @@ def main() -> None:
     )
     p_dogrula.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
     p_dogrula.add_argument(
-        "--test", required=True, help=mesajlar.tr("help_arg_test")
+        "--test", default=None, help=mesajlar.tr("help_arg_test")
     )
     p_dogrula.add_argument(
         "--tur",
@@ -2100,6 +2462,10 @@ def main() -> None:
         "rapor": cmd_rapor,
         "report": cmd_rapor,
         "diff": cmd_diff,
+        "denetle": cmd_denetle,
+        "audit": cmd_denetle,
+        "uygula": cmd_uygula,
+        "apply": cmd_uygula,
         "istatistik": cmd_istatistik,
         "stats": cmd_istatistik,
         "izle": cmd_izle,

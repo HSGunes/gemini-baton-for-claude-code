@@ -9,7 +9,7 @@ import shutil
 import sys
 from typing import Any
 
-from baton import katalog, mesajlar, ortam
+from baton import katalog, mesajlar, ortam, yapilandirma
 import baton_kopru
 
 
@@ -89,6 +89,13 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     claude_cfg = os.path.join(home, ".claude.json")
     mcp_claude_ok = _has_mcp_server(claude_cfg, "baton")
 
+    cfg_path: str | None = None
+    cfg_err: str | None = None
+    try:
+        cfg_path, _ = yapilandirma.find_project_config([])
+    except ValueError as e:
+        cfg_err = str(e)
+
     core_ok = bool(py_ok and agy_path and settings_valid)
     return {
         "ok": core_ok,
@@ -105,6 +112,11 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
             "path": settings_path,
             "allow_rules": allow_count,
             "error": settings_err or None,
+        },
+        "config": {
+            "ok": cfg_err is None,
+            "path": cfg_path,
+            "error": cfg_err,
         },
         "kopru_db": {
             "exists": db_exists,
@@ -176,4 +188,9 @@ def cmd_doktor(args: argparse.Namespace) -> None:
             print(f"[OK] {key}: registered" if is_en else f"[OK] {key}: kayıtlı")
         else:
             print(f"[{'OPT' if is_en else 'OPS'}] {key}: -> {info['hint']}")
+    cfg_info = report.get("config") or {}
+    if cfg_info.get("error"):
+        print(f"[ERR] config: {cfg_info['error']}")
+    elif cfg_info.get("path"):
+        print(f"[OK] config: {cfg_info['path']}")
     sys.exit(0 if report["ok"] else 1)

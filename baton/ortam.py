@@ -9,6 +9,7 @@ import re
 import shutil
 import sys
 import tempfile
+import time
 from typing import Any
 
 from baton import izinler, mesajlar
@@ -50,6 +51,79 @@ def get_extra_rules() -> str:
         or os.environ.get("AJAN_EXTRA_RULES")
         or ""
     ).strip()
+
+
+def get_stall_threshold() -> float:
+    """Çalışan görevin 'TAKILI?' sayılacağı hareketsizlik eşiğini (saniye) döner."""
+    raw = os.environ.get("AJAN_TAKILMA_SURESI", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return 180.0
+
+
+def get_task_idle_seconds(
+    task_dir: str, meta: dict[str, Any]
+) -> float | None:
+    """Canlı çalışan görevin son olay/başlangıçtan bu yana geçen hareketsiz süresini döner."""
+    if effective_task_status(meta) != "calisiyor":
+        return None
+    olaylar_path = os.path.join(task_dir, "olaylar.jsonl")
+    last_ts: float | None = None
+    try:
+        if os.path.isfile(olaylar_path) and os.path.getsize(olaylar_path) > 0:
+            last_ts = os.path.getmtime(olaylar_path)
+    except OSError:
+        last_ts = None
+    if last_ts is None:
+        raw_start = meta.get("baslangic_zamani")
+        if isinstance(raw_start, str) and raw_start.strip():
+            try:
+                last_ts = datetime.fromisoformat(raw_start.strip()).timestamp()
+            except ValueError:
+                pass
+    if last_ts is None:
+        meta_path = os.path.join(task_dir, "meta.json")
+        try:
+            if os.path.isfile(meta_path):
+                last_ts = os.path.getmtime(meta_path)
+        except OSError:
+            return None
+    if last_ts is None:
+        return None
+    return max(0.0, time.time() - last_ts)
+
+
+def is_task_stalled(
+    task_dir: str,
+    meta: dict[str, Any],
+    threshold_s: float | None = None,
+) -> tuple[bool, float]:
+    """Görev bekleme/soru/bağımlılık dışında uzun süre hareketsiz kaldı mı denetler."""
+    if effective_task_status(meta) != "calisiyor":
+        return False, 0.0
+    if meta.get("sonra_bekleniyor"):
+        return False, 0.0
+    son_adim = str(meta.get("son_adim") or "").lower()
+    exempt_markers = (
+        "arka plan görevi bekleniyor",
+        "waiting for background task",
+        "soru bekliyor",
+        "waiting answer",
+        "bağımlılık bekleniyor",
+        "waiting for deps",
+    )
+    if any(m in son_adim for m in exempt_markers):
+        return False, 0.0
+    idle_s = get_task_idle_seconds(task_dir, meta)
+    if idle_s is None:
+        return False, 0.0
+    thr = threshold_s if threshold_s is not None else get_stall_threshold()
+    return (idle_s >= thr), round(idle_s, 1)
 
 
 def get_cli_entrypoint() -> str:

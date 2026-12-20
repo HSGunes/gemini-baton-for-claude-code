@@ -86,13 +86,67 @@ def _read_bridge_stats_readonly(db_path: str) -> dict[str, int]:
     return stats
 
 
+def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
+    """Classify a non-successful task outcome into a compact error category."""
+    durum = ortam.effective_task_status(meta)
+    if durum == "iptal":
+        return "iptal"
+    if durum == "kayip":
+        return "surec_kayip"
+    hata_txt = str(meta.get("hata") or "").lower()
+    if not hata_txt:
+        hata_log = os.path.join(task_dir, "hata.log")
+        if os.path.isfile(hata_log):
+            try:
+                with open(
+                    hata_log, "r", encoding="utf-8", errors="replace"
+                ) as f:
+                    hata_txt = f.read()[-2000:].lower()
+            except OSError:
+                pass
+    if any(
+        k in hata_txt
+        for k in (
+            "hareketsizlik",
+            "idle timeout",
+            "zaman aşımı",
+            "timeout",
+            "timed out",
+        )
+    ):
+        return "zaman_asimi"
+    if any(
+        k in hata_txt
+        for k in (
+            "invalid model",
+            "quota",
+            "kota",
+            "rate limit",
+            "resource_exhausted",
+            "429",
+        )
+    ):
+        return "model_kota"
+    if any(k in hata_txt for k in ("boş yanıt", "empty response")):
+        return "bos_yanit"
+    if any(
+        k in hata_txt for k in ("permission", "izin", "denied")
+    ) or bool(meta.get("reddedilen_eylemler")):
+        return "izin_reddi"
+    if "agy çıkış kodu" in hata_txt or "exit code" in hata_txt:
+        return "agy_cikis"
+    return "diger"
+
+
 def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
-    """Aggregate task outcomes, model averages, denied actions, and bridge stats."""
+    """Aggregate task outcomes, model averages, error categories, denied actions, and bridge stats."""
     now = time.time()
     cutoff = (now - (gun * 86400)) if gun > 0 else None
 
     durumlar: Counter[str] = Counter()
     denied_counter: Counter[str] = Counter()
+    error_counter: Counter[str] = Counter()
+    recent_errors: list[tuple[float, dict[str, Any]]] = []
     model_buckets: dict[str, dict[str, Any]] = {}
 
     toplam = 0
@@ -145,6 +199,21 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                     basarili += 1
                     if tur == 1:
                         ilk_tur_basari += 1
+                else:
+                    cat = classify_task_error(tdir, meta)
+                    error_counter[cat] += 1
+                    recent_errors.append(
+                        (
+                            ts,
+                            {
+                                "etiket": entry,
+                                "durum": durum,
+                                "kategori": cat,
+                                "model": str(meta.get("model") or "auto"),
+                                "hata": str(meta.get("hata") or "")[:120],
+                            },
+                        )
+                    )
 
             model_key = str(meta.get("model") or "auto")
             bucket = model_buckets.setdefault(
@@ -179,6 +248,7 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         baton_kopru.get_kopru_db_path(state_root)
     )
 
+    recent_errors.sort(key=lambda pair: pair[0], reverse=True)
     return {
         "pencere_gun": gun,
         "toplam": toplam,
@@ -196,6 +266,8 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         "ortalama_sure_s": round(sure_toplam / toplam, 2) if toplam else 0.0,
         "toplam_token": token_toplam,
         "modeller": modeller,
+        "hata_kategorileri": dict(error_counter.most_common()),
+        "son_hatalar": [item for _, item in recent_errors[:10]],
         "en_cok_reddedilen": [
             [eylem, sayi] for eylem, sayi in denied_counter.most_common(10)
         ],
@@ -203,7 +275,7 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
     }
 
 
-def format_stats(stats: dict[str, Any]) -> str:
+def format_stats(stats: dict[str, Any], *, show_errors: bool = False) -> str:
     """Format collected statistics in TR or EN."""
     gun = int(stats.get("pencere_gun", 30))
     pencere = (
@@ -246,6 +318,26 @@ def format_stats(stats: dict[str, Any]) -> str:
                 f"avg={info['ortalama_sure_s']:.1f}s tok={info['toplam_token']} "
                 f"(avg={info['ortalama_token']:.0f})"
             )
+
+    error_cats = stats.get("hata_kategorileri") or {}
+    if error_cats:
+        lines.append("")
+        if show_errors:
+            lines.append(mesajlar.tr("stats_errors"))
+            for cat, cnt in error_cats.items():
+                lines.append(f"  - {cat}: {cnt}")
+            recent = stats.get("son_hatalar") or []
+            if recent:
+                lines.append("")
+                lines.append(mesajlar.tr("stats_recent_errors"))
+                for rec in recent:
+                    tail = f" - {rec['hata']}" if rec.get("hata") else ""
+                    lines.append(
+                        f"  - [{rec['kategori']}] {rec['etiket']} ({rec['model']}, {rec['durum']}){tail}"
+                    )
+        else:
+            compact = ", ".join(f"{cat}={cnt}" for cat, cnt in error_cats.items())
+            lines.append(f"{mesajlar.tr('stats_errors')} {compact}")
 
     denied = stats.get("en_cok_reddedilen") or []
     if denied:
@@ -300,10 +392,16 @@ def collect_dashboard_snapshot(
                 continue
             durum = ortam.effective_task_status(meta)
             son_adim = str(meta.get("son_adim") or "-")
+            stalled = False
+            idle_s = 0.0
             if durum == "calisiyor" and entry in pending_by_tag:
                 son_adim = mesajlar.tr(
                     "step_waiting_answer", soru_id=pending_by_tag[entry]["id"]
                 )
+            elif durum == "calisiyor":
+                stalled, idle_s = ortam.is_task_stalled(tdir, meta)
+                if stalled:
+                    son_adim = mesajlar.tr("step_stalled", sn=int(idle_s))
             tok_dict = meta.get("token_toplami")
             tokens = (
                 int(tok_dict.get("total_tokens") or 0)
@@ -318,6 +416,8 @@ def collect_dashboard_snapshot(
                     "sure_s": float(meta.get("sure_s") or 0.0),
                     "son_adim": son_adim,
                     "token": tokens,
+                    "takili": stalled,
+                    "hareketsiz_s": idle_s,
                     "ts": _parse_task_timestamp(meta, tdir),
                 }
             )

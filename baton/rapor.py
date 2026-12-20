@@ -102,10 +102,16 @@ def build_gemini_md(
     kopru: bool = False,
     worktree_path: str | None = None,
     worktree_branch: str | None = None,
+    extra_rules: str | None = None,
 ) -> str:
     """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
-    extra = ortam.get_extra_rules()
-    extra_line = f"- {extra}\n" if extra else ""
+    rule_lines: list[str] = []
+    for src in (extra_rules or "", ortam.get_extra_rules()):
+        for ln in src.splitlines():
+            clean = ln.strip()
+            if clean and clean not in rule_lines:
+                rule_lines.append(clean)
+    extra_line = "".join(f"- {ln}\n" for ln in rule_lines)
 
     if mesajlar.get_lang() == "en":
         if yaz_list:

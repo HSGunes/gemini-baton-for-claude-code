@@ -295,6 +295,8 @@ def isolate_defaults(
     monkeypatch.delenv("AJAN_EXTRA_RULES", raising=False)
     monkeypatch.delenv("AJAN_KOPRU", raising=False)
     monkeypatch.delenv("AJAN_KOPRU_DB", raising=False)
+    monkeypatch.setenv("AJAN_YAPILANDIRMA", "0")
+    monkeypatch.delenv("AJAN_TAKILMA_SURESI", raising=False)
     monkeypatch.delenv("BATON_DEPTH", raising=False)
     monkeypatch.delenv("BATON_MAX_DEPTH", raising=False)
     monkeypatch.delenv("FAKE_AGY_MODELS", raising=False)

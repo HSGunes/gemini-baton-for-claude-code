@@ -15,6 +15,7 @@ from typing import Any
 from baton import (
     bekci,
     cli,
+    denetle,
     doktor,
     istatistik,
     izinler,
@@ -23,6 +24,7 @@ from baton import (
     ortam,
     rapor,
     worktree,
+    yapilandirma,
 )
 import baton_kopru
 
@@ -36,6 +38,9 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "get_settings_path",
             "get_agy_binary",
             "get_extra_rules",
+            "get_stall_threshold",
+            "get_task_idle_seconds",
+            "is_task_stalled",
             "get_cli_entrypoint",
             "_atomic_write_json",
             "is_pid_alive",
@@ -131,11 +136,29 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "remove_worktree",
             "remap_paths_to_worktree",
             "collect_task_diff",
+            "apply_worktree",
+        ),
+    ),
+    (
+        denetle,
+        (
+            "audit_task_diff",
+            "format_audit",
+        ),
+    ),
+    (
+        yapilandirma,
+        (
+            "CONFIG_FILENAME",
+            "normalize_project_config",
+            "load_config_file",
+            "find_project_config",
         ),
     ),
     (
         istatistik,
         (
+            "classify_task_error",
             "collect_stats",
             "format_stats",
             "collect_dashboard_snapshot",
@@ -156,6 +179,8 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "_print_report_error_details",
             "cmd_rapor",
             "cmd_diff",
+            "cmd_denetle",
+            "cmd_uygula",
             "cmd_istatistik",
             "cmd_izle",
             "cmd_iptal",

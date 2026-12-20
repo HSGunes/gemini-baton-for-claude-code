@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -46,6 +47,105 @@ def run_dogrulama_komut(
         return 1, mesajlar.tr("err_verify_cmd_exec", err=e)
 
 
+def _append_prereq_context(
+    task_dir: str, state_root: str, deps: list[str]
+) -> None:
+    """Append concise summaries of completed prerequisite tasks to GEMINI.md."""
+    lines: list[str] = []
+    for dep in deps:
+        dep_dir = os.path.join(state_root, dep)
+        rapor_path = os.path.join(dep_dir, "rapor.json")
+        ozet = ""
+        files: list[str] = []
+        if os.path.isfile(rapor_path):
+            try:
+                with open(rapor_path, "r", encoding="utf-8") as rf:
+                    rdata = json.load(rf)
+                if isinstance(rdata, dict):
+                    ozet = str(rdata.get("ozet") or "").strip()
+                    raw_files = rdata.get("degisen_dosyalar")
+                    if isinstance(raw_files, list):
+                        files = [str(f) for f in raw_files[:10]]
+            except Exception:
+                pass
+        file_txt = f" ({', '.join(files)})" if files else ""
+        summary_txt = ozet[:300] if ozet else "-"
+        lines.append(f"- {dep}: {summary_txt}{file_txt}")
+    if not lines:
+        return
+    heading = (
+        "\n## Prerequisite Tasks\n"
+        if mesajlar.get_lang() == "en"
+        else "\n## Önceki Görevler\n"
+    )
+    gemini_path = os.path.join(task_dir, "GEMINI.md")
+    try:
+        with open(gemini_path, "a", encoding="utf-8") as gf:
+            gf.write(heading + "\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+def _wait_for_dependencies(
+    state_root: str,
+    task_dir: str,
+    meta: dict[str, Any],
+    deps: list[str],
+    rapor_path: str,
+    yanit_path: str,
+) -> bool:
+    """Block until prerequisite tasks succeed, or mark this task failed/cancelled."""
+    wait_start = time.time()
+    while True:
+        latest = ortam.load_meta(task_dir)
+        if latest and latest.get("durum") == "iptal":
+            return False
+
+        all_done = True
+        for dep in deps:
+            dep_dir = os.path.join(state_root, dep)
+            dep_meta = ortam.load_meta(dep_dir)
+            if dep_meta is None:
+                dep_status = "kayip"
+            else:
+                dep_status = ortam.effective_task_status(dep_meta)
+            if dep_status == "bitti":
+                continue
+            if dep_status in ("hata", "iptal", "kayip"):
+                meta["durum"] = "hata"
+                meta["hata"] = mesajlar.tr(
+                    "err_dep_failed", dep=dep, durum=dep_status
+                )
+                meta["sonra_bekleniyor"] = False
+                meta["son_adim"] = None
+                ortam.save_meta(task_dir, meta)
+                default_rapor = {
+                    "ozet": meta["hata"],
+                    "degisen_dosyalar": [],
+                    "calistirilan_testler": [],
+                    "acik_konular": [],
+                    "basarili": False,
+                }
+                with open(rapor_path, "w", encoding="utf-8") as rf:
+                    json.dump(default_rapor, rf, indent=2, ensure_ascii=False)
+                with open(yanit_path, "w", encoding="utf-8") as yf:
+                    yf.write("")
+                return False
+            all_done = False
+
+        if all_done:
+            break
+        elapsed_w = time.time() - wait_start
+        time.sleep(0.05 if elapsed_w < 1.0 else 0.2)
+
+    _append_prereq_context(task_dir, state_root, deps)
+    meta["sonra_bekleniyor"] = False
+    meta["son_adim"] = None
+    meta["baslangic_zamani"] = datetime.now().isoformat()
+    ortam.save_meta(task_dir, meta)
+    return True
+
+
 def run_bekci(etiket: str) -> None:
     """
     Arka planda çalışan bekçi süreç (`ajan _bekci ETIKET`).
@@ -70,9 +170,22 @@ def run_bekci(etiket: str) -> None:
     meta["bekci_pid"] = os.getpid()
     ortam.save_meta(task_dir, meta)
 
-    agy_bin = ortam.get_agy_binary()
-
     tur = meta.get("tur", 1)
+    deps = meta.get("sonra")
+    if tur == 1 and isinstance(deps, list) and deps:
+        if not _wait_for_dependencies(
+            state_root,
+            task_dir,
+            meta,
+            [str(d) for d in deps],
+            rapor_path,
+            yanit_path,
+        ):
+            latest = ortam.load_meta(task_dir)
+            sys.exit(0 if (latest and latest.get("durum") == "iptal") else 1)
+        start_time = time.time()
+
+    agy_bin = ortam.get_agy_binary()
     if tur == 1:
         pointer_prompt = mesajlar.tr("pointer_prompt_turn1")
     else:
@@ -169,19 +282,77 @@ def run_bekci(etiket: str) -> None:
     hata_file = open(hata_path, "a", encoding="utf-8")
     olaylar_file = open(olaylar_path, "a", encoding="utf-8")
 
+    last_activity = [time.time()]
+    bg_idle_wait = [False]
+    idle_timed_out = [False]
+    stop_watchdog = threading.Event()
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+
     def read_stderr() -> None:
         assert agy_proc is not None
         assert agy_proc.stderr is not None
         for err_line in iter(agy_proc.stderr.readline, ""):
+            last_activity[0] = time.time()
             hata_file.write(err_line)
             hata_file.flush()
             if rapor._is_benign_stderr_status(err_line):
+                bg_idle_wait[0] = True
                 with meta_lock:
                     meta["son_adim"] = mesajlar.tr("step_waiting_bg")
                     ortam.save_meta(task_dir, meta)
 
     stderr_thread = threading.Thread(target=read_stderr, daemon=True)
     stderr_thread.start()
+
+    raw_idle = meta.get("hareketsiz_sure")
+    idle_limit = (
+        float(raw_idle)
+        if isinstance(raw_idle, (int, float))
+        and not isinstance(raw_idle, bool)
+        and float(raw_idle) > 0
+        else 0.0
+    )
+
+    def idle_watchdog() -> None:
+        assert agy_proc is not None
+        poll_s = min(0.2, max(0.05, idle_limit / 4.0))
+        while not stop_watchdog.wait(poll_s):
+            if agy_proc.poll() is not None:
+                break
+            if bg_idle_wait[0]:
+                continue
+            if os.path.isfile(kopru_db) and baton_kopru.bekleyen_sorulari_getir(
+                kopru_db, etiket=etiket
+            ):
+                continue
+            if (time.time() - last_activity[0]) >= idle_limit:
+                idle_timed_out[0] = True
+                try:
+                    pgid = os.getpgid(agy_proc.pid)
+                    os.killpg(pgid, signal.SIGTERM)
+                except Exception:
+                    try:
+                        agy_proc.terminate()
+                    except Exception:
+                        pass
+                kill_deadline = time.time() + 1.5
+                while time.time() < kill_deadline and agy_proc.poll() is None:
+                    time.sleep(0.05)
+                if agy_proc.poll() is None:
+                    try:
+                        pgid = os.getpgid(agy_proc.pid)
+                        os.killpg(pgid, signal.SIGKILL)
+                    except Exception:
+                        try:
+                            agy_proc.kill()
+                        except Exception:
+                            pass
+                break
+
+    watchdog_thread: threading.Thread | None = None
+    if idle_limit > 0:
+        watchdog_thread = threading.Thread(target=idle_watchdog, daemon=True)
+        watchdog_thread.start()
 
     final_response = ""
     structured_output: dict[str, Any] | None = None
@@ -197,6 +368,8 @@ def run_bekci(etiket: str) -> None:
 
     assert agy_proc.stdout is not None
     for line in iter(agy_proc.stdout.readline, ""):
+        last_activity[0] = time.time()
+        bg_idle_wait[0] = False
         olaylar_file.write(line)
         olaylar_file.flush()
 
@@ -309,6 +482,9 @@ def run_bekci(etiket: str) -> None:
                             )
 
     agy_proc.wait()
+    stop_watchdog.set()
+    if watchdog_thread is not None:
+        watchdog_thread.join(timeout=2.0)
     stderr_thread.join(timeout=2.0)
     hata_file.close()
     olaylar_file.close()
@@ -320,6 +496,9 @@ def run_bekci(etiket: str) -> None:
     latest_meta = ortam.load_meta(task_dir)
     if latest_meta and latest_meta.get("durum") == "iptal":
         meta["durum"] = "iptal"
+    elif idle_timed_out[0]:
+        meta["durum"] = "hata"
+        meta["hata"] = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
     else:
         if result_status == "SUCCESS" and final_response.strip():
             meta["durum"] = "bitti"

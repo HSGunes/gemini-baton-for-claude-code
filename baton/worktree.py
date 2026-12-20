@@ -417,3 +417,250 @@ def collect_task_diff(
         "stat": stat_text,
         "diff": diff_text,
     }
+
+
+def _run_git_bytes(
+    repo_or_dir: str,
+    args: list[str],
+    *,
+    input_bytes: bytes | None = None,
+    timeout: float = 30.0,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a git command preserving exact bytes (for binary patches)."""
+    return subprocess.run(
+        ["git", "-C", repo_or_dir, *args],
+        input=input_bytes,
+        capture_output=True,
+        timeout=timeout,
+    )
+
+
+def _ensure_commit_in_worktree(wt_path: str, etiket: str) -> tuple[bool, str]:
+    """Commit any uncommitted/untracked changes inside the task worktree."""
+    status_proc = _run_git(wt_path, ["status", "--porcelain"], timeout=10.0)
+    if status_proc.returncode != 0:
+        return False, (status_proc.stderr or status_proc.stdout).strip()
+    if not status_proc.stdout.strip():
+        return True, ""
+
+    add_proc = _run_git(wt_path, ["add", "-A"], timeout=15.0)
+    if add_proc.returncode != 0:
+        return False, (add_proc.stderr or add_proc.stdout).strip()
+
+    name_proc = _run_git(wt_path, ["config", "user.name"], timeout=5.0)
+    email_proc = _run_git(wt_path, ["config", "user.email"], timeout=5.0)
+    identity_args: list[str] = []
+    if not name_proc.stdout.strip():
+        identity_args.extend(["-c", "user.name=Baton"])
+    if not email_proc.stdout.strip():
+        identity_args.extend(["-c", "user.email=baton@local"])
+
+    commit_proc = _run_git(
+        wt_path,
+        [*identity_args, "commit", "-m", f"baton({etiket}): task changes"],
+        timeout=20.0,
+    )
+    if commit_proc.returncode != 0:
+        return False, (commit_proc.stderr or commit_proc.stdout).strip()
+    return True, ""
+
+
+def apply_worktree(
+    meta: dict[str, Any],
+    task_dir: str,
+    *,
+    yontem: str = "patch",
+    onizle: bool = False,
+    temizle: bool = False,
+) -> dict[str, Any]:
+    """Safely apply changes from a task's isolated git worktree to the main repo."""
+    wt_path_raw = meta.get("worktree_path")
+    repo_root_raw = meta.get("worktree_repo_root") or meta.get("git_repo_root")
+    wt_branch = str(meta.get("worktree_branch") or "")
+    etiket = str(meta.get("etiket") or "")
+    base_sha = str(meta.get("git_base_sha") or "HEAD")
+
+    if (
+        not wt_path_raw
+        or not repo_root_raw
+        or not os.path.isdir(str(wt_path_raw))
+        or not os.path.isdir(str(repo_root_raw))
+    ):
+        return {"ok": False, "error_key": "err_apply_no_worktree"}
+
+    wt_path = str(wt_path_raw)
+    repo_root = str(repo_root_raw)
+    diff_info = collect_task_diff(meta, task_dir, stat_only=False)
+    if not diff_info.get("has_changes"):
+        return {
+            "ok": True,
+            "no_changes": True,
+            "yontem": yontem,
+            "files": [],
+            "cleaned": False,
+        }
+
+    dirty_main = git_dirty_files(repo_root)
+    if dirty_main:
+        return {
+            "ok": False,
+            "error_key": "err_apply_dirty_repo",
+            "dirty": dirty_main,
+        }
+
+    files = list(diff_info.get("files") or [])
+    untracked = list(diff_info.get("untracked") or [])
+
+    if yontem == "patch":
+        patch_proc = _run_git_bytes(wt_path, ["diff", "--binary", base_sha])
+        if patch_proc.returncode != 0:
+            return {
+                "ok": False,
+                "error_key": "err_apply_conflict",
+                "detail": patch_proc.stderr.decode("utf-8", errors="replace").strip(),
+            }
+        patch_bytes = patch_proc.stdout
+        collisions = [
+            rel
+            for rel in untracked
+            if os.path.lexists(os.path.join(repo_root, rel))
+        ]
+        if collisions:
+            return {
+                "ok": False,
+                "error_key": "err_apply_conflict",
+                "detail": f"existing untracked target(s): {', '.join(collisions)}",
+            }
+        if patch_bytes:
+            check_proc = _run_git_bytes(
+                repo_root, ["apply", "--check", "-"], input_bytes=patch_bytes
+            )
+            if check_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": check_proc.stderr.decode(
+                        "utf-8", errors="replace"
+                    ).strip(),
+                }
+        if onizle:
+            return {
+                "ok": True,
+                "dry_run": True,
+                "yontem": "patch",
+                "files": files,
+                "untracked": untracked,
+                "cleaned": False,
+                "branch": wt_branch,
+            }
+        if patch_bytes:
+            apply_proc = _run_git_bytes(
+                repo_root, ["apply", "-"], input_bytes=patch_bytes
+            )
+            if apply_proc.returncode != 0:
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": apply_proc.stderr.decode(
+                        "utf-8", errors="replace"
+                    ).strip(),
+                }
+        for rel in untracked:
+            src = os.path.join(wt_path, rel)
+            dst = os.path.join(repo_root, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+    else:
+        if not wt_branch:
+            return {"ok": False, "error_key": "err_apply_no_worktree"}
+        if onizle:
+            patch_parts = _run_git_bytes(wt_path, ["diff", "--binary", base_sha])
+            if patch_parts.returncode != 0:
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": patch_parts.stderr.decode(
+                        "utf-8", errors="replace"
+                    ).strip(),
+                }
+            collisions = [
+                rel
+                for rel in untracked
+                if os.path.lexists(os.path.join(repo_root, rel))
+            ]
+            if collisions:
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": f"existing untracked target(s): {', '.join(collisions)}",
+                }
+            if patch_parts.stdout:
+                check_proc = _run_git_bytes(
+                    repo_root,
+                    ["apply", "--check", "-"],
+                    input_bytes=patch_parts.stdout,
+                )
+                if check_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error_key": "err_apply_conflict",
+                        "detail": check_proc.stderr.decode(
+                            "utf-8", errors="replace"
+                        ).strip(),
+                    }
+            return {
+                "ok": True,
+                "dry_run": True,
+                "yontem": yontem,
+                "files": files,
+                "untracked": untracked,
+                "cleaned": False,
+                "branch": wt_branch,
+            }
+
+        ok_commit, commit_err = _ensure_commit_in_worktree(wt_path, etiket)
+        if not ok_commit:
+            return {
+                "ok": False,
+                "error_key": "err_apply_conflict",
+                "detail": commit_err,
+            }
+
+        if yontem == "merge":
+            merge_cmd = ["merge", "--no-ff", "--no-edit", wt_branch]
+        else:
+            merge_cmd = ["merge", "--squash", wt_branch]
+        merge_proc = _run_git(repo_root, merge_cmd, timeout=30.0)
+        if merge_proc.returncode != 0:
+            git_dir_proc = _run_git(
+                repo_root, ["rev-parse", "--git-dir"], timeout=5.0
+            )
+            git_dir_rel = git_dir_proc.stdout.strip() or ".git"
+            git_dir_abs = (
+                git_dir_rel
+                if os.path.isabs(git_dir_rel)
+                else os.path.join(repo_root, git_dir_rel)
+            )
+            if os.path.exists(os.path.join(git_dir_abs, "MERGE_HEAD")):
+                _run_git(repo_root, ["merge", "--abort"], timeout=10.0)
+            else:
+                _run_git(repo_root, ["reset", "--merge"], timeout=10.0)
+            detail = (merge_proc.stderr or merge_proc.stdout).strip()
+            return {
+                "ok": False,
+                "error_key": "err_apply_conflict",
+                "detail": detail,
+            }
+
+    cleaned = False
+    if temizle and not onizle:
+        cleaned = remove_worktree(repo_root, wt_path)
+
+    return {
+        "ok": True,
+        "yontem": yontem,
+        "files": files,
+        "untracked": untracked,
+        "cleaned": cleaned,
+        "branch": wt_branch,
+    }
