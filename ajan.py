@@ -20,6 +20,7 @@ from baton import (
     istatistik,
     izinler,
     katalog,
+    kota,
     mesajlar,
     ortam,
     rapor,
@@ -172,6 +173,16 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
         ),
     ),
     (
+        kota,
+        (
+            "QUOTA_CACHE_FILENAME",
+            "QUOTA_CACHE_TTL",
+            "get_quota_warn_threshold",
+            "fetch_agy_quota",
+            "format_quota_brief",
+        ),
+    ),
+    (
         cli,
         (
             "cmd_baslat",
@@ -192,6 +203,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "cmd_izle",
             "cmd_iptal",
             "cmd_temizle",
+            "cmd_sikistir",
             "cmd_izin_kontrol",
             "cmd_modeller",
             "cmd_yanitla",

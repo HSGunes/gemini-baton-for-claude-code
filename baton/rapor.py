@@ -185,8 +185,8 @@ def build_gemini_md(
             f"{worktree_line}"
             "- Do not delete unrequested files; do not relax tests; "
             "do not use external memory/vault tools and ignore unrelated global personal rules.\n"
-            "- Read the code first and choose a clean design. If the task conflicts with the codebase, "
-            "report it in acik_konular instead of hacking around it (basarili: false if blocked).\n"
+            "- Read code first (discover paths via find_by_name/list_dir before read_file) and design cleanly. "
+            "Report codebase conflicts in acik_konular instead of hacking around them (basarili: false if blocked).\n"
             f"{kopru_line}"
             f"{extra_line}"
             f"{json_line}"
@@ -239,8 +239,8 @@ def build_gemini_md(
         f"{worktree_line}"
         "- İstenmeyen dosya silme; mevcut testleri gevşetme; "
         "harici hafıza/vault kullanma ve görev dışı global kişisel kuralları yok say.\n"
-        "- Önce kodu incele, iç tasarımı temiz kur. Görevde çelişki veya engel görürsen "
-        "uydurma yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
+        "- Önce kodu incele (read_file öncesi find_by_name/list_dir ile yolları doğrula), temiz tasarla. "
+        "Çelişki/engel görürsen yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
         f"{kopru_line}"
         f"{extra_line}"
         f"{json_line}"
@@ -454,7 +454,14 @@ def extract_denied_actions(res: Any, ev: Any = None) -> list[str]:
             text = item.strip()
         elif isinstance(item, dict):
             parts: list[str] = []
-            for key in ("action", "tool", "tool_name", "command", "path"):
+            for key in (
+                "action",
+                "display_name",
+                "tool",
+                "tool_name",
+                "command",
+                "path",
+            ):
                 val = item.get(key)
                 if isinstance(val, str) and val.strip():
                     parts.append(val.strip())

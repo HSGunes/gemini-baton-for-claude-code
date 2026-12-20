@@ -9,7 +9,7 @@ import shutil
 import sys
 from typing import Any
 
-from baton import katalog, mesajlar, ortam, yapilandirma
+from baton import katalog, kota, mesajlar, ortam, yapilandirma
 import baton_kopru
 
 
@@ -119,6 +119,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     except ValueError as e:
         cfg_err = str(e)
 
+    quota_info = kota.fetch_agy_quota(state_root) if agy_path else None
     core_ok = bool(py_ok and agy_path and settings_valid and cfg_err is None)
     return {
         "ok": core_ok,
@@ -128,6 +129,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
             "path": agy_path,
             "cached_models": model_count,
         },
+        "quota": quota_info,
         "claude": {"ok": bool(claude_path), "path": claude_path},
         "settings": {
             "ok": settings_valid,
@@ -180,6 +182,16 @@ def cmd_doktor(args: argparse.Namespace) -> None:
     print(
         f"[{_mark(agy_info['ok'])}] agy: {agy_tail} (cache: {agy_info['cached_models']})"
     )
+    quota_brief = kota.format_quota_brief(report.get("quota"))
+    if quota_brief:
+        q_5h = (report.get("quota") or {}).get("gemini_5h")
+        thresh = kota.get_quota_warn_threshold()
+        q_lbl = (
+            "WARN"
+            if (q_5h is not None and thresh > 0 and float(q_5h) < thresh)
+            else "OK"
+        )
+        print(f"[{q_lbl}] quota: {quota_brief}")
     cl_info = report["claude"]
     print(f"[{_mark(cl_info['ok'])}] claude: {cl_info['path'] or 'not found'}")
     st_info = report["settings"]

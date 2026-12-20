@@ -21,6 +21,7 @@ import os
 import re
 import select
 import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -1068,23 +1069,57 @@ def get_claude_binary() -> str:
     return os.environ.get("AJAN_CLAUDE", "claude")
 
 
-def _infer_cwd_from_files(cleaned_files: list[str]) -> str:
-    """Dosya listesinden Read/Grep/Glob araçları için uygun ortak çalışma dizinini çıkarır."""
+def _infer_cwd_and_add_dirs(cleaned_files: list[str]) -> tuple[str | None, list[str]]:
+    """Dosya listesinden güvenli cwd ve ek --add-dir dizinlerini çıkarır (asla '/' veya $HOME'a genişlemez)."""
     parents: list[str] = []
+    seen: set[str] = set()
     for raw in cleaned_files:
         cand = os.path.abspath(os.path.expanduser(raw))
-        if os.path.isdir(cand):
-            parents.append(cand)
-        elif os.path.exists(cand):
-            parents.append(os.path.dirname(cand) or os.getcwd())
+        p_dir = cand if os.path.isdir(cand) else (
+            os.path.dirname(cand) if os.path.exists(cand) else ""
+        )
+        if p_dir and os.path.isdir(p_dir):
+            real_p = os.path.realpath(p_dir)
+            if real_p not in seen:
+                seen.add(real_p)
+                parents.append(real_p)
+    home_real = os.path.realpath(os.path.expanduser("~"))
     if parents:
         try:
             common = os.path.commonpath(parents)
-            if os.path.isdir(common):
-                return common
         except ValueError:
-            pass
-    return os.getcwd()
+            common = ""
+        if (
+            common
+            and os.path.isdir(common)
+            and common != os.path.sep
+            and common != home_real
+        ):
+            return common, []
+        return parents[0], parents[1:]
+    cur = os.getcwd()
+    return (cur if cur != os.path.sep else None), []
+
+
+def _parse_claude_json_output(raw_out: str) -> dict[str, Any] | None:
+    if not raw_out:
+        return None
+    try:
+        cand = json.loads(raw_out)
+        if isinstance(cand, dict):
+            return cand
+    except ValueError:
+        pass
+    for line in reversed(raw_out.splitlines()):
+        stripped = line.strip()
+        if stripped.startswith("{") and stripped.endswith("}"):
+            try:
+                cand = json.loads(stripped)
+                if isinstance(cand, dict):
+                    return cand
+            except ValueError:
+                continue
+    return None
 
 
 def claude_danis_calistir(
@@ -1099,6 +1134,8 @@ def claude_danis_calistir(
     db_path: str | None = None,
     progress_cb: Any = None,
     progress_interval: float = 2.0,
+    max_budget_usd: float | None = None,
+    fallback_model: str = "",
 ) -> dict[str, Any]:
     """
     Başsız Claude Code (`claude -p`) ile salt-okunur (`--permission-mode plan`)
@@ -1130,6 +1167,7 @@ def claude_danis_calistir(
     ]
 
     cwd: str | None = None
+    extra_add_dirs: list[str] = []
     if calisma_dizini and calisma_dizini.strip():
         cand = os.path.abspath(os.path.expanduser(calisma_dizini.strip()))
         if not os.path.isdir(cand):
@@ -1141,7 +1179,7 @@ def claude_danis_calistir(
             return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
         cwd = cand
     elif cleaned_files:
-        cwd = _infer_cwd_from_files(cleaned_files)
+        cwd, extra_add_dirs = _infer_cwd_and_add_dirs(cleaned_files)
 
     chosen_model = (
         model.strip()
@@ -1153,6 +1191,21 @@ def claude_danis_calistir(
         if effort and effort.strip()
         else os.environ.get("AJAN_CLAUDE_EFFORT", "low").strip() or "low"
     )
+    chosen_fallback = (
+        fallback_model.strip()
+        if fallback_model and fallback_model.strip()
+        else os.environ.get("BATON_CLAUDE_FALLBACK_MODEL", "").strip()
+    )
+    eff_budget: float | None = max_budget_usd
+    if eff_budget is None:
+        raw_b = os.environ.get("BATON_CLAUDE_MAX_BUDGET_USD", "").strip()
+        if raw_b:
+            try:
+                val_b = float(raw_b)
+                if val_b > 0:
+                    eff_budget = val_b
+            except ValueError:
+                pass
 
     prompt_parts = [
         _t(
@@ -1187,9 +1240,22 @@ def claude_danis_calistir(
         "--output-format",
         "json",
         "--disable-slash-commands",
+        "--strict-mcp-config",
+        "--safe-mode",
+        "--restricted",
+        "--permission-prompts",
+        "none",
     ]
+    for ad in extra_add_dirs:
+        cmd.extend(["--add-dir", ad])
     if oturum_id and oturum_id.strip():
         cmd.extend(["--resume", oturum_id.strip()])
+    else:
+        cmd.append("--no-session-persistence")
+    if eff_budget is not None and float(eff_budget) > 0:
+        cmd.extend(["--max-budget-usd", str(eff_budget)])
+    if chosen_fallback:
+        cmd.extend(["--fallback-model", chosen_fallback])
 
     child_env = dict(os.environ)
     child_env["BATON_DEPTH"] = str(depth + 1)
@@ -1211,6 +1277,7 @@ def claude_danis_calistir(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
+                start_new_session=True,
             )
             comm_result: dict[str, str] = {"out": "", "err": ""}
             done_evt = threading.Event()
@@ -1233,9 +1300,12 @@ def claude_danis_calistir(
                 if remaining <= 0:
                     timed_out = True
                     try:
-                        proc.kill()
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
                     except OSError:
-                        pass
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
                     reader_thread.join(timeout=2.0)
                     break
                 if done_evt.wait(min(prog_step, remaining)):
@@ -1273,23 +1343,16 @@ def claude_danis_calistir(
             stderr_text = run_proc.stderr or ""
     except subprocess.TimeoutExpired:
         err = (
-            f"Claude advisory call timed out ({zaman_asimi}s)."
+            f"Claude advisory call timed out ({eff_timeout}s)."
             if get_lang() == "en"
-            else f"Claude danışmanlık çağrısı zaman aşımına uğradı ({zaman_asimi}s)."
+            else f"Claude danışmanlık çağrısı zaman aşımına uğradı ({eff_timeout}s)."
         )
         return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
     except OSError as e:
         return {"basarili": False, "yanit": "", "hata": str(e), "oturum_id": None}
 
     raw_out = stdout_text.strip()
-    parsed: dict[str, Any] | None = None
-    if raw_out:
-        try:
-            cand_json = json.loads(raw_out)
-            if isinstance(cand_json, dict):
-                parsed = cand_json
-        except ValueError:
-            parsed = None
+    parsed = _parse_claude_json_output(raw_out)
 
     elapsed_ms = round((time.monotonic() - t0) * 1000)
     cost_usd = parsed.get("total_cost_usd") if parsed else None

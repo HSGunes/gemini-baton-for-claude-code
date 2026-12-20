@@ -13,7 +13,14 @@ from typing import Any
 from baton import mesajlar, ortam
 
 # Kalite sırası elle belirlenir, isimden tahmin edilmez.
-PREFERRED_FAMILIES: list[str] = ["neon", "carbon", "hydrogen", "argon", "flash"]
+PREFERRED_FAMILIES: list[str] = [
+    "neon",
+    "carbon",
+    "hydrogen",
+    "helium",
+    "argon",
+    "flash",
+]
 
 LEVEL_ORDER: tuple[str, ...] = ("xhigh", "high", "medium", "low")
 

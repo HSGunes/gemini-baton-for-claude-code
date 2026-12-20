@@ -236,6 +236,9 @@ def run_bekci(etiket: str) -> None:
     if meta.get("sandbox"):
         cmd.append("--sandbox")
 
+    if not meta.get("yaz"):
+        cmd.extend(["--mode", "plan"])
+
     oturum_ayarlari = meta.get("oturum_ayarlari")
     if oturum_ayarlari and os.path.isfile(str(oturum_ayarlari)):
         cmd.extend(["--settings", str(oturum_ayarlari)])

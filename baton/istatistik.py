@@ -13,7 +13,7 @@ import time
 from typing import Any
 import urllib.parse
 
-from baton import mesajlar, ortam
+from baton import kota, mesajlar, ortam
 import baton_kopru
 
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
@@ -95,27 +95,59 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
         return "iptal"
     if durum == "kayip":
         return "surec_kayip"
-    hata_txt = str(meta.get("hata") or "").lower()
-    if not hata_txt:
+    hata_txt = str(meta.get("hata") or "").strip().lower()
+    extra_parts: list[str] = []
+    if not hata_txt or hata_txt in ("error", "hata", "bilinmeyen hata"):
         hata_log = os.path.join(task_dir, "hata.log")
         if os.path.isfile(hata_log):
             try:
                 with open(
                     hata_log, "r", encoding="utf-8", errors="replace"
                 ) as f:
-                    hata_txt = f.read()[-2000:].lower()
+                    extra_parts.append(f.read()[-2000:].lower())
             except OSError:
                 pass
-    if any(
-        k in hata_txt
-        for k in (
-            "token bütçesi",
-            "token budget",
-        )
-    ):
+    rapor_path = os.path.join(task_dir, "rapor.json")
+    if os.path.isfile(rapor_path):
+        try:
+            with open(rapor_path, "r", encoding="utf-8") as rf:
+                rdata = json.load(rf)
+            if isinstance(rdata, dict):
+                ozet = rdata.get("ozet")
+                if isinstance(ozet, str) and ozet.strip():
+                    extra_parts.append(ozet.lower())
+                acik = rdata.get("acik_konular")
+                if isinstance(acik, list):
+                    extra_parts.extend(
+                        str(a).lower() for a in acik if isinstance(a, str)
+                    )
+        except Exception:
+            pass
+    combined = "\n".join([hata_txt, *extra_parts])
+    if any(k in combined for k in ("token bütçesi", "token budget")):
         return "token_butcesi"
     if any(
-        k in hata_txt
+        k in combined
+        for k in (
+            "stream was interrupted",
+            "stream interrupted",
+            "akış kesildi",
+        )
+    ):
+        return "stream_kesildi"
+    if any(
+        k in combined
+        for k in (
+            "tls",
+            "connection reset",
+            "econnreset",
+            "network error",
+            "socket hang up",
+        )
+    ):
+        return "ag_hatasi"
+    if any(
+        k in combined
         for k in (
             "hareketsizlik",
             "idle timeout",
@@ -126,7 +158,7 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
     ):
         return "zaman_asimi"
     if any(
-        k in hata_txt
+        k in combined
         for k in (
             "invalid model",
             "quota",
@@ -140,13 +172,13 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
         )
     ):
         return "model_kota"
-    if any(k in hata_txt for k in ("boş yanıt", "empty response")):
+    if any(k in combined for k in ("boş yanıt", "empty response")):
         return "bos_yanit"
     if any(
-        k in hata_txt for k in ("permission", "izin", "denied")
+        k in combined for k in ("permission", "izin", "denied")
     ) or bool(meta.get("reddedilen_eylemler")):
         return "izin_reddi"
-    if "agy çıkış kodu" in hata_txt or "exit code" in hata_txt:
+    if "agy çıkış kodu" in combined or "exit code" in combined:
         return "agy_cikis"
     return "diger"
 
@@ -169,6 +201,9 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
     tur_toplam = 0
     sure_toplam = 0.0
     token_toplam = 0
+    input_token_toplam = 0
+    thinking_token_toplam = 0
+    cache_read_token_toplam = 0
 
     if os.path.isdir(state_root):
         for entry in sorted(os.listdir(state_root)):
@@ -202,6 +237,12 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                 else 0
             )
             token_toplam += tok
+            if isinstance(tok_dict, dict):
+                input_token_toplam += int(tok_dict.get("input_tokens") or 0)
+                thinking_token_toplam += int(tok_dict.get("thinking_tokens") or 0)
+                cache_read_token_toplam += int(
+                    tok_dict.get("cache_read_tokens") or 0
+                )
 
             is_ok = False
             if durum != "calisiyor":
@@ -261,11 +302,19 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         baton_kopru.get_kopru_db_path(state_root)
     )
 
+    cache_denom = input_token_toplam + cache_read_token_toplam
+    cache_hit_pct = (
+        round((cache_read_token_toplam / cache_denom) * 100.0, 1)
+        if cache_denom > 0
+        else 0.0
+    )
+
     recent_errors.sort(key=lambda pair: pair[0], reverse=True)
     return {
         "pencere_gun": gun,
         "toplam": toplam,
         "durumlar": dict(durumlar),
+        "iptal_sayisi": int(durumlar.get("iptal", 0)),
         "tamamlanan": tamamlanan,
         "basarili": basarili,
         "basari_orani": round((basarili / tamamlanan) * 100.0, 1)
@@ -278,6 +327,9 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         "ortalama_tur": round(tur_toplam / toplam, 2) if toplam else 0.0,
         "ortalama_sure_s": round(sure_toplam / toplam, 2) if toplam else 0.0,
         "toplam_token": token_toplam,
+        "thinking_token_toplam": thinking_token_toplam,
+        "cache_read_token_toplam": cache_read_token_toplam,
+        "cache_isabet_orani": cache_hit_pct,
         "modeller": modeller,
         "hata_kategorileri": dict(error_counter.most_common()),
         "son_hatalar": [item for _, item in recent_errors[:10]],
@@ -439,9 +491,11 @@ def collect_dashboard_snapshot(
         key=lambda t: (0 if t["durum"] == "calisiyor" else 1, -t["ts"], t["etiket"])
     )
     aktif_sayisi = sum(1 for t in tasks if t["durum"] == "calisiyor")
+    quota_brief = kota.format_quota_brief(kota.fetch_agy_quota(state_root))
     return {
         "zaman": datetime.now().strftime("%H:%M:%S"),
         "aktif": aktif_sayisi,
+        "kota": quota_brief,
         "gorevler": tasks[:max_tasks],
         "bekleyen_sorular": pending_questions,
         "pano": board_entries,
@@ -476,6 +530,8 @@ def render_dashboard_frame(
         aktif=snapshot.get("aktif", 0),
         soru=len(questions),
     )
+    if snapshot.get("kota"):
+        header = f"{header}  |  {snapshot['kota']}"
     lines = [_colorize(header, _ANSI_BOLD + _ANSI_CYAN, use_ansi), ""]
 
     lines.append(_colorize(mesajlar.tr("dash_tasks"), _ANSI_BOLD, use_ansi))

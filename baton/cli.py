@@ -21,6 +21,7 @@ from baton import (
     istatistik,
     izinler,
     katalog,
+    kota,
     mesajlar,
     ortam,
     rapor,
@@ -604,6 +605,22 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         if isinstance(last_cp, dict) and last_cp.get("sha"):
             initial_meta["aktif_checkpoint_sha"] = str(last_cp["sha"])
     ortam.save_meta(task_dir, initial_meta)
+
+    # İsteğe bağlı fail-open kota ön uyarısı (sıcak önbellek 0ms; canlı sorgu AJAN_KOTA_KONTROL/AJAN_KOTA_UYARI ile)
+    q_thresh = kota.get_quota_warn_threshold()
+    if q_thresh > 0:
+        live_quota = (
+            os.environ.get("AJAN_KOTA_KONTROL", "").strip().lower()
+            in ("1", "true", "yes")
+            or bool(os.environ.get("AJAN_KOTA_UYARI", "").strip())
+        )
+        q_info = kota.fetch_agy_quota(state_root, cache_only=not live_quota)
+        q_5h = q_info.get("gemini_5h") if isinstance(q_info, dict) else None
+        if q_5h is not None and float(q_5h) < q_thresh:
+            print(
+                mesajlar.tr("warn_low_quota", pct=round(float(q_5h) * 100.0)),
+                file=sys.stderr,
+            )
 
     # 6. Bekçi sürecini başlat
     bekci_proc = subprocess.Popen(
@@ -2064,6 +2081,17 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                         branch_name=str(meta.get("worktree_branch") or ""),
                         etiket=str(meta.get("etiket") or entry),
                     )
+                cid = str(meta.get("conversation_id") or "").strip()
+                keep_agy = bool(getattr(args, "agy_temizleme", False))
+                if cid and not keep_agy:
+                    try:
+                        subprocess.run(
+                            [ortam.get_agy_binary(), "conversations", "clean", cid, "-y"],
+                            capture_output=True,
+                            timeout=5.0,
+                        )
+                    except Exception:
+                        pass
                 if wt_transferred_alive:
                     # Devredilen worktree alt dizini yeni görev tarafından kullanılıyor olabilir; yalnız üst dosyaları sil.
                     for item in os.listdir(tdir):
@@ -2096,6 +2124,46 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                 pano=db_cleaned.get("pano", 0),
             )
         )
+
+
+def cmd_sikistir(args: argparse.Namespace) -> None:
+    """Bitmiş bir görevin agy oturumunu `agy conversations compact` ile sıkıştırır."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+        print(mesajlar.tr("err_task_not_finished", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    cid = str(meta.get("conversation_id") or "").strip()
+    if not cid:
+        print(mesajlar.tr("err_no_conv_id", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if not ortam._require_agy_binary():
+        sys.exit(1)
+    try:
+        proc = subprocess.run(
+            [ortam.get_agy_binary(), "conversations", "compact", cid, "-y"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=60.0,
+        )
+    except Exception as e:
+        print(mesajlar.tr("err_compact_failed", detail=e), file=sys.stderr)
+        sys.exit(1)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+        print(mesajlar.tr("err_compact_failed", detail=detail), file=sys.stderr)
+        sys.exit(1)
+    print(mesajlar.tr("compact_done", etiket=etiket, cid=cid))
 
 
 def cmd_izin_kontrol(args: argparse.Namespace) -> None:
@@ -2423,6 +2491,8 @@ def cmd_claude(args: argparse.Namespace) -> None:
         oturum_id=getattr(args, "oturum_id", "") or "",
         zaman_asimi=eff_to,
         db_path=db_path,
+        max_budget_usd=getattr(args, "max_budget_usd", None),
+        fallback_model=getattr(args, "fallback_model", "") or "",
     )
     if getattr(args, "json", False):
         print(json.dumps(sonuc, indent=2, ensure_ascii=False))
@@ -3130,6 +3200,22 @@ def main() -> None:
         default=7,
         help=mesajlar.tr("help_arg_gun"),
     )
+    p_temizle.add_argument(
+        "--agy-temizleme",
+        "--keep-agy-sessions",
+        dest="agy_temizleme",
+        action="store_true",
+        help=mesajlar.tr("help_arg_keep_agy_sessions"),
+    )
+
+    # 8b. sikistir
+    p_sikistir = subparsers.add_parser(
+        "sikistir",
+        aliases=["compact"],
+        help=mesajlar.tr("help_cmd_sikistir"),
+        description=mesajlar.tr("help_cmd_sikistir"),
+    )
+    p_sikistir.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
 
     # 9. izin
     p_izin = subparsers.add_parser(
@@ -3351,6 +3437,19 @@ def main() -> None:
         default=None,
     )
     p_claude.add_argument(
+        "--max-budget-usd",
+        dest="max_budget_usd",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_max_budget_usd"),
+    )
+    p_claude.add_argument(
+        "--fallback-model",
+        dest="fallback_model",
+        default="",
+        help=mesajlar.tr("help_arg_fallback_model"),
+    )
+    p_claude.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
@@ -3463,6 +3562,8 @@ def main() -> None:
         "cancel": cmd_iptal,
         "temizle": cmd_temizle,
         "clean": cmd_temizle,
+        "sikistir": cmd_sikistir,
+        "compact": cmd_sikistir,
         "modeller": cmd_modeller,
         "models": cmd_modeller,
         "yanitla": cmd_yanitla,
