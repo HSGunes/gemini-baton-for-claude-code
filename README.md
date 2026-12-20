@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 106 tests running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 110 tests running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -125,7 +125,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--maks-token N`, `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
 | `mesaj gonder\|oku` | msg send\|read | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
@@ -134,7 +134,9 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG` |
 | `durum [<tag>]` | status | `--json` |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
-| `diff <tag>` | task git diff | `--stat`, `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
+| `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
+| `geri-al <tag>` (`rollback`) | roll back worktree round | `--tur N` (`--round N`), `--json` |
+| `incele` (`review`) | adversarial git-diff review | `--base REF`, `--odak TEXT`, `--etiket TAG`, `--maks-token N`, `--bekle` (always read-only, `--serbest-cikti`) |
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` |

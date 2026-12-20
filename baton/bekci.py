@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any
 
-from baton import katalog, mesajlar, ortam, rapor
+from baton import katalog, mesajlar, ortam, rapor, worktree
 import baton_kopru
 
 
@@ -387,6 +387,56 @@ def run_bekci(etiket: str) -> None:
     result_status = None
     result_duration = None
     result_error = ""
+    raw_token_limit = meta.get("maks_token")
+    token_limit = (
+        int(raw_token_limit)
+        if isinstance(raw_token_limit, (int, float))
+        and not isinstance(raw_token_limit, bool)
+        and int(raw_token_limit) > 0
+        else 0
+    )
+    token_exceeded = [False]
+    token_used_at_stop = [0]
+
+    def _terminate_agy_group() -> None:
+        assert agy_proc is not None
+        if agy_proc.poll() is not None:
+            return
+        try:
+            pgid = os.getpgid(agy_proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+        except Exception:
+            try:
+                agy_proc.terminate()
+            except Exception:
+                pass
+        kill_deadline = time.time() + 1.5
+        while time.time() < kill_deadline and agy_proc.poll() is None:
+            time.sleep(0.05)
+        if agy_proc.poll() is None:
+            try:
+                pgid = os.getpgid(agy_proc.pid)
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                try:
+                    agy_proc.kill()
+                except Exception:
+                    pass
+
+    def _check_token_budget() -> bool:
+        if token_limit <= 0 or token_exceeded[0]:
+            return False
+        tt = meta.get("token_toplami") or {}
+        cur_total = int(tt.get("total_tokens", 0) or 0)
+        if cur_total <= 0:
+            cur_total = int(tt.get("input_tokens", 0) or 0) + int(
+                tt.get("output_tokens", 0) or 0
+            )
+        if cur_total > token_limit:
+            token_exceeded[0] = True
+            token_used_at_stop[0] = cur_total
+            return True
+        return False
 
     yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
     calistirilan_komutlar: list[str] = list(
@@ -479,6 +529,10 @@ def run_bekci(etiket: str) -> None:
                             )
 
                 ortam.save_meta(task_dir, meta)
+                hit_budget = _check_token_budget()
+            if hit_budget:
+                _terminate_agy_group()
+                break
 
         elif event_type == "result":
             res = ev.get("result", {})
@@ -508,6 +562,10 @@ def run_bekci(etiket: str) -> None:
                             meta["token_toplami"][k] = max(
                                 meta["token_toplami"].get(k, 0), int(usage[k])
                             )
+                hit_budget = _check_token_budget()
+            if hit_budget:
+                _terminate_agy_group()
+                break
 
     agy_proc.wait()
     stop_watchdog.set()
@@ -533,6 +591,13 @@ def run_bekci(etiket: str) -> None:
     elif idle_timed_out[0]:
         meta["durum"] = "hata"
         meta["hata"] = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
+    elif token_exceeded[0]:
+        meta["durum"] = "hata"
+        meta["hata"] = mesajlar.tr(
+            "err_token_budget",
+            used=token_used_at_stop[0],
+            limit=token_limit,
+        )
     else:
         if result_status == "SUCCESS" and final_response.strip():
             meta["durum"] = "bitti"
@@ -619,6 +684,23 @@ def run_bekci(etiket: str) -> None:
         parsed_rapor["basarili"] = False
 
     ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
+
+    wt_cp_path = str(meta.get("worktree_path") or "")
+    if wt_cp_path and os.path.isdir(wt_cp_path) and not sigterm_received[0]:
+        try:
+            existing_cps = meta.get("checkpoints") or []
+            parent_sha = (
+                str(existing_cps[-1].get("sha") or "")
+                if existing_cps and isinstance(existing_cps[-1], dict)
+                else str(meta.get("git_base_sha") or "HEAD")
+            )
+            cp = worktree.create_round_checkpoint(
+                wt_cp_path, etiket, int(meta.get("tur", 1)), parent_sha
+            )
+            if cp is not None:
+                meta.setdefault("checkpoints", []).append(cp)
+        except Exception:
+            pass
 
     ortam.save_meta(task_dir, meta)
     baton_kopru.sorulari_iptal_et(

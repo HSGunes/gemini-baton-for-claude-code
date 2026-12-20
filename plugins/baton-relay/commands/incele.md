@@ -7,6 +7,6 @@ Delegate the following read-only review / diagnosis task to the `baton-relay:aja
 
 $ARGUMENTS
 
-- **Read-only mode**: omit `--yaz`, pass only `--oku <dir>`, and add `--serbest-cikti` (`--freeform`) when a free-form Markdown report is wanted (`baton doktor` checks environment health).
+- **Read-only mode**: omit `--yaz`, pass only `--oku <dir>`, and add `--serbest-cikti` (`--freeform`) when a free-form Markdown report is wanted (for git-diff adversarial reviews, prefer `/baton-relay:karsit-incele` / `baton incele`; `baton doktor` checks environment health).
 - Do not prescribe a fix in the brief; state the questions, relevant paths, and evidence expectations (file/line references, contradictions, or risk findings).
 - Gemini must not modify any files. When it returns, summarize findings by severity and mark suspicious or unverified claims separately.

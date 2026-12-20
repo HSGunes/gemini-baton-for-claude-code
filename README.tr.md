@@ -28,7 +28,7 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`).
 - **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). 106 test sahte `agy`/`claude` ile çalışır.
+- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). 110 test sahte `agy`/`claude` ile çalışır.
 - **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
 
 ## Ölçülmüş maliyet
@@ -115,7 +115,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--bekle` |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--bekle` |
 | `bekle [<etiket>...]` | `--zaman-asimi SANİYE` (çıkış `4`: çalışan görevden canlı soru geldi) |
 | `yanitla <etiket>` (`answer`, `reply`) | `-m METİN` (zorunlu), `--soru-id ID` |
 | `mesaj gonder\|oku` (`msg send\|read`) | `--alici`, `-m`, `--kanal`, `--konu`, `--tumu`, `--json` |
@@ -124,7 +124,9 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `mcp` | `--rol gemini\|claude\|hepsi`, `--etiket ETIKET` (stdio JSON-RPC 2.0 sunucusu) |
 | `durum [<etiket>]` | `--json` |
 | `rapor <etiket>` | `--ham` (ham yanıt), `--json` (yapısal rapor + köprü kayıtları) |
-| `diff <etiket>` | `--stat`, `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
+| `diff <etiket>` | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
+| `geri-al <etiket>` (`rollback`) | `--tur N` (`--round N`), `--json` (worktree'yi tur checkpoint'ine geri al) |
+| `incele` (`review`) | `--base REF`, `--odak METİN`, `--etiket ETIKET`, `--maks-token N`, `--bekle` (salt-okunur karşıt diff incelemesi) |
 | `denetle <etiket>` (`audit`) | `--siki` (`--strict`), `--json` (test gevşetme, kapsam, silme, maskeli gizli anahtar) |
 | `uygula <etiket>` (`apply`) | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` |

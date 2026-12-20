@@ -158,6 +158,15 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         if raw_idle is not None
         else cfg.get("hareketsiz_sure")
     )
+    raw_maks_token = getattr(args, "maks_token", None)
+    if raw_maks_token is not None:
+        if int(raw_maks_token) <= 0:
+            print(mesajlar.tr("err_invalid_max_token"), file=sys.stderr)
+            sys.exit(1)
+        maks_token: int | None = int(raw_maks_token)
+    else:
+        cfg_mt = cfg.get("maks_token")
+        maks_token = int(cfg_mt) if isinstance(cfg_mt, int) and cfg_mt > 0 else None
     cfg_extra_rules = cfg.get("ek_kural")
     cfg_verify_cmd = cfg.get("dogrulama_komutu")
 
@@ -523,6 +532,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         "config_path": cfg_path,
         "dogrulama_komutu": cfg_verify_cmd,
         "hareketsiz_sure": hareketsiz_sure,
+        "maks_token": maks_token,
         "sonra": deps_list,
         "sonra_bekleniyor": needs_dep_wait,
         "durum": "calisiyor",
@@ -1401,9 +1411,23 @@ def cmd_diff(args: argparse.Namespace) -> None:
         sys.exit(1)
     stat_only = bool(getattr(args, "stat", False))
     run_audit = bool(getattr(args, "denetle", False))
-    result = worktree.collect_task_diff(
-        meta, task_dir, stat_only=stat_only and not run_audit
-    )
+    diff_tur = getattr(args, "tur", None)
+    if diff_tur is not None:
+        result = worktree.collect_round_diff(
+            meta, int(diff_tur), stat_only=stat_only and not run_audit
+        )
+        if result.get("error") == "checkpoint_not_found":
+            print(
+                mesajlar.tr(
+                    "err_checkpoint_not_found", etiket=etiket, tur=diff_tur
+                ),
+                file=sys.stderr,
+            )
+            sys.exit(1)
+    else:
+        result = worktree.collect_task_diff(
+            meta, task_dir, stat_only=stat_only and not run_audit
+        )
     if result.get("error") == "not_git":
         print(mesajlar.tr("err_diff_not_git", etiket=etiket), file=sys.stderr)
         sys.exit(1)
@@ -1434,6 +1458,152 @@ def cmd_diff(args: argparse.Namespace) -> None:
     if audit_res is not None:
         print()
         print(denetle.format_audit(audit_res))
+
+
+def cmd_geri_al(args: argparse.Namespace) -> None:
+    """Görev worktree'sini belirtilen tur checkpoint'ine geri alır."""
+    etiket = args.etiket
+    tur = int(args.tur)
+    state_root = ortam.get_state_root()
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if meta.get("durum") == "calisiyor" and ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr("err_rollback_running", etiket=etiket), file=sys.stderr
+        )
+        sys.exit(1)
+    res = worktree.rollback_worktree_to_round(meta, tur)
+    if not res.get("ok"):
+        err = res.get("error")
+        if err == "checkpoint_not_found":
+            print(
+                mesajlar.tr(
+                    "err_checkpoint_not_found", etiket=etiket, tur=tur
+                ),
+                file=sys.stderr,
+            )
+        elif err == "no_worktree":
+            print(
+                mesajlar.tr("err_apply_no_worktree", etiket=etiket),
+                file=sys.stderr,
+            )
+        else:
+            print(
+                mesajlar.tr("err_rollback_failed", detail=err),
+                file=sys.stderr,
+            )
+        sys.exit(1)
+    if getattr(args, "json", False):
+        print(json.dumps(res, indent=2, ensure_ascii=False))
+        return
+    print(
+        mesajlar.tr(
+            "rollback_done",
+            etiket=etiket,
+            tur=tur,
+            sha=str(res.get("sha") or "")[:8],
+        )
+    )
+
+
+def cmd_incele(args: argparse.Namespace) -> None:
+    """Mevcut git diff için salt-okunur karşıt inceleme görevi başlatır."""
+    target_dir = os.path.abspath(
+        os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
+    )
+    repo_root = worktree.find_git_root(target_dir)
+    if not repo_root:
+        print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
+        sys.exit(1)
+    base_ref = str(getattr(args, "base", "") or "").strip()
+    diff_info = worktree.collect_repo_diff(repo_root, base_ref=base_ref)
+    if diff_info.get("error") == "invalid_ref":
+        print(
+            mesajlar.tr("err_review_invalid_ref", ref=base_ref),
+            file=sys.stderr,
+        )
+        sys.exit(1)
+    if not diff_info.get("has_changes"):
+        print(
+            mesajlar.tr(
+                "review_no_changes", ref=diff_info.get("base_ref") or "HEAD"
+            )
+        )
+        sys.exit(0)
+
+    etiket = str(getattr(args, "etiket", "") or "").strip()
+    if not etiket:
+        etiket = f"incele-{datetime.now().strftime('%Y%m%d-%H%M%S')}"
+    focus = str(getattr(args, "odak", "") or "").strip()
+    stat_txt = str(diff_info.get("stat") or "")
+    diff_txt = str(diff_info.get("diff") or "")
+    untracked = list(diff_info.get("untracked") or [])
+    trunc_note = (
+        "\n[Diff truncated; read full files directly under the repo path.]\n"
+        if diff_info.get("kirpildi")
+        else ""
+    )
+    untracked_block = (
+        "\nUntracked files:\n" + "\n".join(f"  - {u}" for u in untracked)
+        if untracked
+        else ""
+    )
+    if mesajlar.get_lang() == "en":
+        focus_line = f"\nFocus area: {focus}\n" if focus else ""
+        prompt = (
+            f"Perform a skeptical, evidence-first read-only adversarial diff review for `{repo_root}` "
+            f"(base: `{diff_info['base_ref']}`). Do not modify any files.{focus_line}\n"
+            "Look for silent regressions, broken edge cases, relaxed tests (deleted assertions, "
+            "widened tolerances, skips), scope creep, and security or secret issues.\n"
+            "Rank findings by severity (HIGH/MEDIUM/LOW) with `file:line` evidence and separate "
+            "unverified assumptions.\n\n"
+            f"### diff --stat\n```\n{stat_txt}\n```{untracked_block}\n\n"
+            f"### diff\n```diff\n{diff_txt}\n```{trunc_note}"
+        )
+    else:
+        focus_line = f"\nOdak alanı: {focus}\n" if focus else ""
+        prompt = (
+            f"`{repo_root}` deposundaki değişiklikler (taban: `{diff_info['base_ref']}`) için "
+            f"şüpheci, kanıt odaklı ve salt-okunur karşıt diff incelemesi yap. Hiçbir dosyayı değiştirme.{focus_line}\n"
+            "Sessiz regresyon, eksik sınır durumu, test gevşetme (silinen assert, genişletilen eşik, skip), "
+            "kapsam kayması ve güvenlik/gizli anahtar risklerini ara.\n"
+            "Bulguları önem sırasına (YÜKSEK/ORTA/DÜŞÜK) göre `dosya:satır` kanıtıyla raporla ve "
+            "doğrulanmamış varsayımları ayrı belirt.\n\n"
+            f"### diff --stat\n```\n{stat_txt}\n```{untracked_block}\n\n"
+            f"### diff\n```diff\n{diff_txt}\n```{trunc_note}"
+        )
+
+    ns = argparse.Namespace(
+        etiket=etiket,
+        gorev_dosyalari=None,
+        mesaj=prompt,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=[],
+        oku=[repo_root],
+        komut=[],
+        sure=getattr(args, "sure", None),
+        sandbox=True,
+        izin_ekle=False,
+        gecici_izin=False,
+        serbest_cikti=True,
+        kopru=False,
+        kopru_yok=bool(getattr(args, "kopru_yok", False)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=None,
+        maks_token=getattr(args, "maks_token", None),
+        bekle=bool(getattr(args, "bekle", False)),
+    )
+    cmd_baslat(ns)
 
 
 def cmd_denetle(args: argparse.Namespace) -> None:
@@ -2244,6 +2414,14 @@ def main() -> None:
         help=mesajlar.tr("help_arg_hareketsiz_sure"),
     )
     p_baslat.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_baslat.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
@@ -2351,6 +2529,14 @@ def main() -> None:
     )
     p_diff.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
     p_diff.add_argument(
+        "--tur",
+        "--round",
+        dest="tur",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_diff_tur"),
+    )
+    p_diff.add_argument(
         "--stat", action="store_true", help=mesajlar.tr("help_arg_stat")
     )
     p_diff.add_argument(
@@ -2381,6 +2567,77 @@ def main() -> None:
     )
     p_denetle.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6b2b. geri-al
+    p_geri_al = subparsers.add_parser(
+        "geri-al",
+        aliases=["rollback"],
+        help=mesajlar.tr("help_cmd_geri_al"),
+        description=mesajlar.tr("help_cmd_geri_al"),
+    )
+    p_geri_al.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_geri_al.add_argument(
+        "--tur",
+        "--round",
+        dest="tur",
+        type=int,
+        required=True,
+        help=mesajlar.tr("help_arg_diff_tur"),
+    )
+    p_geri_al.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 6b2c. incele
+    p_incele = subparsers.add_parser(
+        "incele",
+        aliases=["review"],
+        help=mesajlar.tr("help_cmd_incele"),
+        description=mesajlar.tr("help_cmd_incele"),
+    )
+    p_incele.add_argument(
+        "--base", default="", help=mesajlar.tr("help_arg_review_base")
+    )
+    p_incele.add_argument(
+        "--etiket",
+        "--tag",
+        dest="etiket",
+        default="",
+        help=mesajlar.tr("help_arg_review_tag"),
+    )
+    p_incele.add_argument(
+        "--odak",
+        "--focus",
+        dest="odak",
+        default="",
+        help=mesajlar.tr("help_arg_review_focus"),
+    )
+    p_incele.add_argument("--dizin", "--dir", dest="dizin", default="")
+    p_incele.add_argument("--model", default=None)
+    p_incele.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+    )
+    p_incele.add_argument("--sure", "--max-time", dest="sure", default=None)
+    p_incele.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_incele.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_incele.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
     # 6b3. uygula
@@ -2731,6 +2988,10 @@ def main() -> None:
         "diff": cmd_diff,
         "denetle": cmd_denetle,
         "audit": cmd_denetle,
+        "geri-al": cmd_geri_al,
+        "rollback": cmd_geri_al,
+        "incele": cmd_incele,
+        "review": cmd_incele,
         "uygula": cmd_uygula,
         "apply": cmd_uygula,
         "istatistik": cmd_istatistik,

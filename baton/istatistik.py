@@ -109,6 +109,14 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
     if any(
         k in hata_txt
         for k in (
+            "token bütçesi",
+            "token budget",
+        )
+    ):
+        return "token_butcesi"
+    if any(
+        k in hata_txt
+        for k in (
             "hareketsizlik",
             "idle timeout",
             "zaman aşımı",

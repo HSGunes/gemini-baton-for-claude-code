@@ -64,6 +64,11 @@ def normalize_project_config(
         if float(idle_raw) > 0:
             cfg["hareketsiz_sure"] = float(idle_raw)
 
+    maks_token_raw = raw.get("maks_token", raw.get("max_tokens"))
+    if isinstance(maks_token_raw, int) and not isinstance(maks_token_raw, bool):
+        if maks_token_raw > 0:
+            cfg["maks_token"] = int(maks_token_raw)
+
     wt = raw.get("worktree")
     if isinstance(wt, bool):
         cfg["worktree"] = wt

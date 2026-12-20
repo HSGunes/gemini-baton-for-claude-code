@@ -24,7 +24,9 @@
   ],
   "commands": [
     "./commands/devret.md",
-    "./commands/incele.md"
+    "./commands/incele.md",
+    "./commands/durum.md",
+    "./commands/karsit-incele.md"
   ],
   "homepage": "https://github.com/HSGunes/gemini-baton-for-claude-code",
   "repository": "https://github.com/HSGunes/gemini-baton-for-claude-code",
