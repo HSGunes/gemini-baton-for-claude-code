@@ -188,3 +188,239 @@ def test_answered_and_cancelled_qa_mirrors_marked_read(tmp_path: Any) -> None:
     d_rep = doktor.run_doktor_checks(str(state), str(settings))
     assert d_rep["kopru_db"]["unread_messages"] == 0
     assert d_rep["kopru_db"]["pending_questions"] == 0
+
+
+def test_orchestrator_effort_stripped_unknown_model_warn_and_archive_devam_hint(
+    tmp_path: Any,
+) -> None:
+    """--orkestra --effort xhigh agy'ye --effort geçmemeli; bilinmeyen model uyarmalı; arşiv devam ipucu vermeli."""
+    state = tmp_path / "st"
+    state.mkdir()
+    settings = tmp_path / "settings.json"
+    settings.write_text(json.dumps({"permissions": {"allow": []}}), encoding="utf-8")
+    calls_log = tmp_path / "calls.log"
+    fake_agy = tmp_path / "fake_agy.py"
+    fake_agy.write_text(
+        f"""#!/usr/bin/env python3
+import json, sys
+with open({repr(str(calls_log))}, "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\\n")
+print(json.dumps({{"event": "init", "conversation_id": "conv-hint-1", "init": {{"model": "test"}}}}), flush=True)
+print(json.dumps({{
+    "event": "result",
+    "result": {{
+        "conversation_id": "conv-hint-1",
+        "status": "SUCCESS",
+        "response": "ok",
+        "duration_seconds": 0.1,
+    }},
+}}), flush=True)
+""",
+        encoding="utf-8",
+    )
+    fake_agy.chmod(fake_agy.stat().st_mode | stat.S_IEXEC)
+
+    # Önbellekte yalnızca hydrogen ve orchestrator olsun (neon olmasın)
+    cache_payload = {
+        "fetched_at": 1999999999.0,
+        "models": [
+            {"id": "gemini-4-hydrogen-xhigh", "ad": "Gemini Hydrogen (XHigh)"},
+            {"id": "gemini-4-hydrogen-low", "ad": "Gemini Hydrogen (Low)"},
+            {"id": "gemini-pro-orchestrator-neon", "ad": "Orchestrator (Neon)"},
+        ],
+    }
+    (state / "models_cache.json").write_text(
+        json.dumps(cache_payload), encoding="utf-8"
+    )
+
+    env = dict(os.environ)
+    env["AJAN_DIZIN"] = str(state)
+    env["AJAN_AYAR"] = str(settings)
+    env["AJAN_AGY"] = str(fake_agy)
+    env["AJAN_DIL"] = "tr"
+    env.pop("BATON_DEPTH", None)
+
+    # 1. --orkestra --effort xhigh -> stderr uyarısı olmalı ama agy argv'de --effort olmamalı
+    r_ork = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "ork_strip",
+            "-m",
+            "Planla",
+            "--orkestra",
+            "--effort",
+            "xhigh",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_ork.returncode == 0, r_ork.stderr
+    assert "uyumsuz" in r_ork.stderr.lower()
+    calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--model") + 1] == "gemini-pro-orchestrator-neon"
+    assert "--effort" not in calls[0]
+
+    # 2. Önbellekte olmayan --model neon -> TR ve EN uyarı vermeli (agy models çağırmadan!)
+    r_unk_tr = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "unk_tr",
+            "-m",
+            "İncele",
+            "--model",
+            "neon",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_unk_tr.returncode == 0, r_unk_tr.stderr
+    assert "kataloğunda görünmüyor" in r_unk_tr.stderr
+    assert "hydrogen" in r_unk_tr.stderr
+
+    r_unk_en = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "unk_en",
+            "-m",
+            "Review",
+            "--model",
+            "neon",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=dict(env, AJAN_DIL="en"),
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_unk_en.returncode == 0, r_unk_en.stderr
+    assert "not in the local agy model catalog" in r_unk_en.stderr
+    assert "hydrogen" in r_unk_en.stderr
+
+    # Önbellekte olan --model hydrogen-low -> bilinmeyen model uyarısı olmamalı
+    r_known = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "known_m",
+            "-m",
+            "İncele",
+            "--model",
+            "hydrogen-low",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_known.returncode == 0, r_known.stderr
+    assert "kataloğunda görünmüyor" not in r_known.stderr
+
+    # 3. conversation_id olan bitmiş görevin üzerine yeniden baslat -> devam ipucu (TR & EN)
+    r_arch_tr = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "known_m",
+            "-m",
+            "İkinci tur",
+            "--model",
+            "hydrogen-low",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_arch_tr.returncode == 0, r_arch_tr.stderr
+    assert "baton devam known_m" in r_arch_tr.stderr
+    assert "Uyarı:" not in r_arch_tr.stderr
+
+    r_arch_en = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "known_m",
+            "-m",
+            "Third pass",
+            "--model",
+            "hydrogen-low",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=dict(env, AJAN_DIL="en"),
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_arch_en.returncode == 0, r_arch_en.stderr
+    assert "baton devam known_m" in r_arch_en.stderr
+    assert "archived as" in r_arch_en.stderr
+
+    # conversation_id olmayan eski görev arşivlenirken devam ipucu basılmamalı
+    no_cid_dir = state / "no_cid"
+    no_cid_dir.mkdir()
+    (no_cid_dir / "meta.json").write_text(
+        json.dumps({"etiket": "no_cid", "durum": "hata", "conversation_id": None}),
+        encoding="utf-8",
+    )
+    r_no_cid = subprocess.run(
+        [
+            sys.executable,
+            AJAN_PY,
+            "baslat",
+            "no_cid",
+            "-m",
+            "Yeniden",
+            "--model",
+            "hydrogen-low",
+            "--serbest-cikti",
+            "--bekle",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+    )
+    assert r_no_cid.returncode == 0, r_no_cid.stderr
+    assert "baton devam no_cid" not in r_no_cid.stderr
+
+    # 4. Eklenti dokümanları devam ve --orkestra/--effort yönlendirmelerini içermeli
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    skill_md = open(
+        os.path.join(repo_root, "plugins", "baton-relay", "skills", "ajan", "SKILL.md"),
+        encoding="utf-8",
+    ).read()
+    agent_md = open(
+        os.path.join(repo_root, "plugins", "baton-relay", "agents", "ajan-yonetici.md"),
+        encoding="utf-8",
+    ).read()
+    incele_md = open(
+        os.path.join(repo_root, "plugins", "baton-relay", "commands", "incele.md"),
+        encoding="utf-8",
+    ).read()
+    assert "baton devam" in skill_md and "--orkestra" in skill_md and "--effort" in skill_md
+    assert "baton devam" in agent_md and "--orkestra" in agent_md and "--effort" in agent_md
+    assert "baton devam" in incele_md and ".mp4" in incele_md

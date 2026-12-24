@@ -138,6 +138,21 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     if args.model is None and cfg.get("model"):
         args.model = str(cfg["model"])
     resolved_model_preview = katalog.resolve_model(args.model)
+    if args.model:
+        cached_models = katalog.cached_catalog_models(state_root)
+        if cached_models:
+            known_ids = {m["id"] for m in cached_models}
+            if resolved_model_preview not in known_ids:
+                fam_names = list(katalog.families(cached_models).keys())
+                aileler_txt = ", ".join(fam_names) if fam_names else "-"
+                print(
+                    mesajlar.tr(
+                        "warn_unknown_model",
+                        model=resolved_model_preview,
+                        aileler=aileler_txt,
+                    ),
+                    file=sys.stderr,
+                )
     is_orch_model = bool(
         katalog.ORCHESTRATOR_RE.fullmatch(resolved_model_preview)
     )
@@ -369,6 +384,15 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             archive_dir = f"{task_dir}.{ts}-{i}"
             i += 1
         shutil.move(task_dir, archive_dir)
+        if old_meta and old_meta.get("conversation_id"):
+            print(
+                mesajlar.tr(
+                    "hint_archived_use_devam",
+                    etiket=etiket,
+                    arsiv=os.path.basename(archive_dir),
+                ),
+                file=sys.stderr,
+            )
         if (
             old_meta
             and old_meta.get("worktree_path")

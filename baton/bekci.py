@@ -216,7 +216,10 @@ def run_bekci(etiket: str) -> None:
     model_id = katalog.resolve_model(meta.get("model"))
     effort_val = str(meta.get("effort") or "").strip()
     m_tier = katalog.GEMINI_MODEL_RE.fullmatch(model_id)
-    if m_tier and effort_val:
+    if katalog.ORCHESTRATOR_RE.fullmatch(model_id):
+        # Orkestratör modellerinde agy --effort bayrağını reddeder; aktarma.
+        effort_val = ""
+    elif m_tier and effort_val:
         if m_tier.group(3) != effort_val:
             cand_id = katalog.resolve_model(f"{m_tier.group(2)}-{effort_val}")
             m_cand = katalog.GEMINI_MODEL_RE.fullmatch(cand_id)

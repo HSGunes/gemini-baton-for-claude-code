@@ -3211,7 +3211,8 @@ def test_orkestra_cli_bayraklari_ve_effort_davranisi(
     """
     --orkestra ve --orchestrate bayrakları agy'ye orkestratör modelini iletmeli,
     --effort verilmedikçe (baslat ve devam turlarında) argv'ye --effort eklememeli,
-    açıkça verildiğinde ise iletmelidir.
+    açıkça verildiğinde ise uyarı verip agy'ye --effort aktarmamalıdır (agy orkestratör
+    modellerinde --effort bayrağını reddeder).
     """
     env = dict(test_env["env"])
     state_dir = test_env["state_dir"]
@@ -3245,7 +3246,7 @@ def test_orkestra_cli_bayraklari_ve_effort_davranisi(
     )
     assert res2.returncode == 0, res2.stderr
 
-    # 3. --orkestra --effort high -> --effort high aktarılmalı
+    # 3. --orkestra --effort high -> uyarı verilmeli, agy'ye --effort aktarılmamalı
     res3 = run_ajan(
         [
             "baslat",
@@ -3261,6 +3262,7 @@ def test_orkestra_cli_bayraklari_ve_effort_davranisi(
         env=env,
     )
     assert res3.returncode == 0, res3.stderr
+    assert "uyumsuz" in res3.stderr.lower()
 
     # 4. --orchestrate eşdeğeri (effort yok)
     res4 = run_ajan(
@@ -3296,7 +3298,7 @@ def test_orkestra_cli_bayraklari_ve_effort_davranisi(
 
     argv3 = calls[2]["argv"]
     assert argv3[argv3.index("--model") + 1] == "gemini-pro-orchestrator-neon"
-    assert argv3[argv3.index("--effort") + 1] == "high"
+    assert "--effort" not in argv3
 
     argv4 = calls[3]["argv"]
     assert argv4[argv4.index("--model") + 1] == "gemini-pro-orchestrator-neon"

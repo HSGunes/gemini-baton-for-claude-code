@@ -272,6 +272,18 @@ def _read_models_cache(cache_path: str) -> dict[str, Any] | None:
     return {"fetched_at": float(fetched_at), "models": cleaned}
 
 
+def cached_catalog_models(
+    state_root: str | None = None,
+) -> list[dict[str, str]] | None:
+    """Yerel önbellekteki model listesini agy çağırmadan okur; yoksa None döner."""
+    root = state_root or ortam.get_state_root()
+    cache_path = os.path.join(root, MODELS_CACHE_FILENAME)
+    data = _read_models_cache(cache_path)
+    if not data:
+        return None
+    return [dict(m) for m in data["models"]]
+
+
 def load_catalog(refresh: bool = False) -> dict[str, Any]:
     """Model kataloğunu yükler (taze önbellek -> agy -> bayat önbellek -> yerleşik)."""
     state_root = ortam.get_state_root()
