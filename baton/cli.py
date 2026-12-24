@@ -543,6 +543,14 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     else:
         peer_ctx = ""
 
+    # 5. Sandbox belirleme: --sandbox yoksa ve komut yoksa daima sandbox
+    use_sandbox = bool(args.sandbox or (len(komut_list) == 0))
+    workspace_listing = (
+        rapor.build_workspace_listing(effective_yaz_list + effective_oku_list)
+        if use_sandbox and (effective_yaz_list or effective_oku_list)
+        else ""
+    )
+
     gemini_content = rapor.build_gemini_md(
         effective_yaz_list,
         komut_list,
@@ -553,6 +561,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         extra_rules=cfg_extra_rules,
         serbest_cikti=serbest_cikti,
         peer_context=peer_ctx,
+        workspace_listing=workspace_listing,
     )
     gemini_path = os.path.join(task_dir, "GEMINI.md")
     with open(gemini_path, "w", encoding="utf-8") as gf:
@@ -566,8 +575,6 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     except Exception:
         shutil.copy2(gemini_path, calisma_gemini)
 
-    # 5. Sandbox belirleme: --sandbox yoksa ve komut yoksa daima sandbox
-    use_sandbox = bool(args.sandbox or (len(komut_list) == 0))
     use_sunucu = bool(
         getattr(args, "sunucu", False)
         or (cfg.get("sunucu") is True)

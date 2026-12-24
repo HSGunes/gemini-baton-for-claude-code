@@ -112,6 +112,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "extract_command",
             "is_write_tool",
             "is_command_tool",
+            "build_workspace_listing",
             "build_gemini_md",
             "extract_rapor",
             "_is_benign_stderr_status",

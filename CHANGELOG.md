@@ -2,6 +2,14 @@
 
 All notable changes to Baton Relay (`baton` / `ajan` CLI and `baton-relay` Claude Code plugin) are documented in this file.
 
+## Unreleased
+
+### Fixed & Improved (from real-world v0.11.0 telemetry)
+- **Sandbox directory visibility:** `baton baslat` now auto-injects a bounded file listing (`Kapsam Dosyaları` / `Workspace Files`, up to 80 files / depth 3) into `GEMINI.md` for `--sandbox` tasks, removes the non-existent `find_by_name/list_dir` prompt hint, and exposes a scope-locked read-only `dizin_listele` MCP tool on `baton_bridge` for deeper directory discovery.
+- **No spurious `--mode plan` warning:** Dropped `--mode plan` alongside `--disable-slash-commands` in `baton/bekci.py` (which `agy 1.6.1` ignored with a stderr warning on every read-only run).
+- **Calmer MCP bridge prompt:** Tightened the `GEMINI.md` bridge line so standalone read-only runs skip unnecessary routine `pano_oku` / `gorev_durumu` probing.
+- **Accurate `kopru.db` unread count:** `soru_yanitla`, `sorulari_iptal_et`, and timed-out `soru_bekle` now mark closed `soru:<id>` / `yanit:<id>` mirror rows as read (`okundu = 1`) so `baton doktor` does not report answered Q&A logs as unread messages.
+
 ## 0.11.0 (2026-12-21)
 
 ### Added

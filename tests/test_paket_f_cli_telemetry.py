@@ -90,7 +90,7 @@ print(json.dumps({{
     d_rep = doktor.run_doktor_checks(str(state_dir), str(settings))
     assert d_rep["quota"]["gemini_5h"] == 0.05
 
-    # baslat düşük kota uyarısı basmalı + salt-okunur görev agy --mode plan geçmeli
+    # baslat düşük kota uyarısı basmalı + --disable-slash-commands ile etkisiz --mode plan geçmemeli
     env = dict(os.environ)
     env["AJAN_DIZIN"] = str(state_dir)
     env["AJAN_AYAR"] = str(settings)
@@ -108,7 +108,7 @@ print(json.dumps({{
     assert "kotası düşük" in r_ro.stderr
     all_calls = [json.loads(ln) for ln in calls_log.read_text(encoding="utf-8").splitlines()]
     run_call = next(c for c in all_calls if "-p" in c)
-    assert "--mode" in run_call and run_call[run_call.index("--mode") + 1] == "plan"
+    assert "--mode" not in run_call
 
     # baton sikistir -> agy conversations compact conv-f-1 -y
     r_cmp = subprocess.run(

@@ -116,6 +116,92 @@ def is_command_tool(tool_name: str | None) -> bool:
     return any(kw in n for kw in ("command", "shell", "bash", "exec"))
 
 
+_LISTING_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".ajan",
+        ".agents",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".tox",
+    }
+)
+
+
+def build_workspace_listing(
+    dirs: list[str], *, max_files: int = 80, max_depth: int = 3
+) -> str:
+    """Sandbox/salt-okunur görevler için izinli dizinlerin sınırlı dosya listesini üretir."""
+    cap = max(1, int(max_files))
+    depth_cap = max(1, int(max_depth))
+    seen_roots: set[str] = set()
+    sections: list[str] = []
+    remaining = cap
+
+    for raw in dirs:
+        if remaining <= 0:
+            break
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        abs_root = os.path.abspath(os.path.expanduser(raw.strip()))
+        real_root = os.path.realpath(abs_root)
+        if real_root in seen_roots or not os.path.isdir(abs_root):
+            continue
+        seen_roots.add(real_root)
+
+        found: list[str] = []
+        extra_count = 0
+        for cur_root, dirnames, filenames in os.walk(abs_root, followlinks=False):
+            rel_dir = os.path.relpath(cur_root, abs_root)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _LISTING_SKIP_DIRS and not d.startswith(".")
+            )
+            if depth >= depth_cap:
+                dirnames[:] = []
+            for fn in sorted(filenames):
+                if fn.startswith("."):
+                    continue
+                rel_p = fn if rel_dir == "." else os.path.join(rel_dir, fn)
+                rel_p = rel_p.replace(os.sep, "/")
+                if len(found) < remaining:
+                    found.append(rel_p)
+                else:
+                    extra_count += 1
+
+        if not found:
+            continue
+        remaining -= len(found)
+        total_cnt = len(found) + extra_count
+        lbl = (
+            f"{total_cnt} files"
+            if mesajlar.get_lang() == "en"
+            else f"{total_cnt} dosya"
+        )
+        block_lines = [f"- `{abs_root}` ({lbl}):"]
+        for rel_p in found:
+            block_lines.append(f"  - `{rel_p}`")
+        if extra_count > 0:
+            more_lbl = (
+                f"... (+{extra_count} more)"
+                if mesajlar.get_lang() == "en"
+                else f"... (+{extra_count} dosya daha)"
+            )
+            block_lines.append(f"  - {more_lbl}")
+        sections.append("\n".join(block_lines))
+
+    return "\n".join(sections)
+
+
 def build_gemini_md(
     yaz_list: list[str],
     komut_list: list[str],
@@ -127,6 +213,7 @@ def build_gemini_md(
     extra_rules: str | None = None,
     serbest_cikti: bool = False,
     peer_context: str = "",
+    workspace_listing: str = "",
 ) -> str:
     """GEMINI.md için sabit ajan çerçevesini ve görev metnini birleştirir."""
     rule_lines: list[str] = []
@@ -137,6 +224,7 @@ def build_gemini_md(
                 rule_lines.append(clean)
     extra_line = "".join(f"- {ln}\n" for ln in rule_lines)
     peer_clean = (peer_context or "").strip()
+    listing_clean = (workspace_listing or "").strip()
 
     if mesajlar.get_lang() == "en":
         if yaz_list:
@@ -163,9 +251,8 @@ def build_gemini_md(
         )
 
         kopru_line = (
-            "- Peer bridge (MCP: baton_bridge): Use on demand—share contract/design updates "
-            "via pano_yaz/mesaj_gonder, inspect sibling tasks with gorev_durumu/gorev_diff, "
-            "and call claude_sor instead of guessing on critical ambiguity.\n"
+            "- Peer bridge (MCP: baton_bridge): Use only when genuinely needed (skip routine "
+            "board/status checks); call claude_sor on critical ambiguity or dizin_listele for deeper dirs.\n"
             if kopru
             else ""
         )
@@ -177,6 +264,9 @@ def build_gemini_md(
             '"calistirilan_testler":["cmd: res"],"acik_konular":[...],"basarili":true|false}\n'
         )
         peer_block = f"\n## Peer Context\n{peer_clean}\n" if peer_clean else ""
+        listing_block = (
+            f"\n## Workspace Files\n{listing_clean}\n" if listing_clean else ""
+        )
 
         return (
             "# Frame\n"
@@ -185,12 +275,13 @@ def build_gemini_md(
             f"{worktree_line}"
             "- Do not delete unrequested files; do not relax tests; "
             "do not use external memory/vault tools and ignore unrelated global personal rules.\n"
-            "- Read code first (discover paths via find_by_name/list_dir before read_file) and design cleanly. "
+            "- Read code first and choose a clean design. "
             "Report codebase conflicts in acik_konular instead of hacking around them (basarili: false if blocked).\n"
             f"{kopru_line}"
             f"{extra_line}"
             f"{json_line}"
-            f"{peer_block}\n"
+            f"{peer_block}"
+            f"{listing_block}\n"
             f"## Task\n{gorev_metni}\n"
         )
 
@@ -217,9 +308,8 @@ def build_gemini_md(
     )
 
     kopru_line = (
-        "- Ortak köprü (MCP: baton_bridge): İhtiyaç olduğunda kullan—önemli arayüz/tasarım "
-        "güncellemesinde pano_yaz/mesaj_gonder, kardeş görevler için gorev_durumu/gorev_diff, "
-        "kritik belirsizlikte uydurmak yerine claude_sor çağır.\n"
+        "- Ortak köprü (MCP: baton_bridge): Yalnız gerektiğinde kullan (rutin pano/durum "
+        "sorgusu yapma); kritik belirsizlikte claude_sor, derin klasör gerekirse dizin_listele çağır.\n"
         if kopru
         else ""
     )
@@ -231,6 +321,9 @@ def build_gemini_md(
         '"calistirilan_testler":["komut: sonuç"],"acik_konular":[...],"basarili":true|false}\n'
     )
     peer_block = f"\n## Ortak Bağlam\n{peer_clean}\n" if peer_clean else ""
+    listing_block = (
+        f"\n## Kapsam Dosyaları\n{listing_clean}\n" if listing_clean else ""
+    )
 
     return (
         "# Çerçeve\n"
@@ -239,12 +332,13 @@ def build_gemini_md(
         f"{worktree_line}"
         "- İstenmeyen dosya silme; mevcut testleri gevşetme; "
         "harici hafıza/vault kullanma ve görev dışı global kişisel kuralları yok say.\n"
-        "- Önce kodu incele (read_file öncesi find_by_name/list_dir ile yolları doğrula), temiz tasarla. "
+        "- Önce kodu incele, temiz tasarla. "
         "Çelişki/engel görürsen yama yapma, acik_konular'da bildir (tamamlanamıyorsa basarili: false).\n"
         f"{kopru_line}"
         f"{extra_line}"
         f"{json_line}"
-        f"{peer_block}\n"
+        f"{peer_block}"
+        f"{listing_block}\n"
         f"## Görev\n{gorev_metni}\n"
     )
 

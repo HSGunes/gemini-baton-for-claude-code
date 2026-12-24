@@ -247,9 +247,6 @@ def run_bekci(etiket: str) -> None:
     if meta.get("sandbox"):
         cmd.append("--sandbox")
 
-    if not meta.get("yaz"):
-        cmd.extend(["--mode", "plan"])
-
     if meta.get("sunucu"):
         cmd.append("--server")
 

@@ -15,6 +15,7 @@ from __future__ import annotations
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime, timedelta
+import fnmatch
 import hashlib
 import io
 import json
@@ -753,6 +754,10 @@ def soru_bekle(
                     """,
                     (soru_id,),
                 )
+                conn.execute(
+                    "UPDATE mesajlar SET okundu = 1 WHERE konu = ? AND okundu = 0",
+                    (f"soru:{soru_id}",),
+                )
                 row_after = conn.execute(
                     "SELECT * FROM sorular WHERE id = ?",
                     (soru_id,),
@@ -885,9 +890,13 @@ def soru_yanitla(
         if int(cur.rowcount or 0) != 1:
             return None
         conn.execute(
+            "UPDATE mesajlar SET okundu = 1 WHERE konu = ? AND okundu = 0",
+            (f"soru:{target_id}",),
+        )
+        conn.execute(
             """
             INSERT INTO mesajlar (kanal, gonderen, alici, konu, icerik, okundu, zaman)
-            VALUES (?, ?, ?, ?, ?, 0, ?)
+            VALUES (?, ?, ?, ?, ?, 1, ?)
             """,
             (
                 target_etiket,
@@ -913,6 +922,13 @@ def sorulari_iptal_et(db_path: str, etiket: str) -> int:
     if not os.path.isfile(db_path):
         return 0
     with _db_conn(db_path, write=True) as conn:
+        open_ids = [
+            str(r["id"])
+            for r in conn.execute(
+                "SELECT id FROM sorular WHERE etiket = ? AND durum = 'bekliyor'",
+                (etiket,),
+            ).fetchall()
+        ]
         cur = conn.execute(
             """
             UPDATE sorular SET durum = 'iptal'
@@ -920,6 +936,11 @@ def sorulari_iptal_et(db_path: str, etiket: str) -> int:
             """,
             (etiket,),
         )
+        for sid in open_ids:
+            conn.execute(
+                "UPDATE mesajlar SET okundu = 1 WHERE konu = ? AND okundu = 0",
+                (f"soru:{sid}",),
+            )
         return int(cur.rowcount or 0)
 
 
@@ -1629,6 +1650,152 @@ def gorev_diff_oku(
     }
 
 
+_LIST_SKIP_DIRS = frozenset(
+    {
+        ".git",
+        ".ajan",
+        ".agents",
+        "node_modules",
+        "__pycache__",
+        ".venv",
+        "venv",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "dist",
+        "build",
+        ".tox",
+    }
+)
+
+
+def dizin_listele_oku(
+    state_root: str,
+    etiket: str = "",
+    *,
+    dizin: str = "",
+    desen: str = "",
+    derinlik: int = 2,
+    limit: int = 100,
+) -> dict[str, Any]:
+    """Kapsam-kilitli salt-okunur dizin dosya listesi döner (sandbox görevleri için)."""
+    from baton import izinler as _izinler
+
+    depth_cap = max(1, min(4, int(derinlik)))
+    file_cap = max(1, min(200, int(limit)))
+    pat = (desen or "").strip()
+    req_dir = (dizin or "").strip()
+
+    target_roots: list[str] = []
+    if etiket and etiket.strip():
+        loaded = _load_task_meta(state_root, etiket.strip())
+        if loaded is None:
+            return {
+                "hata": _t(
+                    f"Görev bulunamadı: {etiket}", f"Task not found: {etiket}"
+                )
+            }
+        _, meta = loaded
+        allowed_raw = list(meta.get("yaz") or []) + list(meta.get("oku") or [])
+        allowed_roots: list[str] = []
+        seen_a: set[str] = set()
+        for p in allowed_raw:
+            if not isinstance(p, str) or not p.strip():
+                continue
+            abs_p = os.path.abspath(os.path.expanduser(p.strip()))
+            real_p = os.path.realpath(abs_p)
+            if real_p not in seen_a and os.path.isdir(abs_p):
+                seen_a.add(real_p)
+                allowed_roots.append(real_p)
+        if not allowed_roots:
+            return {
+                "hata": _t(
+                    "Bu görev için izinli --yaz veya --oku dizini yok.",
+                    "No allowed --yaz or --oku directories for this task.",
+                )
+            }
+        if req_dir:
+            cand_abs = os.path.abspath(os.path.expanduser(req_dir))
+            cand_real = os.path.realpath(cand_abs)
+            if not any(
+                _izinler.path_covers(ar, cand_real) for ar in allowed_roots
+            ):
+                return {
+                    "hata": _t(
+                        f"Dizin görev kapsamı dışında: {req_dir}",
+                        f"Directory outside task scope: {req_dir}",
+                    )
+                }
+            if not os.path.isdir(cand_real):
+                return {
+                    "hata": _t(
+                        f"Dizin bulunamadı: {req_dir}",
+                        f"Directory not found: {req_dir}",
+                    )
+                }
+            target_roots = [cand_real]
+        else:
+            target_roots = allowed_roots
+    else:
+        if not req_dir:
+            return {
+                "hata": _t(
+                    "etiket olmadan dizin parametresi zorunludur.",
+                    "dizin parameter is required when no task tag is set.",
+                )
+            }
+        cand_real = os.path.realpath(os.path.abspath(os.path.expanduser(req_dir)))
+        if not os.path.isdir(cand_real):
+            return {
+                "hata": _t(
+                    f"Dizin bulunamadı: {req_dir}",
+                    f"Directory not found: {req_dir}",
+                )
+            }
+        target_roots = [cand_real]
+
+    dosyalar: list[str] = []
+    kirpildi = False
+    for root_dir in target_roots:
+        for cur_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            rel_dir = os.path.relpath(cur_root, root_dir)
+            depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in _LIST_SKIP_DIRS and not d.startswith(".")
+            )
+            if depth >= depth_cap:
+                dirnames[:] = []
+            for fn in sorted(filenames):
+                if fn.startswith("."):
+                    continue
+                full_p = os.path.join(cur_root, fn)
+                rel_p = fn if rel_dir == "." else os.path.join(rel_dir, fn)
+                if pat and not (
+                    fnmatch.fnmatch(fn, pat)
+                    or fnmatch.fnmatch(rel_p, pat)
+                    or pat.lower() in rel_p.lower()
+                ):
+                    continue
+                if len(dosyalar) >= file_cap:
+                    kirpildi = True
+                    break
+                dosyalar.append(full_p)
+            if kirpildi:
+                break
+        if kirpildi:
+            break
+
+    return {
+        "kokler": target_roots,
+        "dosyalar": dosyalar,
+        "adet": len(dosyalar),
+        "kirpildi": kirpildi,
+        "hata": None,
+    }
+
+
 def gorev_denetle_oku(state_root: str, etiket: str) -> dict[str, Any] | None:
     """Belirli bir görevin diff'ini pasif statik denetleyici ile inceler."""
     et = (etiket or "").strip()
@@ -2093,6 +2260,50 @@ def _build_mcp_tools(
         },
     }
 
+    dizin_listele_tool: dict[str, Any] = {
+        "name": "dizin_listele",
+        "description": _t(
+            "Görevin izinli --oku/--yaz dizinlerindeki dosyaları salt-okunur ve kapsam-kilitli listeler "
+            "(sandbox altında read_file öncesi dosya adlarını keşfetmek için).",
+            "List files inside the task's allowed --oku/--yaz directories read-only and scope-locked "
+            "(for discovering file paths before read_file under sandbox).",
+        ),
+        "annotations": _tool_annotations(
+            read_only=True, destructive=False, idempotent=True, open_world=False
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "dizin": {
+                    "type": "string",
+                    "description": _t(
+                        "İsteğe bağlı alt dizin (boşsa tüm izinli kökler listelenir).",
+                        "Optional subdirectory (defaults to all allowed roots).",
+                    ),
+                },
+                "desen": {
+                    "type": "string",
+                    "description": _t(
+                        "İsteğe bağlı glob/metin filtresi (ör. '*.jpg').",
+                        "Optional glob/substring filter (e.g. '*.jpg').",
+                    ),
+                },
+                "derinlik": {"type": "integer"},
+                "limit": {"type": "integer"},
+            },
+        },
+        "outputSchema": {
+            "type": "object",
+            "properties": {
+                "kokler": {"type": "array", "items": {"type": "string"}},
+                "dosyalar": {"type": "array", "items": {"type": "string"}},
+                "adet": {"type": "integer"},
+                "kirpildi": {"type": "boolean"},
+                "hata": {"type": ["string", "null"]},
+            },
+        },
+    }
+
     claude_tools: list[dict[str, Any]] = [
         {
             "name": "soru_yanitla",
@@ -2140,7 +2351,7 @@ def _build_mcp_tools(
             and os.environ.get("BATON_CANLI_KOORDINATOR") != "1"
         ):
             return []
-        active_gemini: list[dict[str, Any]] = []
+        active_gemini: list[dict[str, Any]] = [dizin_listele_tool]
         has_live_coord = (
             os.environ.get("BATON_CANLI_KOORDINATOR") == "1"
             or bool(etiket and etiket.strip())
@@ -2153,7 +2364,7 @@ def _build_mcp_tools(
         return common + active_gemini
     if rol == "claude":
         return common + claude_tools
-    return common + [claude_sor_tool, claude_danis_tool] + claude_tools
+    return common + [dizin_listele_tool, claude_sor_tool, claude_danis_tool] + claude_tools
 
 
 def _peek_peer_messages(
@@ -2623,6 +2834,22 @@ def handle_mcp_tool_call(
                 )
             }, True
         return sonuc, False
+
+    if tool_name == "dizin_listele":
+        try:
+            derinlik = _safe_int(args.get("derinlik"), 2)
+            limit = _safe_int(args.get("limit"), 100)
+        except ValueError as e:
+            return {"hata": str(e)}, True
+        res = dizin_listele_oku(
+            eff_root,
+            etiket=etiket,
+            dizin=str(args.get("dizin") or ""),
+            desen=str(args.get("desen") or ""),
+            derinlik=derinlik,
+            limit=limit,
+        )
+        return res, bool(res.get("hata"))
 
     if tool_name == "claude_danis":
         soru = str(args.get("soru") or "").strip()
