@@ -396,14 +396,25 @@ def save_meta(task_dir: str, meta: dict[str, Any]) -> None:
 def load_meta(task_dir: str) -> dict[str, Any] | None:
     """meta.json dosyasını yükler."""
     meta_path = os.path.join(task_dir, "meta.json")
-    if not os.path.isfile(meta_path):
-        return None
-    try:
-        with open(meta_path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-            return data if isinstance(data, dict) else None
-    except Exception:
-        return None
+    attempts = 8 if _platform._is_windows() else 1
+    for attempt in range(attempts):
+        if not os.path.isfile(meta_path):
+            if attempt + 1 < attempts and os.path.isdir(task_dir):
+                time.sleep(0.015 * (attempt + 1))
+                continue
+            return None
+        try:
+            with open(meta_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                return data if isinstance(data, dict) else None
+        except PermissionError:
+            if attempt + 1 < attempts:
+                time.sleep(0.015 * (attempt + 1))
+                continue
+            return None
+        except Exception:
+            return None
+    return None
 
 
 def _require_agy_binary() -> bool:

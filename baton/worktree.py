@@ -1123,9 +1123,21 @@ def apply_worktree(
             symlink_target: str | None = None
             if os.path.islink(src):
                 link_target = os.readlink(src)
+                if (
+                    os.name == "nt"
+                    and link_target.startswith("\\\\?\\")
+                    and not link_target.startswith("\\\\?\\UNC\\")
+                ):
+                    link_target = link_target[4:]
                 resolved_target = os.path.realpath(
                     os.path.join(os.path.dirname(src), link_target)
                 )
+                if (
+                    os.name == "nt"
+                    and resolved_target.startswith("\\\\?\\")
+                    and not resolved_target.startswith("\\\\?\\UNC\\")
+                ):
+                    resolved_target = resolved_target[4:]
                 norm_target = os.path.normcase(resolved_target)
                 try:
                     escaped = (
