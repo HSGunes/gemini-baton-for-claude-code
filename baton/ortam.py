@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 
 try:
     import fcntl
@@ -21,7 +21,7 @@ except ImportError:  # pragma: no cover
 
 from baton import izinler, mesajlar
 
-ETIKET_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+ETIKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def get_state_root() -> str:
@@ -79,20 +79,21 @@ def get_task_idle_seconds(
     """Canlı çalışan görevin son olay/başlangıçtan bu yana geçen hareketsiz süresini döner."""
     if effective_task_status(meta) != "calisiyor":
         return None
-    olaylar_path = os.path.join(task_dir, "olaylar.jsonl")
-    last_ts: float | None = None
-    try:
-        if os.path.isfile(olaylar_path) and os.path.getsize(olaylar_path) > 0:
-            last_ts = os.path.getmtime(olaylar_path)
-    except OSError:
-        last_ts = None
-    if last_ts is None:
-        raw_start = meta.get("baslangic_zamani")
-        if isinstance(raw_start, str) and raw_start.strip():
-            try:
-                last_ts = datetime.fromisoformat(raw_start.strip()).timestamp()
-            except ValueError:
-                pass
+    candidates: list[float] = []
+    raw_start = meta.get("baslangic_zamani")
+    if isinstance(raw_start, str) and raw_start.strip():
+        try:
+            candidates.append(datetime.fromisoformat(raw_start.strip()).timestamp())
+        except ValueError:
+            pass
+    for fname in ("olaylar.jsonl", "hata.log"):
+        fpath = os.path.join(task_dir, fname)
+        try:
+            if os.path.isfile(fpath) and os.path.getsize(fpath) > 0:
+                candidates.append(os.path.getmtime(fpath))
+        except OSError:
+            pass
+    last_ts: float | None = max(candidates) if candidates else None
     if last_ts is None:
         meta_path = os.path.join(task_dir, "meta.json")
         try:
@@ -182,6 +183,32 @@ def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
         raise
 
 
+def _read_proc_starttime(pid: int) -> int | None:
+    """Linux /proc/<pid>/stat 22. alanındaki (starttime, clock ticks) değerini döner."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if not os.path.isdir("/proc"):
+        return None
+    try:
+        with open(
+            f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace"
+        ) as f:
+            stat_data = f.read()
+    except OSError:
+        return None
+    rparen = stat_data.rfind(")")
+    if rparen == -1:
+        return None
+    fields = stat_data[rparen + 1 :].split()
+    # Field 1=pid, field 2=(comm), field 3=state -> index 0; field 22 (starttime) -> index 19.
+    if len(fields) <= 19:
+        return None
+    try:
+        return int(fields[19])
+    except ValueError:
+        return None
+
+
 def is_pid_alive(pid: int | None) -> bool:
     """Verilen PID'nin canlı olup olmadığını kontrol eder."""
     if not pid or pid <= 0:
@@ -200,7 +227,7 @@ def is_pid_alive(pid: int | None) -> bool:
     except ProcessLookupError:
         return False
     except PermissionError:
-        return True
+        return False
     except OSError:
         return False
 
@@ -232,6 +259,24 @@ def is_pid_alive(pid: int | None) -> bool:
     return True
 
 
+def _is_recorded_pid_alive(
+    pid: int | None, expected_starttime: Any
+) -> bool:
+    if not is_pid_alive(pid):
+        return False
+    if (
+        isinstance(expected_starttime, int)
+        and not isinstance(expected_starttime, bool)
+        and expected_starttime > 0
+        and isinstance(pid, int)
+        and not isinstance(pid, bool)
+    ):
+        actual_st = _read_proc_starttime(pid)
+        if actual_st is not None and actual_st != expected_starttime:
+            return False
+    return True
+
+
 def gorev_canli(meta: dict[str, Any] | None) -> bool:
     """Görev süreci canlı mı: bekçi (agy'yi başlatan) VEYA agy canlıysa.
 
@@ -240,7 +285,9 @@ def gorev_canli(meta: dict[str, Any] | None) -> bool:
     """
     if not meta:
         return False
-    return is_pid_alive(meta.get("bekci_pid")) or is_pid_alive(meta.get("pid"))
+    return _is_recorded_pid_alive(
+        meta.get("bekci_pid"), meta.get("bekci_starttime")
+    ) or _is_recorded_pid_alive(meta.get("pid"), meta.get("pid_starttime"))
 
 
 def effective_task_status(meta: dict[str, Any]) -> str:
@@ -288,14 +335,49 @@ def _save_meta_unlocked(task_dir: str, meta: dict[str, Any]) -> None:
     _atomic_write_json(task_dir, "meta.json", meta)
 
 
+def update_meta(
+    task_dir: str,
+    mutator: Callable[[dict[str, Any]], None],
+    *,
+    preserve_cancelled: bool = True,
+) -> dict[str, Any] | None:
+    """meta.json'u .meta.lock altında atomik oku-değiştir-yaz olarak günceller."""
+    if not os.path.isdir(task_dir):
+        return None
+    with file_lock(os.path.join(task_dir, ".meta.lock")):
+        meta = load_meta(task_dir)
+        if meta is None:
+            return None
+        was_cancelled = meta.get("durum") == "iptal"
+        mutator(meta)
+        if preserve_cancelled and was_cancelled:
+            meta["durum"] = "iptal"
+        _save_meta_unlocked(task_dir, meta)
+        return meta
+
+
 def _record_bekci_pid(
     task_dir: str, fallback_meta: dict[str, Any], bekci_pid: int
 ) -> None:
-    """Bekçi başlatıldıktan sonra meta.json'u kilitli okuyup yalnız bekci_pid'i günceller."""
+    """Bekçi başlatıldıktan sonra meta.json'u kilitli okuyup bekci_pid ve bekci_starttime'ı günceller."""
+    bekci_st = _read_proc_starttime(bekci_pid)
     with file_lock(os.path.join(task_dir, ".meta.lock")):
         latest_meta = load_meta(task_dir) or dict(fallback_meta)
+        changed = False
         if latest_meta.get("bekci_pid") != bekci_pid:
             latest_meta["bekci_pid"] = bekci_pid
+            if bekci_st is not None:
+                latest_meta["bekci_starttime"] = bekci_st
+            else:
+                latest_meta.pop("bekci_starttime", None)
+            changed = True
+        elif (
+            bekci_st is not None
+            and latest_meta.get("bekci_starttime") != bekci_st
+        ):
+            latest_meta["bekci_starttime"] = bekci_st
+            changed = True
+        if changed:
             _save_meta_unlocked(task_dir, latest_meta)
 
 
@@ -307,7 +389,7 @@ def _append_dogrulama_record(
     cikis: int,
     ozet: str,
 ) -> None:
-    """Doğrulama sonucunu meta['dogrulama'] listesine ekleyip kaydeder."""
+    """Doğrulama sonucunu meta['dogrulama'] listesine atomik olarak ekleyip kaydeder."""
     record = {
         "tur": deneme,
         "komut": komut,
@@ -315,12 +397,24 @@ def _append_dogrulama_record(
         "ozet": ozet,
         "zaman": datetime.now().isoformat(),
     }
-    dogrulama_list = meta.get("dogrulama")
-    if not isinstance(dogrulama_list, list):
-        dogrulama_list = []
-    dogrulama_list.append(record)
-    meta["dogrulama"] = dogrulama_list
-    save_meta(task_dir, meta)
+
+    def _mut(m: dict[str, Any]) -> None:
+        dlist = m.get("dogrulama")
+        if not isinstance(dlist, list):
+            dlist = []
+        dlist.append(record)
+        m["dogrulama"] = dlist
+
+    updated = update_meta(task_dir, _mut)
+    if updated is not None:
+        meta["dogrulama"] = list(updated.get("dogrulama") or [])
+    else:
+        dogrulama_list = meta.get("dogrulama")
+        if not isinstance(dogrulama_list, list):
+            dogrulama_list = []
+        dogrulama_list.append(record)
+        meta["dogrulama"] = dogrulama_list
+        save_meta(task_dir, meta)
 
 
 def _is_izle_active(task_dir: str, etiket: str) -> bool:

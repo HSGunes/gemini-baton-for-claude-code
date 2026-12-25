@@ -145,6 +145,24 @@ def _normalize_task_item(
         else:
             maks_token = maks_token_raw
 
+    raw_vto = (
+        raw.get("dogrulama_zaman_asimi")
+        if raw.get("dogrulama_zaman_asimi") is not None
+        else raw.get("verify_timeout")
+    )
+    dogrulama_zaman_asimi: float | None = None
+    if raw_vto is not None:
+        if (
+            isinstance(raw_vto, bool)
+            or not isinstance(raw_vto, (int, float))
+            or float(raw_vto) <= 0
+        ):
+            errs.append(
+                f"Task '{etiket or idx + 1}': 'dogrulama_zaman_asimi' must be a positive number."
+            )
+        else:
+            dogrulama_zaman_asimi = float(raw_vto)
+
     task_obj = {
         "etiket": etiket,
         "gorev": gorev,
@@ -172,6 +190,7 @@ def _normalize_task_item(
         "dogrulama_komutu": str(
             raw.get("dogrulama_komutu") or raw.get("verify_cmd") or ""
         ).strip(),
+        "dogrulama_zaman_asimi": dogrulama_zaman_asimi,
         "_order": idx,
     }
     return task_obj, errs
@@ -230,8 +249,23 @@ def validate_plan(
     tasks: list[dict[str, Any]] = norm["tasks"]
 
     by_tag: dict[str, dict[str, Any]] = {}
+    seen_wt_branches: dict[str, str] = {}
     for t in tasks:
         tag = t["etiket"]
+        wt = t.get("worktree")
+        if isinstance(wt, str):
+            branch = wt.strip()
+            if not branch or not worktree._is_valid_branch_name(branch):
+                errors.append(
+                    f"Task '{tag or t['_order'] + 1}': invalid worktree branch name '{wt}'."
+                )
+            elif branch in seen_wt_branches:
+                errors.append(
+                    f"Duplicate worktree branch '{branch}' used by tasks "
+                    f"'{seen_wt_branches[branch]}' and '{tag}'."
+                )
+            else:
+                seen_wt_branches[branch] = tag
         if not tag:
             continue
         if tag in by_tag:
@@ -259,7 +293,13 @@ def validate_plan(
                 in_degree[tag] += 1
                 dependents[dep].append(tag)
             else:
-                ext_dir = os.path.join(state_root, dep)
+                try:
+                    ext_dir = ortam.validate_etiket(dep, state_root)
+                except ValueError as e:
+                    errors.append(
+                        f"Task '{tag}' has invalid dependency '{dep}': {e}"
+                    )
+                    continue
                 if not os.path.isfile(os.path.join(ext_dir, "meta.json")):
                     errors.append(
                         f"Task '{tag}' depends on missing task '{dep}'."
@@ -389,6 +429,27 @@ def _execute_single_task(
         errors="replace",
     )
 
+    if proc.returncode not in (0, 4):
+        err_text = (
+            (proc.stderr or "").strip()
+            or (proc.stdout or "").strip()
+            or f"baslat exited with code {proc.returncode}"
+        )
+        return {
+            "etiket": etiket,
+            "basarili": False,
+            "durum": "hata",
+            "cikis_kodu": proc.returncode,
+            "hata": err_text[:500],
+            "dosyalar": [],
+            "denetim_yuksek": 0,
+            "denetim_temiz": False,
+            "dogrulama_ok": None,
+            "worktree_path": None,
+            "repo_root": "",
+            "has_changes": False,
+        }
+
     task_dir = os.path.join(state_root, etiket)
     meta = ortam.load_meta(task_dir) or {}
     durum = ortam.effective_task_status(meta) if meta else "hata"
@@ -421,6 +482,7 @@ def _execute_single_task(
             "denetim_temiz": True,
             "dogrulama_ok": None,
             "worktree_path": meta.get("worktree_path"),
+            "repo_root": "",
             "has_changes": False,
         }
 
@@ -448,18 +510,30 @@ def _execute_single_task(
     dogrulama_cikti: str | None = None
     dogrulama_komut = task.get("dogrulama_komutu") or ""
     if dogrulama_komut and run_ok:
-        verify_cwd = (
-            str(meta.get("worktree_path") or "")
-            or (task["yaz"][0] if task["yaz"] else "")
-            or (task["oku"][0] if task["oku"] else "")
-            or os.getcwd()
+        cwd_candidates: list[str] = []
+        wt_p = str(meta.get("worktree_path") or "").strip()
+        if wt_p:
+            cwd_candidates.append(wt_p)
+        if task["yaz"]:
+            cwd_candidates.append(task["yaz"][0])
+        if task["oku"]:
+            cwd_candidates.append(task["oku"][0])
+        verify_cwd = next(
+            (cand for cand in cwd_candidates if cand and os.path.isdir(cand)),
+            os.getcwd(),
         )
-        if not os.path.isdir(verify_cwd):
-            verify_cwd = os.getcwd()
-        v_rc, v_out = bekci.run_dogrulama_komut(dogrulama_komut, cwd=verify_cwd)
+        verify_timeout = float(task.get("dogrulama_zaman_asimi") or 300.0)
+        v_rc, v_out = bekci.run_dogrulama_komut(
+            dogrulama_komut, cwd=verify_cwd, zaman_asimi=verify_timeout
+        )
         dogrulama_ok = v_rc == 0
         if not dogrulama_ok and v_out:
             dogrulama_cikti = v_out[:500]
+
+    raw_repo_root = str(
+        meta.get("worktree_repo_root") or meta.get("git_repo_root") or ""
+    ).strip()
+    norm_repo_root = os.path.realpath(raw_repo_root) if raw_repo_root else ""
 
     overall_ok = bool(run_ok and audit_high == 0 and (dogrulama_ok is not False))
     res_item: dict[str, Any] = {
@@ -476,6 +550,7 @@ def _execute_single_task(
         "denetim_temiz": (audit_res.get("temiz") if audit_res else True),
         "dogrulama_ok": dogrulama_ok,
         "worktree_path": meta.get("worktree_path"),
+        "repo_root": norm_repo_root,
         "has_changes": bool(diff_res and diff_res.get("has_changes")),
     }
     if dogrulama_cikti is not None:
@@ -546,8 +621,15 @@ def run_batch_plan(
     eff_script = os.path.abspath(script_path or ortam.get_cli_entrypoint())
     eff_workers = max(1, int(concurrency))
     eff_server = bool(use_server or norm.get("sunucu"))
-    if eff_server:
-        _ensure_agy_server_started()
+    uyarilar: list[str] = []
+    if eff_server and not _ensure_agy_server_started():
+        warn_msg = (
+            "Warning: shared 'agy server' failed to start; "
+            "falling back to standalone execution without '--server'."
+        )
+        uyarilar.append(warn_msg)
+        print(warn_msg, file=sys.stderr)
+        eff_server = False
     sonuclar: dict[str, dict[str, Any]] = {}
     plan_tags = {t["etiket"] for w in waves for t in w}
 
@@ -605,12 +687,17 @@ def run_batch_plan(
                     }
 
     # Fan-in conflict matrix (read-only; NEVER mutates main checkout)
-    file_to_tasks: dict[str, list[str]] = {}
+    file_to_tasks: dict[tuple[str, str], list[str]] = {}
     uygulama_onizleme: dict[str, dict[str, Any]] = {}
+    distinct_repos: set[str] = set()
     for tag, res in sonuclar.items():
+        raw_repo = str(res.get("repo_root") or "").strip()
+        repo_key = os.path.realpath(raw_repo) if raw_repo else ""
+        if repo_key:
+            distinct_repos.add(repo_key)
         for rel in res.get("dosyalar") or []:
-            file_to_tasks.setdefault(rel, []).append(tag)
-        if res.get("worktree_path") and res.get("has_changes"):
+            file_to_tasks.setdefault((repo_key, rel), []).append(tag)
+        if res.get("basarili") and res.get("worktree_path") and res.get("has_changes"):
             tdir = os.path.join(state_root, tag)
             meta = ortam.load_meta(tdir)
             if meta:
@@ -618,11 +705,13 @@ def run_batch_plan(
                     meta, tdir, yontem="patch", onizle=True
                 )
 
-    dosya_cakismalari = {
-        rel: sorted(tags)
-        for rel, tags in sorted(file_to_tasks.items())
-        if len(tags) >= 2
-    }
+    multi_repo = len(distinct_repos) > 1
+    dosya_cakismalari: dict[str, list[str]] = {}
+    for (repo_key, rel), tags in sorted(file_to_tasks.items()):
+        if len(tags) < 2:
+            continue
+        display_key = f"{repo_key}:{rel}" if (multi_repo and repo_key) else rel
+        dosya_cakismalari[display_key] = sorted(tags)
 
     all_ok = bool(sonuclar) and all(
         bool(r.get("basarili")) for r in sonuclar.values()
@@ -631,6 +720,7 @@ def run_batch_plan(
         "ok": all_ok,
         "dry_run": False,
         "hatalar": [],
+        "uyarilar": uyarilar,
         "dalgalar": wave_names,
         "sonuclar": sonuclar,
         "dosya_cakismalari": dosya_cakismalari,

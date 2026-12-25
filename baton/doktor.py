@@ -5,12 +5,42 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
+import sqlite3
 import sys
+import time
 from typing import Any
 
 from baton import katalog, kota, mesajlar, ortam, yapilandirma
 import baton_kopru
+
+_LEGACY_UNSANDBOXED_RE = re.compile(r"^\s*unsandboxed\s*\(", re.IGNORECASE)
+
+
+def _find_legacy_unsandboxed_rules(data: dict[str, Any]) -> list[str]:
+    """Return deduplicated legacy unsandboxed(...) permission rules found in a config object."""
+    found: list[str] = []
+    seen: set[str] = set()
+    containers: list[dict[str, Any]] = []
+    raw_perms = data.get("permissions")
+    if isinstance(raw_perms, dict):
+        containers.append(raw_perms)
+    containers.append(data)
+    for container in containers:
+        for sec in ("allow", "deny", "ask"):
+            rules = container.get(sec)
+            if not isinstance(rules, list):
+                continue
+            for rule in rules:
+                if (
+                    isinstance(rule, str)
+                    and _LEGACY_UNSANDBOXED_RE.match(rule)
+                    and rule not in seen
+                ):
+                    seen.add(rule)
+                    found.append(rule)
+    return found
 
 
 def _has_mcp_server(config_path: str, server_name: str = "baton") -> bool:
@@ -28,6 +58,67 @@ def _has_mcp_server(config_path: str, server_name: str = "baton") -> bool:
         return False
 
 
+def _inspect_mcp_server(
+    config_paths: list[str], server_name: str = "baton"
+) -> dict[str, Any]:
+    """Locate registered MCP server entry and validate its command/script path exists."""
+    for cfg_path in config_paths:
+        if not os.path.isfile(cfg_path):
+            continue
+        try:
+            with open(cfg_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(data, dict):
+            continue
+        servers = data.get("mcpServers")
+        if not isinstance(servers, dict) or server_name not in servers:
+            continue
+        entry = servers[server_name]
+        stale_paths: list[str] = []
+        if isinstance(entry, dict):
+            cmd = entry.get("command")
+            if isinstance(cmd, str) and cmd.strip():
+                cmd_s = cmd.strip()
+                if os.path.sep in cmd_s or cmd_s.startswith("~"):
+                    exp_cmd = os.path.expanduser(cmd_s)
+                    if not os.path.exists(exp_cmd):
+                        stale_paths.append(exp_cmd)
+                elif shutil.which(cmd_s) is None:
+                    stale_paths.append(cmd_s)
+            args = entry.get("args")
+            if isinstance(args, list):
+                for idx, raw_arg in enumerate(args):
+                    if not isinstance(raw_arg, str):
+                        continue
+                    a = raw_arg.strip()
+                    if not a or a.startswith("-"):
+                        continue
+                    looks_like_script = a.endswith((".py", ".sh")) and (
+                        os.path.sep in a or a.startswith("~")
+                    )
+                    first_explicit_path = idx == 0 and (
+                        os.path.isabs(a) or a.startswith(("~/", "./", "../"))
+                    )
+                    if looks_like_script or first_explicit_path:
+                        exp_a = os.path.expanduser(a)
+                        if not os.path.exists(exp_a) and exp_a not in stale_paths:
+                            stale_paths.append(exp_a)
+        return {
+            "registered": True,
+            "ok": len(stale_paths) == 0,
+            "config_path": cfg_path,
+            "stale_paths": stale_paths,
+        }
+    return {
+        "registered": False,
+        "ok": False,
+        "config_path": None,
+        "stale_paths": [],
+    }
+
+
 def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     """Kurulum, izin, önbellek ve MCP köprü sağlığını hızlı ve çevrimdışı denetler."""
     py_ok = sys.version_info >= (3, 10)
@@ -40,15 +131,28 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     cache_path = os.path.join(state_root, katalog.MODELS_CACHE_FILENAME)
     cache_data = katalog._read_models_cache(cache_path)
     model_count = len(cache_data["models"]) if cache_data else 0
+    cache_age_s = (
+        max(0.0, time.time() - float(cache_data["fetched_at"]))
+        if cache_data
+        else None
+    )
+    cache_stale = bool(
+        cache_age_s is not None and cache_age_s > katalog.MODELS_CACHE_TTL
+    )
 
     claude_bin = baton_kopru.get_claude_binary()
     claude_path = shutil.which(claude_bin) if claude_bin else None
+
+    home = os.path.expanduser("~")
+    legacy_unsandboxed_rules: list[dict[str, Any]] = []
+    seen_cfg_files: set[str] = set()
 
     settings_exists = os.path.isfile(settings_path)
     settings_valid = True
     allow_count = 0
     settings_err = ""
     if settings_exists:
+        seen_cfg_files.add(os.path.realpath(settings_path))
         try:
             with open(settings_path, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
@@ -63,54 +167,122 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
                     else []
                 )
                 allow_count = len(allow) if isinstance(allow, list) else 0
+                bad_rules = _find_legacy_unsandboxed_rules(loaded)
+                if bad_rules:
+                    legacy_unsandboxed_rules.append(
+                        {"path": settings_path, "rules": bad_rules}
+                    )
         except Exception as e:
             settings_valid = False
             settings_err = str(e)
 
+    agy_config_path = os.path.join(home, ".gemini", "config", "config.json")
+    agy_config_exists = os.path.isfile(agy_config_path)
+    agy_config_valid = True
+    agy_config_err = ""
+    if agy_config_exists:
+        agy_cfg_real = os.path.realpath(agy_config_path)
+        try:
+            with open(agy_config_path, "r", encoding="utf-8") as f:
+                cfg_loaded = json.load(f)
+            if not isinstance(cfg_loaded, dict):
+                agy_config_valid = False
+                agy_config_err = "root is not an object"
+            elif agy_cfg_real not in seen_cfg_files:
+                seen_cfg_files.add(agy_cfg_real)
+                bad_rules = _find_legacy_unsandboxed_rules(cfg_loaded)
+                if bad_rules:
+                    legacy_unsandboxed_rules.append(
+                        {"path": agy_config_path, "rules": bad_rules}
+                    )
+        except Exception as e:
+            agy_config_valid = False
+            agy_config_err = str(e)
+
     kopru_db = baton_kopru.get_kopru_db_path(state_root)
     db_exists = os.path.isfile(kopru_db)
+    db_ok = True
+    db_err: str | None = None
     pending_q = 0
     unread_m = 0
+    orphaned_questions: list[dict[str, Any]] = []
     if db_exists:
         try:
-            pending_q = len(baton_kopru.bekleyen_sorulari_getir(kopru_db))
-            raw_unread = baton_kopru.mesajlari_oku(
-                kopru_db,
-                sadece_okunmamis=True,
-                limit=200,
-                okundu_isaretle=False,
-            )
-            # Okunmuş yayın mesajlarını (mesaj_okuma'da kaydı olanlar) hariç tut.
-            unread_m = 0
-            if raw_unread:
-                import sqlite3 as _sq
-
-                with _sq.connect(kopru_db, timeout=2.0) as _c:
-                    read_bcast = {
-                        int(r[0])
-                        for r in _c.execute(
-                            "SELECT DISTINCT mesaj_id FROM mesaj_okuma"
-                        ).fetchall()
-                    }
-                unread_m = sum(
-                    1
-                    for m in raw_unread
-                    if not (
-                        m.get("alici") == "hepsi"
-                        and int(m.get("id", 0)) in read_bcast
-                    )
+            conn = sqlite3.connect(kopru_db, timeout=2.0)
+            try:
+                qc_rows = conn.execute("PRAGMA quick_check").fetchall()
+            finally:
+                conn.close()
+            qc_vals = [str(r[0]) for r in qc_rows if r]
+            if not qc_vals or qc_vals != ["ok"]:
+                db_ok = False
+                db_err = (
+                    f"PRAGMA quick_check failed: {'; '.join(qc_vals) or 'empty'}"
                 )
-        except Exception:
-            pass
+            else:
+                pending_list = baton_kopru.bekleyen_sorulari_getir(kopru_db)
+                pending_q = len(pending_list)
+                for q in pending_list:
+                    tag = str(q.get("etiket") or "").strip()
+                    running = False
+                    if tag:
+                        try:
+                            tdir = ortam.validate_etiket(tag, state_root)
+                            tmeta = ortam.load_meta(tdir)
+                            running = bool(
+                                tmeta
+                                and tmeta.get("durum") == "calisiyor"
+                                and ortam.gorev_canli(tmeta)
+                            )
+                        except ValueError:
+                            running = False
+                    if not running:
+                        orphaned_questions.append(
+                            {
+                                "id": q.get("id"),
+                                "etiket": tag,
+                                "soru": str(q.get("soru") or "")[:120],
+                            }
+                        )
 
-    home = os.path.expanduser("~")
+                raw_unread = baton_kopru.mesajlari_oku(
+                    kopru_db,
+                    sadece_okunmamis=True,
+                    limit=200,
+                    okundu_isaretle=False,
+                )
+                # Okunmuş yayın mesajlarını (mesaj_okuma'da kaydı olanlar) hariç tut.
+                unread_m = 0
+                if raw_unread:
+                    conn_r = sqlite3.connect(kopru_db, timeout=2.0)
+                    try:
+                        read_bcast = {
+                            int(r[0])
+                            for r in conn_r.execute(
+                                "SELECT DISTINCT mesaj_id FROM mesaj_okuma"
+                            ).fetchall()
+                        }
+                    finally:
+                        conn_r.close()
+                    unread_m = sum(
+                        1
+                        for m in raw_unread
+                        if not (
+                            m.get("alici") == "hepsi"
+                            and int(m.get("id", 0)) in read_bcast
+                        )
+                    )
+        except Exception as e:
+            db_ok = False
+            db_err = str(e)
+
     agy_mcp_paths = [
         os.path.join(home, ".gemini", "antigravity-cli", "mcp_config.json"),
         os.path.join(home, ".gemini", "config", "mcp_config.json"),
     ]
-    mcp_agy_ok = any(_has_mcp_server(p, "baton") for p in agy_mcp_paths)
+    mcp_agy_info = _inspect_mcp_server(agy_mcp_paths, "baton")
     claude_cfg = os.path.join(home, ".claude.json")
-    mcp_claude_ok = _has_mcp_server(claude_cfg, "baton")
+    mcp_claude_info = _inspect_mcp_server([claude_cfg], "baton")
 
     cfg_path: str | None = None
     cfg_err: str | None = None
@@ -119,8 +291,17 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     except ValueError as e:
         cfg_err = str(e)
 
-    quota_info = kota.fetch_agy_quota(state_root) if agy_path else None
-    core_ok = bool(py_ok and agy_path and settings_valid and cfg_err is None)
+    quota_info = (
+        kota.fetch_agy_quota(state_root, cache_only=True) if agy_path else None
+    )
+    core_ok = bool(
+        py_ok
+        and agy_path
+        and settings_valid
+        and agy_config_valid
+        and db_ok
+        and cfg_err is None
+    )
     return {
         "ok": core_ok,
         "python": {"ok": py_ok, "version": py_ver},
@@ -128,6 +309,12 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
             "ok": bool(agy_path),
             "path": agy_path,
             "cached_models": model_count,
+            "cache_stale": cache_stale,
+            "cache_age_hours": (
+                round(cache_age_s / 3600.0, 1)
+                if cache_age_s is not None
+                else None
+            ),
         },
         "quota": quota_info,
         "claude": {"ok": bool(claude_path), "path": claude_path},
@@ -138,23 +325,33 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
             "allow_rules": allow_count,
             "error": settings_err or None,
         },
+        "agy_config": {
+            "ok": agy_config_valid,
+            "exists": agy_config_exists,
+            "path": agy_config_path,
+            "error": agy_config_err or None,
+        },
+        "legacy_unsandboxed_rules": legacy_unsandboxed_rules,
         "config": {
             "ok": cfg_err is None,
             "path": cfg_path,
             "error": cfg_err,
         },
         "kopru_db": {
+            "ok": db_ok,
             "exists": db_exists,
             "path": kopru_db,
+            "error": db_err,
             "pending_questions": pending_q,
+            "orphaned_questions": orphaned_questions,
             "unread_messages": unread_m,
         },
         "mcp_agy": {
-            "ok": mcp_agy_ok,
+            **mcp_agy_info,
             "hint": "agy mcp add baton -- baton mcp --rol gemini",
         },
         "mcp_claude": {
-            "ok": mcp_claude_ok,
+            **mcp_claude_info,
             "hint": "claude mcp add -s user baton -- baton mcp --rol claude",
         },
     }
@@ -182,6 +379,16 @@ def cmd_doktor(args: argparse.Namespace) -> None:
     print(
         f"[{_mark(agy_info['ok'])}] agy: {agy_tail} (cache: {agy_info['cached_models']})"
     )
+    if agy_info.get("cache_stale"):
+        age_h = agy_info.get("cache_age_hours")
+        if is_en:
+            print(
+                f"[WARN] models_cache: stale ({age_h}h > 24h) -> baton models --refresh"
+            )
+        else:
+            print(
+                f"[WARN] models_cache: bayat ({age_h}sa > 24sa) -> baton modeller --yenile"
+            )
     quota_brief = kota.format_quota_brief(report.get("quota"))
     if quota_brief:
         q_5h = (report.get("quota") or {}).get("gemini_5h")
@@ -206,8 +413,25 @@ def cmd_doktor(args: argparse.Namespace) -> None:
         st_lbl = "ERR"
         st_detail = f"{st_info['path']} (invalid JSON: {st_info['error']})"
     print(f"[{st_lbl}] settings: {st_detail}")
+    agy_cfg_info = report.get("agy_config") or {}
+    if agy_cfg_info.get("exists") and not agy_cfg_info.get("ok"):
+        print(
+            f"[ERR] agy_config: {agy_cfg_info['path']} (invalid JSON: {agy_cfg_info['error']})"
+        )
+    for item in report.get("legacy_unsandboxed_rules") or []:
+        rules_txt = ", ".join(item.get("rules") or [])
+        if is_en:
+            print(
+                f"[WARN] legacy unsandboxed rules in {item['path']}: {rules_txt}"
+            )
+        else:
+            print(
+                f"[WARN] geçersiz legacy unsandboxed kuralları ({item['path']}): {rules_txt}"
+            )
     db_info = report["kopru_db"]
-    if is_en:
+    if not db_info.get("ok", True):
+        print(f"[ERR] kopru_db: {db_info['path']} ({db_info.get('error')})")
+    elif is_en:
         print(
             f"[{'OK' if db_info['exists'] else 'NEW'}] kopru_db: {db_info['path']} "
             f"(pending questions: {db_info['pending_questions']}, unread: {db_info['unread_messages']})"
@@ -217,10 +441,33 @@ def cmd_doktor(args: argparse.Namespace) -> None:
             f"[{'OK' if db_info['exists'] else 'YENİ'}] kopru_db: {db_info['path']} "
             f"(bekleyen soru: {db_info['pending_questions']}, okunmamış mesaj: {db_info['unread_messages']})"
         )
+    orphans = db_info.get("orphaned_questions") or []
+    if orphans:
+        tags = ", ".join(
+            f"{o.get('etiket') or '?'}#{o.get('id')}" for o in orphans[:5]
+        )
+        if is_en:
+            print(
+                f"[WARN] kopru_db: {len(orphans)} orphaned pending question(s) for non-running task(s): {tags}"
+            )
+        else:
+            print(
+                f"[WARN] kopru_db: çalışmayan görev(ler) için {len(orphans)} yetim bekleyen soru: {tags}"
+            )
     for key in ("mcp_agy", "mcp_claude"):
         info = report[key]
         if info["ok"]:
             print(f"[OK] {key}: registered" if is_en else f"[OK] {key}: kayıtlı")
+        elif info.get("registered") and info.get("stale_paths"):
+            stale_txt = ", ".join(info["stale_paths"])
+            if is_en:
+                print(
+                    f"[WARN] {key}: stale command/script path ({stale_txt}) -> {info['hint']}"
+                )
+            else:
+                print(
+                    f"[WARN] {key}: geçersiz/eski komut veya betik yolu ({stale_txt}) -> {info['hint']}"
+                )
         else:
             print(f"[{'OPT' if is_en else 'OPS'}] {key}: -> {info['hint']}")
     cfg_info = report.get("config") or {}

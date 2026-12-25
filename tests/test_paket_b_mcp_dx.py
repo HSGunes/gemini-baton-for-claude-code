@@ -9,8 +9,6 @@ import sqlite3
 import stat
 import subprocess
 import sys
-import threading
-import time
 from typing import Any
 
 import pytest
@@ -466,22 +464,23 @@ def test_notifications_progress_for_soru_and_claude_danis(
     state_dir.mkdir()
     db_path = str(state_dir / "kopru.db")
 
-    # 1. Doğrudan soru_bekle progress_cb testi
+    # 1. Doğrudan soru_bekle progress_cb testi (sleep yarışsız: ilk progress tick'inde yanıtla)
     q = baton_kopru.soru_ac(db_path, etiket="p_t", soru="Bekle?")
     ticks: list[tuple[float, float | None, str]] = []
-    answer_t = threading.Thread(
-        target=lambda: (time.sleep(0.18), baton_kopru.soru_yanitla(db_path, yanit="ok", soru_id=q["id"]))
-    )
-    answer_t.start()
+
+    def _on_progress(p: float, tot: float | None, msg: str) -> None:
+        ticks.append((p, tot, msg))
+        if len(ticks) == 1:
+            baton_kopru.soru_yanitla(db_path, yanit="ok", soru_id=q["id"])
+
     ans = baton_kopru.soru_bekle(
         db_path,
         q["id"],
         zaman_asimi=2.0,
         poll_interval=0.05,
-        progress_cb=lambda p, tot, msg: ticks.append((p, tot, msg)),
+        progress_cb=_on_progress,
         progress_interval=0.05,
     )
-    answer_t.join(timeout=2.0)
     assert ans["durum"] == "yanitlandi"
     assert len(ticks) >= 1
 

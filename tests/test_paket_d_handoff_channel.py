@@ -9,7 +9,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from typing import Any
 
 import pytest
@@ -176,14 +175,21 @@ def test_mcp_channel_push_and_clean_shutdown(tmp_path: Any) -> None:
     writer = os.fdopen(w_fd, "w", encoding="utf-8")
     emitted: list[dict[str, Any]] = []
     emitted_lock = threading.Lock()
+    init_done = threading.Event()
+    channel_ready = threading.Event()
     got_two = threading.Event()
 
     class _CaptureOut:
         def write(self, data: str) -> int:
             for ln in data.splitlines():
                 if ln.strip():
+                    msg = json.loads(ln)
                     with emitted_lock:
-                        emitted.append(json.loads(ln))
+                        emitted.append(msg)
+                        if msg.get("id") == 1:
+                            init_done.set()
+                        elif msg.get("id") == 2:
+                            channel_ready.set()
                         ch_cnt = sum(
                             1 for m in emitted if m.get("method") == "notifications/claude/channel"
                         )
@@ -211,7 +217,11 @@ def test_mcp_channel_push_and_clean_shutdown(tmp_path: Any) -> None:
         # Mevcut kayıtları initialize öncesi eklemediğimizden, aşağıdakilerin push edilmesi gerekir
         writer.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n")
         writer.flush()
-        time.sleep(0.08)
+        assert init_done.wait(timeout=3.0), emitted
+        # Ping bariyeri initialize sonrası _start_channel_if_needed() anlık görüntüsünün tamamlandığını garantiler
+        writer.write(json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"}) + "\n")
+        writer.flush()
+        assert channel_ready.wait(timeout=3.0), emitted
         baton_kopru.soru_ac(db_path, etiket="ch_t", soru="Async mi olsun?")
         baton_kopru.mesaj_gonder(db_path, gonderen="gemini:ch_t", alici="claude", icerik="Hazırım")
         assert got_two.wait(timeout=3.0), emitted

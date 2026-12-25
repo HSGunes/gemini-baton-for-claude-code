@@ -21,6 +21,16 @@ import baton_kopru
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
 _CLAUDE_AGENTS_CACHE: tuple[float, list[dict[str, Any]]] | None = None
 _CLAUDE_AGENTS_TTL = 10.0
+_CLAUDE_AGENTS_FAIL_TS: dict[str, float] = {}
+_CLAUDE_AGENTS_FAIL_COOLDOWN = 30.0
+
+_WORD_TLS_RE = re.compile(r"\btls\b")
+_WORD_KOTA_RE = re.compile(r"\bkota\b")
+_WORD_IZIN_RE = re.compile(r"\bizin\b")
+_WORD_429_RE = re.compile(r"\b429\b")
+_NON_HTTP_429_PREFIX_RE = re.compile(
+    r"(?:(?:\b(?:line|sat[ıi]r|col(?:umn)?|sütun|sutun|pid|port|offset|byte)[\s:=#-]+)|(?:[\w.-]+\.[a-z]{1,6}:))\s*$"
+)
 
 _ANSI_RESET = "\033[0m"
 _ANSI_BOLD = "\033[1m"
@@ -92,46 +102,21 @@ def _read_bridge_stats_readonly(db_path: str) -> dict[str, int]:
     return stats
 
 
-def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
-    """Classify a non-successful task outcome into a compact error category."""
-    durum = ortam.effective_task_status(meta)
-    if durum == "iptal":
-        return "iptal"
-    if durum == "kayip":
-        return "surec_kayip"
-    hata_txt = str(meta.get("hata") or "").strip().lower()
-    extra_parts: list[str] = []
-    if not hata_txt or hata_txt in ("error", "hata", "bilinmeyen hata"):
-        hata_log = os.path.join(task_dir, "hata.log")
-        if os.path.isfile(hata_log):
-            try:
-                with open(
-                    hata_log, "r", encoding="utf-8", errors="replace"
-                ) as f:
-                    extra_parts.append(f.read()[-2000:].lower())
-            except OSError:
-                pass
-    rapor_path = os.path.join(task_dir, "rapor.json")
-    if os.path.isfile(rapor_path):
-        try:
-            with open(rapor_path, "r", encoding="utf-8") as rf:
-                rdata = json.load(rf)
-            if isinstance(rdata, dict):
-                ozet = rdata.get("ozet")
-                if isinstance(ozet, str) and ozet.strip():
-                    extra_parts.append(ozet.lower())
-                acik = rdata.get("acik_konular")
-                if isinstance(acik, list):
-                    extra_parts.extend(
-                        str(a).lower() for a in acik if isinstance(a, str)
-                    )
-        except Exception:
-            pass
-    combined = "\n".join([hata_txt, *extra_parts])
-    if any(k in combined for k in ("token bütçesi", "token budget")):
+def _has_http_429(text: str) -> bool:
+    for m in _WORD_429_RE.finditer(text):
+        prefix = text[max(0, m.start() - 32) : m.start()]
+        if not _NON_HTTP_429_PREFIX_RE.search(prefix):
+            return True
+    return False
+
+
+def _classify_error_text(text: str) -> str | None:
+    if not text:
+        return None
+    if any(k in text for k in ("token bütçesi", "token budget")):
         return "token_butcesi"
     if any(
-        k in combined
+        k in text
         for k in (
             "stream was interrupted",
             "stream interrupted",
@@ -139,10 +124,9 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
         )
     ):
         return "stream_kesildi"
-    if any(
-        k in combined
+    if _WORD_TLS_RE.search(text) or any(
+        k in text
         for k in (
-            "tls",
             "connection reset",
             "econnreset",
             "network error",
@@ -151,7 +135,7 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
     ):
         return "ag_hatasi"
     if any(
-        k in combined
+        k in text
         for k in (
             "hareketsizlik",
             "idle timeout",
@@ -161,29 +145,84 @@ def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
         )
     ):
         return "zaman_asimi"
-    if any(
-        k in combined
-        for k in (
-            "invalid model",
-            "quota",
-            "kota",
-            "rate limit",
-            "resource_exhausted",
-            "429",
-            "credits",
-            "credit balance",
-            "balance is too low",
+    if (
+        _WORD_KOTA_RE.search(text)
+        or _has_http_429(text)
+        or any(
+            k in text
+            for k in (
+                "invalid model",
+                "quota",
+                "rate limit",
+                "resource_exhausted",
+                "credits",
+                "credit balance",
+                "balance is too low",
+            )
         )
     ):
         return "model_kota"
-    if any(k in combined for k in ("boş yanıt", "empty response")):
+    if any(k in text for k in ("boş yanıt", "empty response")):
         return "bos_yanit"
-    if any(
-        k in combined for k in ("permission", "izin", "denied")
-    ) or bool(meta.get("reddedilen_eylemler")):
+    if _WORD_IZIN_RE.search(text) or any(
+        k in text for k in ("permission", "denied")
+    ):
         return "izin_reddi"
-    if "agy çıkış kodu" in combined or "exit code" in combined:
+    if "agy çıkış kodu" in text or "exit code" in text:
         return "agy_cikis"
+    return None
+
+
+def classify_task_error(task_dir: str, meta: dict[str, Any]) -> str:
+    """Classify a non-successful task outcome into a compact error category."""
+    durum = ortam.effective_task_status(meta)
+    if durum == "iptal":
+        return "iptal"
+    if durum == "kayip":
+        return "surec_kayip"
+
+    hata_txt = str(meta.get("hata") or "").strip().lower()
+    primary_cat = _classify_error_text(hata_txt)
+    if primary_cat is not None and primary_cat != "agy_cikis":
+        return primary_cat
+
+    hata_log = os.path.join(task_dir, "hata.log")
+    if os.path.isfile(hata_log):
+        try:
+            with open(hata_log, "r", encoding="utf-8", errors="replace") as f:
+                log_txt = f.read()[-2000:].lower()
+            log_cat = _classify_error_text(log_txt)
+            if log_cat is not None:
+                return log_cat
+        except OSError:
+            pass
+
+    if bool(meta.get("reddedilen_eylemler")):
+        return "izin_reddi"
+    if primary_cat is not None:
+        return primary_cat
+
+    rapor_parts: list[str] = []
+    rapor_path = os.path.join(task_dir, "rapor.json")
+    if os.path.isfile(rapor_path):
+        try:
+            with open(rapor_path, "r", encoding="utf-8") as rf:
+                rdata = json.load(rf)
+            if isinstance(rdata, dict):
+                ozet = rdata.get("ozet")
+                if isinstance(ozet, str) and ozet.strip():
+                    rapor_parts.append(ozet.lower())
+                acik = rdata.get("acik_konular")
+                if isinstance(acik, list):
+                    rapor_parts.extend(
+                        str(a).lower() for a in acik if isinstance(a, str)
+                    )
+        except Exception:
+            pass
+    if rapor_parts:
+        rapor_cat = _classify_error_text("\n".join(rapor_parts))
+        if rapor_cat is not None:
+            return rapor_cat
     return "diger"
 
 
@@ -226,13 +265,11 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
             durumlar[durum] += 1
 
             tur = int(meta.get("tur") or 1)
-            tur_toplam += tur
 
             sure_val = meta.get("toplam_sure_s")
             if not isinstance(sure_val, (int, float)):
                 sure_val = meta.get("sure_s") or 0.0
             sure = float(sure_val)
-            sure_toplam += sure
 
             tok_dict = meta.get("token_toplami")
             tok = (
@@ -249,8 +286,11 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                 )
 
             is_ok = False
-            if durum != "calisiyor":
+            is_completed = durum not in ("calisiyor", "devredildi")
+            if is_completed:
                 tamamlanan += 1
+                tur_toplam += tur
+                sure_toplam += sure
                 rapor_ok = _read_rapor_basarili(tdir)
                 if durum == "bitti" and rapor_ok is not False:
                     is_ok = True
@@ -273,16 +313,21 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                         )
                     )
 
-            model_key = str(meta.get("model") or "auto")
-            bucket = model_buckets.setdefault(
-                model_key,
-                {"gorev": 0, "basarili": 0, "sure_toplam": 0.0, "token_toplam": 0},
-            )
-            bucket["gorev"] += 1
-            if is_ok:
-                bucket["basarili"] += 1
-            bucket["sure_toplam"] += sure
-            bucket["token_toplam"] += tok
+                model_key = str(meta.get("model") or "auto")
+                bucket = model_buckets.setdefault(
+                    model_key,
+                    {
+                        "gorev": 0,
+                        "basarili": 0,
+                        "sure_toplam": 0.0,
+                        "token_toplam": 0,
+                    },
+                )
+                bucket["gorev"] += 1
+                if is_ok:
+                    bucket["basarili"] += 1
+                bucket["sure_toplam"] += sure
+                bucket["token_toplam"] += tok
 
             raw_denied = meta.get("reddedilen_eylemler")
             if isinstance(raw_denied, list):
@@ -328,8 +373,8 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         "ilk_tur_orani": round((ilk_tur_basari / tamamlanan) * 100.0, 1)
         if tamamlanan
         else 0.0,
-        "ortalama_tur": round(tur_toplam / toplam, 2) if toplam else 0.0,
-        "ortalama_sure_s": round(sure_toplam / toplam, 2) if toplam else 0.0,
+        "ortalama_tur": round(tur_toplam / tamamlanan, 2) if tamamlanan else 0.0,
+        "ortalama_sure_s": round(sure_toplam / tamamlanan, 2) if tamamlanan else 0.0,
         "toplam_token": token_toplam,
         "thinking_token_toplam": thinking_token_toplam,
         "cache_read_token_toplam": cache_read_token_toplam,
@@ -434,7 +479,7 @@ def format_stats(stats: dict[str, Any], *, show_errors: bool = False) -> str:
 def collect_claude_agents(
     *, timeout: float = 2.0, force: bool = False
 ) -> list[dict[str, Any]]:
-    """Query `claude agents --json` fail-open with a short 10s cache."""
+    """Query `claude agents --json` fail-open with a short 10s cache and 30s failure cooldown."""
     global _CLAUDE_AGENTS_CACHE
     now = time.monotonic()
     if (
@@ -444,7 +489,13 @@ def collect_claude_agents(
     ):
         return [dict(it) for it in _CLAUDE_AGENTS_CACHE[1]]
     cl_bin = baton_kopru.get_claude_binary()
+    fail_key = str(cl_bin or "")
+    if not force:
+        last_fail = _CLAUDE_AGENTS_FAIL_TS.get(fail_key)
+        if last_fail is not None and (now - last_fail) < _CLAUDE_AGENTS_FAIL_COOLDOWN:
+            return []
     if not cl_bin or shutil.which(cl_bin) is None:
+        _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     try:
         proc = subprocess.run(
@@ -456,14 +507,18 @@ def collect_claude_agents(
             timeout=max(0.5, float(timeout)),
         )
     except Exception:
+        _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     if proc.returncode != 0 or not (proc.stdout or "").strip():
+        _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     try:
         data = json.loads(proc.stdout.strip())
     except ValueError:
+        _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     if not isinstance(data, list):
+        _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     cleaned: list[dict[str, Any]] = []
     for item in data:
@@ -479,6 +534,7 @@ def collect_claude_agents(
                 "pid": item.get("pid"),
             }
         )
+    _CLAUDE_AGENTS_FAIL_TS.pop(fail_key, None)
     _CLAUDE_AGENTS_CACHE = (now, cleaned)
     return [dict(it) for it in cleaned]
 
@@ -627,7 +683,7 @@ def render_dashboard_frame(
             "  " + "  ".join(h.ljust(widths[i]) for i, h in enumerate(headers))
         )
         lines.append("  " + "  ".join("-" * widths[i] for i in range(len(headers))))
-        for t, row in zip(tasks, rows):
+        for t, row in zip(tasks, rows, strict=False):
             rendered_cells = [
                 cell.ljust(widths[i]) for i, cell in enumerate(row)
             ]

@@ -10,6 +10,8 @@ import sys
 import time
 from typing import Any
 
+import pytest
+
 import ajan
 from baton import denetle, ortam, yapilandirma
 
@@ -382,11 +384,8 @@ def test_project_config_precedence_readonly_and_dogrula_fallback(
     # Sanity: config helper rejects non-object JSON
     bad = tmp_path / "bad.json"
     bad.write_text("[1, 2]", encoding="utf-8")
-    try:
+    with pytest.raises(ValueError):
         yapilandirma.load_config_file(str(bad))
-        assert False, "Expected ValueError"
-    except ValueError:
-        pass
     assert os.path.isfile(log_path)
 
 
@@ -510,7 +509,23 @@ def test_sonra_dependencies_success_failure_validation_and_cancel(
     env_slow = dict(env, FAKE_SLEEP_S="3.0")
     assert _run_baton(["baslat", "dep_slow", "-m", "slow"], env=env_slow).returncode == 0
     assert _run_baton(["baslat", "dep_wait_cancel", "-m", "wait", "--sonra", "dep_slow"], env=env).returncode == 0
-    time.sleep(0.15)
+    deadline = time.monotonic() + 5.0
+    ready = False
+    while time.monotonic() < deadline:
+        m_slow = ajan.load_meta(str(state_dir / "dep_slow")) or {}
+        m_wait = ajan.load_meta(str(state_dir / "dep_wait_cancel")) or {}
+        slow_pid = m_slow.get("pid")
+        wait_pid = m_wait.get("pid") or m_wait.get("bekci_pid")
+        if (
+            isinstance(slow_pid, int)
+            and ortam.is_pid_alive(slow_pid)
+            and isinstance(wait_pid, int)
+            and ortam.is_pid_alive(wait_pid)
+        ):
+            ready = True
+            break
+        time.sleep(0.02)
+    assert ready, "Timed out waiting for dep_slow and dep_wait_cancel to become live"
     assert _run_baton(["iptal", "dep_wait_cancel"], env=env).returncode == 0
     _run_baton(["iptal", "dep_slow"], env=env)
     assert ajan.load_meta(str(state_dir / "dep_wait_cancel"))["durum"] == "iptal"

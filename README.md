@@ -15,7 +15,7 @@ Claude writes the task and acceptance criteria. Gemini implements it in the back
 
 ```text
 You ─▶ Claude Code            plans, writes the task file, verifies with your tests
-         └─▶ baton-relay:ajan-yonetici   optional Sonnet subagent that runs the whole loop
+         └─▶ baton-relay:ajan-yonetici   optional subagent (model: inherit) that runs the whole loop
                └─▶ baton CLI ─▶ agy ─▶ Gemini   implements in the background
 ```
 
@@ -25,11 +25,11 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Verification by your own tests.** `dogrula --test "<cmd>"` runs your command and sends failures back to Gemini for up to `--tur` fix rounds (default 3; tests run at most `N + 1` times).
 - **Continue in context.** `devam` resumes the same Gemini conversation (`--conversation <id>`), so fixes keep the earlier context.
 - **Narrow write access.** Gemini may only write to the `--yaz` directories. Missing rules stop the run with exit code 2 before any tokens are spent; pass `--gecici-izin` (`--session-perms`) to grant task-scoped rules via `agy --settings` without modifying global `settings.json`.
-- **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`).
+- **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`). Sandbox tasks automatically inject a workspace file listing for allowed `--yaz`/`--oku` directories into `GEMINI.md` and expose the scope-locked, read-only `dizin_listele` MCP tool so Gemini can discover deeper files without shell access.
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with 130 tests running against fake `agy`/`claude` binaries.
-- **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with a comprehensive test suite (134+ tests) running against fake `agy`/`claude` binaries.
+- **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), scoped sandbox file listing (`dizin_listele`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
 
@@ -37,13 +37,13 @@ Individual measurements from development sessions on this repository:
 
 | Task | Gemini (`baton durum`) | Claude side |
 |---|---|---|
-| Automatic model catalog feature (model: neon) | ~420k tokens, 716 s | ~48k tokens (Sonnet manager subagent) |
-| Orchestrator mode feature (`--orkestra`) | ~459k tokens, 485 s | ~56k tokens (Sonnet manager subagent) |
+| Automatic model catalog feature (model: neon) | ~420k tokens, 716 s | ~48k tokens (historical; Sonnet manager subagent) |
+| Orchestrator mode feature (`--orkestra`) | ~459k tokens, 485 s | ~56k tokens (historical; Sonnet manager subagent) |
 | End-to-end small fix via `/baton-relay:devret` (model: hydrogen) | ~40k tokens, 36 s | not measured |
 | Demo above (slugify fix) | 41,611 tokens, 75.2 s | not measured |
 
 - These are individual measurements from this project's own development sessions, not a benchmark; every task is different. The Gemini column is `baton durum` tokens (input + output; cache reads are not included).
-- "Claude side" is the reported total token count of the `baton-relay:ajan-yonetici` Sonnet subagent (writing the task, waiting, checking). The main session only sees a short result; the main session's own tokens are not in this table. The Claude side was not measured for the last two rows.
+- "Claude side" is the reported total token count of the `baton-relay:ajan-yonetici` subagent (historical measurements recorded while it was pinned to Sonnet; the subagent now defaults to `model: inherit`) covering writing the task, waiting, and checking. The main session only sees a short result; the main session's own tokens are not in this table. The Claude side was not measured for the last two rows.
 - Simple math: in the first two tasks, about 10–11% of the combined tokens were on the Claude side and about 89–90% on Gemini (48/(420+48) ≈10.3%; 56/(459+56) ≈10.9%). Tokens are not the same price or quota unit across the two providers; this is not a "money saved" claim, just an indication of where the work shifts.
 
 ## Requirements
@@ -55,6 +55,14 @@ Individual measurements from development sessions on this repository:
 
 ## Quick start
 
+Inside Claude Code (2.1.275+, one-step install):
+
+```bash
+/plugin install baton-relay --marketplace HSGunes/gemini-baton-for-claude-code
+```
+
+Or from your terminal (two-step plugin install + CLI):
+
 ```bash
 claude plugin marketplace add HSGunes/gemini-baton-for-claude-code
 claude plugin install baton-relay@baton-relay
@@ -63,7 +71,7 @@ export AJAN_DIL=en        # English messages (default: Turkish)
 baton --help
 ```
 
-The plugin itself is Markdown only (skill, command, subagent in `plugins/baton-relay/`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`.
+The plugin itself is Markdown only (skill, four commands, subagent in `plugins/baton-relay/`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`.
 
 Then allow Gemini to write inside your project, once per project (it backs up agy's `settings.json` first):
 
@@ -72,13 +80,13 @@ cd your-project
 baton perms check --write "$PWD" --add-perms
 ```
 
-Without this rule the subagent stops with `İZİN GEREKLİ` (permission needed) and tells you the exact rule to add; it never grants permissions on its own. Restart Claude Code, then ask:
+Without this rule the subagent stops with `PERMISSION NEEDED` and tells you the exact rule to add; it never grants permissions on its own. Restart Claude Code, then ask:
 
 ```text
 /baton-relay:devret Add input validation to src/parser.py so empty strings raise ValueError; verify with: python3 -m pytest tests/test_parser.py
 ```
 
-Claude hands the task to the `baton-relay:ajan-yonetici` subagent. The subagent writes a task file, starts Gemini, waits, runs the test command itself and returns one of `BAŞARILI` (passed), `BAŞARISIZ` (failed) or `İZİN GEREKLİ` (permission needed), together with the changed files and the test output.
+Claude hands the task to the `baton-relay:ajan-yonetici` subagent. The subagent writes a task file, starts Gemini, waits, runs the test command itself and returns one of `PASSED`, `FAILED` or `PERMISSION NEEDED`, together with the changed files and the test output.
 
 ## Usage
 
@@ -119,7 +127,14 @@ TAG         MODEL     STATUS  VERIFY  ROUND  DURATION  LAST STEP       FILES  TO
 parser-fix  neon      bitti   -       1      84.2s     agent_response  1      243461
 ```
 
-For longer tasks, put the context in Markdown files and pass them with `-g` (`-g A -g B` and `-g A B` both accept multiple files; see [examples/GOREV_ORNEK.md](examples/GOREV_ORNEK.md)).
+For longer tasks, put the context in Markdown files and pass them with `-g` (`-g A -g B` and `-g A B` both accept multiple files; see [examples/TASK_EXAMPLE.en.md](examples/TASK_EXAMPLE.en.md)).
+
+### Example templates
+
+- [examples/TASK_EXAMPLE.en.md](examples/TASK_EXAMPLE.en.md) — English task brief template (Turkish version: [examples/GOREV_ORNEK.md](examples/GOREV_ORNEK.md))
+- [examples/REVIEW_EXAMPLE.md](examples/REVIEW_EXAMPLE.md) — Read-only review / diagnosis brief template
+- [examples/baton.example.json](examples/baton.example.json) — Project-level `.baton.json` defaults
+- [examples/batch.example.json](examples/batch.example.json) — Declarative parallel DAG plan for `baton toplu` (safe-by-default with `"gecici_izin": false`)
 
 ## Command reference
 
@@ -159,7 +174,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
-Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-high`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-carbon` for bare `gemini-pro-orchestrator`, `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`.
+Model aliases are derived dynamically from the `agy models` catalog (`<family>`, `<family>-xhigh`, `<family>-high`, `<family>-medium`, `<family>-orta`, `<family>-low`, plus any full model ID). The default model is selected automatically from the first available family on your account in preference order (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`), and can be overridden with `AJAN_MODEL` or `--model`. Run `baton modeller` to inspect available families and aliases. The catalog is cached for 24 hours; when a new Gemini family appears on refresh, a single-line notice is printed to stderr. If orchestrator models exist in the catalog, `orkestra` / `orchestrator` (preferring the `neon` orchestrator, otherwise the first listed) and `orkestra-<suffix>` / `orchestrator-<suffix>` aliases (e.g. `orkestra-carbon` for bare `gemini-pro-orchestrator`, `orkestra-g1-pro`, `orkestra-argon`) are also derived; they are never chosen automatically as the default. `--orkestra` (`--orchestrate`) is shorthand for `--model orkestra` and cannot be combined with `--model`. Note that `--effort` is stripped with a warning on `--orkestra` models, and unknown `--model` IDs emit an early warning against the local `baton modeller` catalog.
 
 ## Configuration
 
@@ -182,7 +197,7 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 
 ### Two-way MCP bridge (optional setup)
 
-Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). Tools are role- and context-aware (with `annotations`, `outputSchema`/`structuredContent`, and `notifications/progress` when requested), alongside read-only MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`), Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`), `gorev_diff`, `gorev_denetle`, and `pano_sil`. To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
+Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). Tools are role- and context-aware (with `annotations`, `outputSchema`/`structuredContent`, and `notifications/progress` when requested), including `dizin_listele` (scoped read-only file listing for sandbox tasks alongside the auto-injected workspace listing), `gorev_diff`, `gorev_denetle`, and `pano_sil`, plus read-only MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) and Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`). To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
 
 ```bash
 agy mcp add baton -- baton mcp --rol gemini
@@ -210,7 +225,7 @@ claude mcp add -s user baton -- baton mcp --rol claude
 ## Limitations
 
 - Requires a local, signed-in `agy`. Tasks run on the same machine; there is no remote worker support.
-- Subcommands, the skill and the subagent prompts are written in Turkish (English aliases such as `start`, `wait`, `report` also work). Setting `AJAN_DIL=en` translates `--help`, status messages and task prompts; `agy` output and task contents stay as they are.
+- Primary CLI subcommands and slash-command slugs are Turkish (English CLI aliases such as `start`, `wait`, `report` also work), while the plugin skill, agent, and command instructions are written in English. Setting `AJAN_DIL=en` translates `--help`, status messages and task prompts; `agy` output and task contents stay as they are.
 - The token count shown by `durum` covers input and output; cache reads are not shown.
 - Not affiliated with Anthropic or Google.
 

@@ -95,10 +95,26 @@ def _parse_usage_payload(raw: dict[str, Any]) -> dict[str, Any] | None:
                 reset_str = str(reset) if reset else None
                 g_entry["remaining_fraction"] = float(frac)
                 g_entry["reset_time"] = reset_str
-                if "gemini" in name_low and ("5h" in name_low or gemini_5h is None):
-                    if gemini_5h is None or float(frac) < gemini_5h:
-                        gemini_5h = float(frac)
-                        gemini_5h_reset = reset_str
+                win_low = str(grp.get("window") or "").strip().lower()
+                is_flat_weekly = win_low in ("weekly", "7d") or any(
+                    tok in name_low for tok in ("week", "hafta", "7d")
+                )
+                is_flat_5h = win_low == "5h" or any(
+                    tok in name_low for tok in ("5h", "hour", "saat")
+                )
+                if "gemini" in name_low:
+                    if is_flat_weekly and not is_flat_5h:
+                        g_entry["weekly"] = float(frac)
+                        g_entry["weekly_reset"] = reset_str
+                        if gemini_weekly is None or float(frac) < gemini_weekly:
+                            gemini_weekly = float(frac)
+                            gemini_weekly_reset = reset_str
+                    elif is_flat_5h or (not is_flat_weekly and gemini_5h is None):
+                        g_entry["5h"] = float(frac)
+                        g_entry["5h_reset"] = reset_str
+                        if gemini_5h is None or float(frac) < gemini_5h:
+                            gemini_5h = float(frac)
+                            gemini_5h_reset = reset_str
         parsed_groups.append(g_entry)
 
     return {

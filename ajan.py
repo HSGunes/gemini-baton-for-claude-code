@@ -12,6 +12,7 @@ import sys
 import types
 from typing import Any
 
+import baton
 from baton import (
     bekci,
     cli,
@@ -32,6 +33,7 @@ from baton import (
 import baton_kopru
 
 _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
+    (baton, ("__version__",)),
     (mesajlar, ("get_lang", "MESSAGES", "tr")),
     (
         ortam,
@@ -87,6 +89,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "orchestrators",
             "build_orchestrator_aliases",
             "_read_models_cache",
+            "cached_catalog_models",
             "load_catalog",
             "resolve_alias",
             "default_model",
@@ -200,6 +203,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
         toplu,
         (
             "load_plan",
+            "normalize_plan",
             "validate_plan",
             "run_batch_plan",
         ),
@@ -235,6 +239,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "cmd_mcp",
             "cmd_aktar",
             "cmd_hooks",
+            "cmd_hook_internal",
             "cmd_toplu",
             "cmd_sunucu",
             "cmd_yonlendir",
@@ -265,6 +270,12 @@ class _AjanFacade(types.ModuleType):
         owner = _SYMBOL_OWNERS.get(name)
         if owner is not None:
             setattr(owner, name, value)
+
+    def __delattr__(self, name: str) -> None:
+        super().__delattr__(name)
+        owner = _SYMBOL_OWNERS.get(name)
+        if owner is not None and hasattr(owner, name):
+            delattr(owner, name)
 
 
 if __name__ != "__main__" and __name__ in sys.modules:

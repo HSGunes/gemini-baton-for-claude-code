@@ -15,7 +15,7 @@ Claude görevi ve kabul ölçütlerini yazar. Gemini işi arka planda uygular, C
 
 ```text
 Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testlerinle doğrular
-         └─▶ baton-relay:ajan-yonetici   isteğe bağlı Sonnet alt ajanı, döngünün tamamını yürütür
+         └─▶ baton-relay:ajan-yonetici   isteğe bağlı alt ajan (model: inherit), döngünün tamamını yürütür
                └─▶ baton CLI ─▶ agy ─▶ Gemini   arka planda uygular
 ```
 
@@ -25,11 +25,11 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Senin testlerinle doğrulama.** `dogrula --test "<komut>"` testi çalıştırır ve hatayı en fazla `--tur` düzeltme turu boyunca Gemini'ye geri gönderir (varsayılan 3; test en fazla `N + 1` kez çalışır).
 - **Bağlamı koruyarak devam.** `devam` aynı Gemini konuşmasını sürdürür (`--conversation <id>`).
 - **Dar yazma izni.** Gemini yalnız `--yaz` ile verilen dizinlere yazabilir. Eksik izin kuralı olursa görev, token harcanmadan çıkış 2 ile durur; global `settings.json`'u değiştirmeden yalnız o görev için izin vermek üzere `--gecici-izin` (`--session-perms` / `agy --settings`) kullanılabilir.
-- **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`).
+- **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`). Sandbox görevleri izinli `--yaz`/`--oku` dizinlerindeki dosyaları `GEMINI.md` içine otomatik olarak listeler ve kabuk erişimi olmadan derin dizin keşfi için kapsam-kilitli, salt-okunur `dizin_listele` MCP aracını sunar.
 - **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). 130 test sahte `agy`/`claude` ile çalışır.
-- **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
+- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Kapsamlı test paketi (134+ test) sahte `agy`/`claude` ile çalışır.
+- **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`), kapsam-kilitli sandbox dosya listelemesi (`dizin_listele`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
 
 ## Ölçülmüş maliyet
 
@@ -37,13 +37,13 @@ Bu deponun geliştirme oturumlarından tekil ölçümler:
 
 | Görev | Gemini (`baton durum`) | Claude tarafı |
 |---|---|---|
-| Otomatik model kataloğu özelliği (model: neon) | ~420k token, 716 s | ~48k token (Sonnet yönetici alt ajanı) |
-| Orkestratör modu özelliği (`--orkestra`) | ~459k token, 485 s | ~56k token (Sonnet yönetici alt ajanı) |
+| Otomatik model kataloğu özelliği (model: neon) | ~420k token, 716 s | ~48k token (tarihsel; Sonnet yönetici alt ajanı) |
+| Orkestratör modu özelliği (`--orkestra`) | ~459k token, 485 s | ~56k token (tarihsel; Sonnet yönetici alt ajanı) |
 | `/baton-relay:devret` ile uçtan uca küçük düzeltme (model: hydrogen) | ~40k token, 36 s | ölçülmedi |
 | Yukarıdaki demo (slugify düzeltmesi) | 41.611 token, 75,2 s | ölçülmedi |
 
 - Bunlar bu projenin kendi geliştirme oturumlarından alınan tekil ölçümlerdir, bir kıyaslama (benchmark) değildir; her görev farklıdır. Gemini sütunu `baton durum` token sayısıdır (girdi + çıktı; cache okumaları dahil değildir).
-- "Claude tarafı", `baton-relay:ajan-yonetici` Sonnet alt ajanının bildirdiği toplam token sayısıdır (görevi yazma, bekleme, denetleme). Ana oturum yalnız kısa bir sonuç görür; ana oturumun kendi token'ları bu tabloda yer almaz. Son iki satırda Claude tarafı ölçülmedi.
+- "Claude tarafı", `baton-relay:ajan-yonetici` alt ajanının bildirdiği toplam token sayısıdır (Sonnet'e sabitli olduğu dönemden tarihsel ölçümler; alt ajan artık varsayılan olarak `model: inherit` kullanır; görevi yazma, bekleme, denetleme). Ana oturum yalnız kısa bir sonuç görür; ana oturumun kendi token'ları bu tabloda yer almaz. Son iki satırda Claude tarafı ölçülmedi.
 - Basit hesap: ilk iki görevde toplam token'ların yaklaşık %10–11'i Claude tarafında, yaklaşık %89–90'ı Gemini tarafındaydı (48/(420+48) ≈%10,3; 56/(459+56) ≈%10,9). İki sağlayıcıda token'lar aynı fiyat ya da kota birimi değildir; bu bir "para tasarrufu" iddiası değil, yalnız işin nereye kaydığının bir göstergesidir.
 
 ## Gereksinimler
@@ -55,6 +55,14 @@ Bu deponun geliştirme oturumlarından tekil ölçümler:
 
 ## Hızlı başlangıç
 
+Claude Code içinden (2.1.275+, tek adımda kurulum):
+
+```bash
+/plugin install baton-relay --marketplace HSGunes/gemini-baton-for-claude-code
+```
+
+Ya da terminalden (iki adımlı eklenti kurulumu + CLI):
+
 ```bash
 claude plugin marketplace add HSGunes/gemini-baton-for-claude-code
 claude plugin install baton-relay@baton-relay
@@ -62,7 +70,7 @@ pipx install git+https://github.com/HSGunes/gemini-baton-for-claude-code
 baton --help
 ```
 
-Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın.
+Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, dört komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın.
 
 Sonra Gemini'nin projene yazmasına izin ver; bu her proje için bir kez yapılır ve önce agy'nin `settings.json` dosyasının yedeği alınır:
 
@@ -71,13 +79,13 @@ cd projen
 baton izin kontrol --yaz "$PWD" --izin-ekle
 ```
 
-Bu kural yoksa alt ajan `İZİN GEREKLİ` ile durur ve eklenmesi gereken kuralı tam olarak yazar; izni hiçbir zaman kendi başına eklemez. Claude Code'u yeniden başlattıktan sonra şunu yaz:
+Bu kural yoksa alt ajan `PERMISSION NEEDED` (izin gerekli) ile durur ve eklenmesi gereken kuralı tam olarak yazar; izni hiçbir zaman kendi başına eklemez. Claude Code'u yeniden başlattıktan sonra şunu yaz:
 
 ```text
 /baton-relay:devret src/parser.py'ye girdi doğrulaması ekle; boş metin ValueError fırlatsın. Doğrulama: python3 -m pytest tests/test_parser.py
 ```
 
-Claude işi `baton-relay:ajan-yonetici` alt ajanına verir. Alt ajan görev dosyasını yazar, Gemini'yi başlatır, bekler, testi kendisi çalıştırır ve `BAŞARILI`, `BAŞARISIZ` ya da `İZİN GEREKLİ` sonucunu değişen dosyalar ve test çıktısıyla birlikte döndürür.
+Claude işi `baton-relay:ajan-yonetici` alt ajanına verir. Alt ajan görev dosyasını yazar, Gemini'yi başlatır, bekler, testi kendisi çalıştırır ve `PASSED` (başarılı), `FAILED` (başarısız) ya da `PERMISSION NEEDED` (izin gerekli) sonucunu değişen dosyalar ve test çıktısıyla birlikte döndürür.
 
 ## Kullanım
 
@@ -112,6 +120,13 @@ baton dogrula parser-fix --test "python3 -m pytest tests/test_parser.py" --tur 2
 ```
 
 Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` ve `-g A B` ikisi de birden çok dosya kabul eder; örnek: [examples/GOREV_ORNEK.md](examples/GOREV_ORNEK.md)).
+
+### Örnek şablonlar
+
+- [examples/GOREV_ORNEK.md](examples/GOREV_ORNEK.md) — Türkçe görev özeti şablonu (İngilizce sürüm: [examples/TASK_EXAMPLE.en.md](examples/TASK_EXAMPLE.en.md))
+- [examples/REVIEW_EXAMPLE.md](examples/REVIEW_EXAMPLE.md) — Salt-okunur inceleme / teşhis özeti şablonu
+- [examples/baton.example.json](examples/baton.example.json) — Proje düzeyinde `.baton.json` varsayılanları
+- [examples/batch.example.json](examples/batch.example.json) — `baton toplu` için bildirimsel paralel DAG planı (`"gecici_izin": false` ile varsayılan olarak güvenli)
 
 ## Komutlar
 
@@ -149,7 +164,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
 
-Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-high`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. soneksiz `gemini-pro-orchestrator` için `orkestra-carbon`, `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez.
+Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile>`, `<aile>-xhigh`, `<aile>-high`, `<aile>-medium`, `<aile>-orta`, `<aile>-low`; tam model kimliği de verilebilir). Varsayılan model otomatik belirlenir: hesapta mevcut olan ilk aile tercih sırasıyla (`neon` → `carbon` → `hydrogen` → `helium` → `argon` → `flash`) seçilir; `AJAN_MODEL` ya da `--model` ile değiştirilebilir. Kullanılabilir aileleri ve takma adları görmek için `baton modeller` çalıştırılır. Katalog 24 saat önbelleklenir; yenilemede yeni bir Gemini ailesi görülürse stderr'e tek satır bilgi yazılır. Katalogda orkestratör modelleri varsa `orkestra` / `orchestrator` (tercihen `neon`, yoksa ilk orkestratör) ve `orkestra-<ek>` / `orchestrator-<ek>` (ör. soneksiz `gemini-pro-orchestrator` için `orkestra-carbon`, `orkestra-g1-pro`, `orkestra-argon`) takma adları da türetilir; bunlar hiçbir zaman otomatik varsayılan değildir. `--orkestra` (`--orchestrate`), `--model orkestra` eşdeğeridir ve `--model` ile birlikte verilemez. `--orkestra` modellerinde `--effort` uyarıyla kaldırılır ve bilinmeyen `--model` kimlikleri yerel `baton modeller` kataloğuna karşı erken uyarı üretir.
 
 ## Yapılandırma
 
@@ -172,7 +187,7 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 
 ### İki yönlü MCP köprüsü (isteğe bağlı kurulum)
 
-Görev-kapsamlı canlı soru-cevap varsayılan açıktır ve global ayar gerektirmez: `baton baslat` yalnız o görevin `calisma/.agents/plugins/baton/` dizinine geçici MCP bağlantısı kurar (`--kopru-yok` / `--no-bridge` ile kapatılır). Araçlar rol ve bağlam duyarlıdır (`annotations`, `outputSchema`/`structuredContent` ve istendiğinde `notifications/progress` destekli); ayrıca salt-okunur MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`), Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`), `gorev_diff`, `gorev_denetle` ve `pano_sil` sunulur. Etkileşimli Claude Code ve `agy` oturumlarının ortak pano/mesaj kutusunu, görev durumunu ve ters yön danışmanlığı doğrudan kullanması için bir kez kaydedin (`baton doktor` ile doğrulayın):
+Görev-kapsamlı canlı soru-cevap varsayılan açıktır ve global ayar gerektirmez: `baton baslat` yalnız o görevin `calisma/.agents/plugins/baton/` dizinine geçici MCP bağlantısı kurar (`--kopru-yok` / `--no-bridge` ile kapatılır). Araçlar rol ve bağlam duyarlıdır (`annotations`, `outputSchema`/`structuredContent` ve istendiğinde `notifications/progress` destekli); sandbox görevleri için otomatik çalışma alanı dosya listelemesine ek olarak kapsam-kilitli salt-okunur `dizin_listele` aracı, `gorev_diff`, `gorev_denetle` ve `pano_sil` ile salt-okunur MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) ve Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`) sunulur. Etkileşimli Claude Code ve `agy` oturumlarının ortak pano/mesaj kutusunu, görev durumunu ve ters yön danışmanlığı doğrudan kullanması için bir kez kaydedin (`baton doktor` ile doğrulayın):
 
 ```bash
 agy mcp add baton -- baton mcp --rol gemini
@@ -200,7 +215,7 @@ claude mcp add -s user baton -- baton mcp --rol claude
 ## Sınırlamalar
 
 - Yerelde kurulu ve oturumu açık bir `agy` gerekir. Görevler aynı makinede çalışır; uzak makinede çalıştırma desteği yok.
-- Komut adları Türkçedir (`start`, `wait`, `report` gibi İngilizce takma adlar da çalışır). `AJAN_DIL=en` ile `--help`, durum iletileri ve görev istemleri İngilizce olur; `agy` çıktısı ve görev içeriği olduğu gibi kalır.
+- Birincil CLI alt komutları ve slash komut adları Türkçedir (`start`, `wait`, `report` gibi İngilizce CLI takma adları da çalışır); eklenti skill, ajan ve komut yönergeleri İngilizce yazılmıştır. `AJAN_DIL=en` ile `--help`, durum iletileri ve görev istemleri İngilizce olur; `agy` çıktısı ve görev içeriği olduğu gibi kalır.
 - `durum` çıktısındaki token sayısı girdi ve çıktıyı kapsar; cache okumaları görünmez.
 - Anthropic ya da Google ile bağlantılı değildir.
 

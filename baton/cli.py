@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime
 import json
+import math
 import os
 import re
 import shutil
@@ -158,14 +159,14 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     )
     if cli_effort is None and cfg.get("effort") and not is_orch_model:
         args.effort = str(cfg["effort"])
-    elif cli_effort is not None:
+    if args.effort is not None:
         m_tier = katalog.GEMINI_MODEL_RE.fullmatch(resolved_model_preview)
-        if is_orch_model or (m_tier and m_tier.group(3) != cli_effort):
+        if is_orch_model or (m_tier and m_tier.group(3) != args.effort):
             print(
                 mesajlar.tr(
                     "warn_effort_model_conflict",
                     model=resolved_model_preview,
-                    effort=cli_effort,
+                    effort=args.effort,
                 ),
                 file=sys.stderr,
             )
@@ -173,7 +174,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         args.sure = str(cfg["sure"])
 
     raw_idle = getattr(args, "hareketsiz_sure", None)
-    if raw_idle is not None and float(raw_idle) <= 0:
+    if raw_idle is not None and (
+        not math.isfinite(float(raw_idle)) or float(raw_idle) <= 0
+    ):
         print(mesajlar.tr("err_invalid_idle_timeout"), file=sys.stderr)
         sys.exit(1)
     hareketsiz_sure = (
@@ -577,8 +580,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
 
     gemini_content = rapor.build_gemini_md(
         effective_yaz_list,
-        komut_list,
+        [] if use_sandbox else komut_list,
         gorev_metni,
+        oku_list=effective_oku_list,
         kopru=use_kopru,
         worktree_path=wt_path,
         worktree_branch=wt_branch,
@@ -710,7 +714,10 @@ def cmd_baslat(args: argparse.Namespace) -> None:
 
     if args.bekle:
         wait_to = getattr(args, "_bekle_zaman_asimi", None)
-        code = wait_for_tasks([etiket], zaman_asimi=wait_to)
+        wait_quiet = bool(getattr(args, "_bekle_sessiz", False))
+        code = wait_for_tasks(
+            [etiket], zaman_asimi=wait_to, sessiz=wait_quiet
+        )
         if getattr(args, "_bekle_return", False):
             return code
         sys.exit(code)
@@ -1130,7 +1137,10 @@ def cmd_durum(args: argparse.Namespace) -> None:
 
 
 def wait_for_tasks(
-    target_etikets: list[str] | None, zaman_asimi: float | None = None
+    target_etikets: list[str] | None,
+    zaman_asimi: float | None = None,
+    *,
+    sessiz: bool = False,
 ) -> int:
     """
     Belirtilen görevler bitene kadar bekler.
@@ -1193,26 +1203,30 @@ def wait_for_tasks(
                     )
                     if bekleyen:
                         q = bekleyen[0]
+                        q_out = sys.stderr if sessiz else sys.stdout
                         print(
                             mesajlar.tr(
                                 "wait_question",
                                 etiket=etiket,
                                 soru_id=q["id"],
                                 soru=q["soru"],
-                            )
+                            ),
+                            file=q_out,
                         )
                         if q.get("baglam"):
                             print(
                                 mesajlar.tr(
                                     "wait_question_ctx", baglam=q["baglam"]
-                                )
+                                ),
+                                file=q_out,
                             )
                         print(
                             mesajlar.tr(
                                 "wait_question_hint",
                                 etiket=etiket,
                                 soru_id=q["id"],
-                            )
+                            ),
+                            file=q_out,
                         )
                         return 4
                     all_done = False
@@ -1247,38 +1261,43 @@ def wait_for_tasks(
         hata = meta.get("hata")
 
         if st == "bitti":
-            print(
-                mesajlar.tr(
-                    "wait_completed",
-                    etiket=etiket,
-                    tur=tur,
-                    sure=sure,
-                    yazilan=yazilan,
+            if not sessiz:
+                print(
+                    mesajlar.tr(
+                        "wait_completed",
+                        etiket=etiket,
+                        tur=tur,
+                        sure=sure,
+                        yazilan=yazilan,
+                    )
                 )
-            )
         elif st == "hata":
             all_bitti = False
-            msg = f": {hata}" if hata else ""
-            print(
-                mesajlar.tr(
-                    "wait_error",
-                    etiket=etiket,
-                    msg=msg,
-                    tur=tur,
-                    sure=sure,
+            if not sessiz:
+                msg = f": {hata}" if hata else ""
+                print(
+                    mesajlar.tr(
+                        "wait_error",
+                        etiket=etiket,
+                        msg=msg,
+                        tur=tur,
+                        sure=sure,
+                    )
                 )
-            )
-            if rapor.is_invalid_model_error(task_dir, meta, durum=st):
-                print(mesajlar.tr("hint_invalid_model"))
+                if rapor.is_invalid_model_error(task_dir, meta, durum=st):
+                    print(mesajlar.tr("hint_invalid_model"))
         elif st == "kayip":
             all_bitti = False
-            print(mesajlar.tr("wait_lost", etiket=etiket))
+            if not sessiz:
+                print(mesajlar.tr("wait_lost", etiket=etiket))
         elif st == "iptal":
             all_bitti = False
-            print(mesajlar.tr("wait_cancelled", etiket=etiket))
+            if not sessiz:
+                print(mesajlar.tr("wait_cancelled", etiket=etiket))
         else:
             all_bitti = False
-            print(mesajlar.tr("wait_other", etiket=etiket, st=st, tur=tur))
+            if not sessiz:
+                print(mesajlar.tr("wait_other", etiket=etiket, st=st, tur=tur))
 
     return 0 if all_bitti else 1
 
@@ -1722,31 +1741,114 @@ def _run_claude_ultrareview(
         return 1, "", f"Error: {e}\n"
 
 
+def _load_rapor_json_payload(
+    state_root: str, etiket: str
+) -> dict[str, Any]:
+    """Load the structured JSON payload matching `baton rapor <etiket> --json`."""
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    meta = ortam.load_meta(task_dir)
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    kopru_sorulari = baton_kopru.sorulari_listele(
+        kopru_db, etiket=etiket, sadece_bekleyen=False
+    )
+    kopru_mesajlari = baton_kopru.mesajlari_oku(
+        kopru_db,
+        kanal=etiket,
+        sadece_okunmamis=False,
+        limit=10,
+        okundu_isaretle=False,
+    )
+    rapor_path = os.path.join(task_dir, "rapor.json")
+    rapor_data: dict[str, Any] | None = None
+    if os.path.exists(rapor_path):
+        try:
+            with open(rapor_path, "r", encoding="utf-8") as f:
+                loaded_rapor = json.load(f)
+                if isinstance(loaded_rapor, dict):
+                    rapor_data = loaded_rapor
+        except Exception:
+            rapor_data = None
+    return {
+        "etiket": etiket,
+        "durum": ortam.effective_task_status(meta) if meta else None,
+        "tur": meta.get("tur", 1) if meta else None,
+        "model": meta.get("model") if meta else None,
+        "sure_s": meta.get("sure_s", 0.0) if meta else 0.0,
+        "rapor": rapor_data,
+        "reddedilen_eylemler": list(
+            (rapor_data or {}).get("reddedilen_eylemler")
+            or ((meta or {}).get("reddedilen_eylemler") or [])
+        ),
+        "hata": meta.get("hata") if meta else None,
+        "worktree_path": meta.get("worktree_path") if meta else None,
+        "worktree_branch": meta.get("worktree_branch") if meta else None,
+        "kopru_sorulari": kopru_sorulari,
+        "kopru_mesajlari": kopru_mesajlari,
+    }
+
+
 def cmd_incele(args: argparse.Namespace) -> None:
     """Mevcut git diff veya belirli bir baton görevinin diff'i için salt-okunur karşıt inceleme başlatır."""
     state_root = ortam.get_state_root()
     motor = str(getattr(args, "motor", "gemini") or "gemini").strip().lower()
     src_task = str(getattr(args, "gorev", "") or "").strip()
     base_ref = str(getattr(args, "base", "") or "").strip()
-    if motor == "ultrareview" and not src_task:
-        target_dir = os.path.abspath(
-            os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
-        )
-        repo_root = worktree.find_git_root(target_dir)
-        if not repo_root:
-            print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
-            sys.exit(1)
-        rc, out_t, err_t = _run_claude_ultrareview(
-            repo_root,
-            base_ref=base_ref,
-            as_json=bool(getattr(args, "json", False)),
-            timeout=float(getattr(args, "zaman_asimi", None) or 180.0),
-        )
+    as_json = bool(getattr(args, "json", False))
+    ur_timeout = float(getattr(args, "zaman_asimi", None) or 180.0)
+
+    if motor == "ultrareview":
+        if src_task:
+            src_dir = ortam.require_task_dir(src_task, state_root)
+            if not os.path.exists(src_dir):
+                print(
+                    mesajlar.tr("err_task_not_found", etiket=src_task),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            src_meta = ortam.load_meta(src_dir)
+            if not src_meta:
+                print(
+                    mesajlar.tr("err_meta_read", etiket=src_task),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            wt_path = str(src_meta.get("worktree_path") or "").strip()
+            if not wt_path or not os.path.isdir(wt_path):
+                print(
+                    mesajlar.tr(
+                        "err_ultrareview_needs_worktree", etiket=src_task
+                    ),
+                    file=sys.stderr,
+                )
+                sys.exit(1)
+            eff_base = base_ref or str(src_meta.get("git_base_sha") or "")
+            rc, out_t, err_t = _run_claude_ultrareview(
+                wt_path,
+                base_ref=eff_base,
+                as_json=as_json,
+                timeout=ur_timeout,
+            )
+        else:
+            target_dir = os.path.abspath(
+                os.path.expanduser(getattr(args, "dizin", "") or os.getcwd())
+            )
+            repo_root = worktree.find_git_root(target_dir)
+            if not repo_root:
+                print(mesajlar.tr("err_review_not_git"), file=sys.stderr)
+                sys.exit(1)
+            rc, out_t, err_t = _run_claude_ultrareview(
+                repo_root,
+                base_ref=base_ref,
+                as_json=as_json,
+                timeout=ur_timeout,
+            )
         if out_t:
             sys.stdout.write(out_t)
         if err_t:
             sys.stderr.write(err_t)
         sys.exit(rc)
+
+    src_base_sha = ""
     if src_task:
         src_dir = ortam.require_task_dir(src_task, state_root)
         if not os.path.exists(src_dir):
@@ -1760,12 +1862,17 @@ def cmd_incele(args: argparse.Namespace) -> None:
         if t_diff.get("error") == "not_git":
             print(mesajlar.tr("err_diff_not_git", etiket=src_task), file=sys.stderr)
             sys.exit(1)
+        has_src_wt = bool(
+            src_meta.get("worktree_path")
+            and os.path.isdir(str(src_meta.get("worktree_path")))
+        )
         repo_root = str(
             src_meta.get("worktree_path")
-            if src_meta.get("worktree_path")
-            and os.path.isdir(str(src_meta.get("worktree_path")))
+            if has_src_wt
             else (t_diff.get("repo_root") or src_meta.get("git_repo_root") or "")
         )
+        if has_src_wt:
+            src_base_sha = str(src_meta.get("git_base_sha") or "")
         raw_d = str(t_diff.get("diff") or "")
         cap = 18000
         diff_info = {
@@ -1793,11 +1900,23 @@ def cmd_incele(args: argparse.Namespace) -> None:
             )
             sys.exit(1)
     if not diff_info.get("has_changes"):
-        print(
-            mesajlar.tr(
-                "review_no_changes", ref=diff_info.get("base_ref") or "HEAD"
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "has_changes": False,
+                        "base_ref": diff_info.get("base_ref") or "HEAD",
+                    },
+                    indent=2,
+                    ensure_ascii=False,
+                )
             )
-        )
+        else:
+            print(
+                mesajlar.tr(
+                    "review_no_changes", ref=diff_info.get("base_ref") or "HEAD"
+                )
+            )
         sys.exit(0)
 
     etiket = str(getattr(args, "etiket", "") or "").strip()
@@ -1877,9 +1996,42 @@ def cmd_incele(args: argparse.Namespace) -> None:
         bekle=want_wait,
         _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
         _bekle_return=show_report or dual_engine,
+        _bekle_sessiz=as_json and (show_report or dual_engine),
     )
     code = cmd_baslat(ns)
     if show_report or dual_engine:
+        if dual_engine and as_json:
+            gemini_payload = _load_rapor_json_payload(state_root, etiket)
+            ur_rc, ur_out, ur_err = _run_claude_ultrareview(
+                repo_root,
+                base_ref=base_ref or src_base_sha,
+                as_json=True,
+                timeout=ur_timeout,
+            )
+            ur_parsed: Any = None
+            if ur_out.strip():
+                try:
+                    ur_parsed = json.loads(ur_out)
+                except ValueError:
+                    ur_parsed = ur_out.strip()
+            combined = {
+                "motor": motor,
+                "etiket": etiket,
+                "gemini": {
+                    "cikis_kodu": int(code or 0),
+                    **gemini_payload,
+                },
+                "ultrareview": {
+                    "cikis_kodu": ur_rc,
+                    "sonuc": ur_parsed,
+                    "hata": ur_err.strip() or None,
+                },
+            }
+            print(json.dumps(combined, indent=2, ensure_ascii=False))
+            sys.exit(int(code or ur_rc))
+        if as_json:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=True))
+            sys.exit(int(code or 0))
         if code == 0:
             if dual_engine:
                 print("=== Gemini Review ===")
@@ -1888,9 +2040,9 @@ def cmd_incele(args: argparse.Namespace) -> None:
             print("\n=== Claude Ultrareview ===")
             ur_rc, ur_out, ur_err = _run_claude_ultrareview(
                 repo_root,
-                base_ref=base_ref,
-                as_json=bool(getattr(args, "json", False)),
-                timeout=float(getattr(args, "zaman_asimi", None) or 180.0),
+                base_ref=base_ref or src_base_sha,
+                as_json=False,
+                timeout=ur_timeout,
             )
             if ur_out:
                 sys.stdout.write(ur_out)
@@ -2268,6 +2420,8 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                     wt_abs
                     and wt_abs == os.path.join(os.path.abspath(tdir), "worktree")
                 )
+                if meta.get("durum") == "devredildi" and wt_referenced_elsewhere:
+                    continue
                 if (
                     wt_here
                     and meta.get("worktree_repo_root")
@@ -2826,7 +2980,24 @@ def cmd_yonlendir(args: argparse.Namespace) -> None:
     """Çalışan bir Gemini görevine tur-içi yönlendirme mesajı (konu=yonlendir) gönderir."""
     state_root = ortam.get_state_root()
     etiket = args.etiket
-    ortam.require_task_dir(etiket, state_root)
+    task_dir = ortam.require_task_dir(etiket, state_root)
+    if not os.path.exists(task_dir):
+        print(mesajlar.tr("err_task_not_found", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    meta = ortam.load_meta(task_dir)
+    if not meta:
+        print(mesajlar.tr("err_meta_read", etiket=etiket), file=sys.stderr)
+        sys.exit(1)
+    if meta.get("durum") != "calisiyor" or not ortam.gorev_canli(meta):
+        print(
+            mesajlar.tr(
+                "err_task_not_running",
+                etiket=etiket,
+                durum=ortam.effective_task_status(meta),
+            ),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     db_path = baton_kopru.get_kopru_db_path(state_root)
     res = baton_kopru.mesaj_gonder(
         db_path,
@@ -2978,6 +3149,12 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     new_tag = _pick_handoff_tag(
         state_root, etiket, str(getattr(args, "yeni_etiket", "") or "")
     )
+    if new_tag == etiket:
+        print(
+            mesajlar.tr("err_handoff_same_tag", etiket=etiket),
+            file=sys.stderr,
+        )
+        sys.exit(1)
     ortam.require_task_dir(new_tag, state_root)
 
     src_rapor: dict[str, Any] = {}
@@ -3079,14 +3256,54 @@ def cmd_aktar(args: argparse.Namespace) -> None:
         }
         handoff_src_dir = src_dir
     elif src_meta.get("worktree_repo_root"):
+        repo_root_str = str(src_meta["worktree_repo_root"])
         yaz_list = list(src_meta.get("orijinal_yaz") or [])
-        raw_oku = list(src_meta.get("oku") or [])
+        raw_oku = [
+            str(p)
+            for p in (src_meta.get("oku") or [])
+            if isinstance(p, str) and p.strip()
+        ]
+        candidate_wt_roots: list[str] = []
         if src_wt:
-            oku_list = worktree.remap_paths_to_worktree(
-                raw_oku, src_wt, str(src_meta["worktree_repo_root"])
+            candidate_wt_roots.append(src_wt)
+        default_wt = os.path.join(os.path.abspath(src_dir), "worktree")
+        if default_wt not in candidate_wt_roots:
+            candidate_wt_roots.append(default_wt)
+        remapped_oku = raw_oku
+        for wt_root in candidate_wt_roots:
+            remapped_oku = worktree.remap_paths_to_worktree(
+                remapped_oku, wt_root, repo_root_str
             )
-        else:
-            oku_list = raw_oku
+        real_state = os.path.realpath(state_root)
+        cleaned_oku: list[str] = []
+        for p in remapped_oku:
+            abs_p = os.path.abspath(os.path.expanduser(p))
+            real_p = os.path.realpath(abs_p)
+            if not os.path.exists(abs_p):
+                try:
+                    in_state = (
+                        os.path.commonpath([real_state, real_p]) == real_state
+                    )
+                except ValueError:
+                    in_state = False
+                if in_state:
+                    rel_parts = os.path.relpath(real_p, real_state).split(os.sep)
+                    if len(rel_parts) >= 2 and rel_parts[1] == "worktree":
+                        sub_parts = rel_parts[2:]
+                        remapped_cand = (
+                            os.path.join(repo_root_str, *sub_parts)
+                            if sub_parts
+                            else repo_root_str
+                        )
+                        if os.path.exists(remapped_cand):
+                            abs_p = os.path.abspath(remapped_cand)
+                        else:
+                            continue
+                    else:
+                        continue
+            if abs_p not in cleaned_oku:
+                cleaned_oku.append(abs_p)
+        oku_list = cleaned_oku
     else:
         yaz_list = list(src_meta.get("yaz") or [])
         oku_list = list(src_meta.get("oku") or [])

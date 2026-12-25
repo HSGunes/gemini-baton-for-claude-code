@@ -9,9 +9,8 @@ from typing import Any
 from baton import izinler, mesajlar
 
 _ASSERT_RE = re.compile(
-    r"\b(?:assert\b|assertEqual\s*\(|assertNotEqual\s*\(|assertIn\s*\(|"
-    r"assertIsNone\s*\(|assertRaises\s*\(|assertTrue\s*\(|assertFalse\s*\(|"
-    r"pytest\.raises\s*\(|expect\s*\()"
+    r"\b(?:assert\b|assert[A-Z][A-Za-z0-9_]*\s*\(|"
+    r"assert_[a-z0-9_]+\s*\(|pytest\.raises\s*\(|expect\s*\()"
 )
 _SKIP_RE = re.compile(
     r"(?:pytest\.mark\.(?:skip|xfail)|unittest\.skip|"
@@ -19,10 +18,19 @@ _SKIP_RE = re.compile(
 )
 _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AWS key", re.compile(r"(?:^|[^A-Za-z0-9_])(AKIA[0-9A-Z]{16})")),
-    ("GitHub token", re.compile(r"(?:^|[^A-Za-z0-9_])(gh[pos]_[A-Za-z0-9]{30,})")),
+    ("GitHub token", re.compile(r"(?:^|[^A-Za-z0-9_])(gh[pousr]_[A-Za-z0-9]{20,})")),
     ("GitHub PAT", re.compile(r"(?:^|[^A-Za-z0-9_])(github_pat_[A-Za-z0-9_]{30,})")),
     ("Google API key", re.compile(r"(?:^|[^A-Za-z0-9_])(AIza[0-9A-Za-z_-]{35})")),
-    ("API key", re.compile(r"(?:^|[^A-Za-z0-9_-])(sk-[A-Za-z0-9_-]{20,})")),
+    (
+        "API key",
+        re.compile(
+            r"(?:^|[^A-Za-z0-9_-])("
+            r"sk-(?:ant|proj|live|test)-[A-Za-z0-9_-]{16,}"
+            r"|sk-(?=[A-Za-z0-9_-]*[A-Z0-9])[A-Za-z0-9_-]{20,}"
+            r")"
+        ),
+    ),
+    ("API key", re.compile(r"(?:^|[^A-Za-z0-9_])(sk_live_[A-Za-z0-9]{16,})")),
     (
         "Private key",
         re.compile(r"(-----BEGIN (?:RSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----)"),
@@ -34,13 +42,13 @@ _PLACEHOLDER_WORDS = ("example", "dummy", "placeholder", "fake_", "your_")
 def _is_test_file(rel_path: str) -> bool:
     norm = rel_path.replace("\\", "/")
     base = os.path.basename(norm)
-    parts = norm.split("/")
+    dirs = set(norm.split("/")[:-1])
     return (
         base.startswith("test_")
-        or base.endswith("_test.py")
+        or base.endswith(("_test.py", "_test.go", "_test.rs"))
         or ".test." in base
         or ".spec." in base
-        or "tests" in parts[:-1]
+        or bool(dirs & {"tests", "test", "__tests__"})
     )
 
 

@@ -135,6 +135,9 @@ _LISTING_SKIP_DIRS = frozenset(
 )
 
 
+_EXTRA_SCAN_CAP = 200
+
+
 def build_workspace_listing(
     dirs: list[str], *, max_files: int = 80, max_depth: int = 3
 ) -> str:
@@ -142,12 +145,8 @@ def build_workspace_listing(
     cap = max(1, int(max_files))
     depth_cap = max(1, int(max_depth))
     seen_roots: set[str] = set()
-    sections: list[str] = []
-    remaining = cap
-
+    valid_roots: list[str] = []
     for raw in dirs:
-        if remaining <= 0:
-            break
         if not isinstance(raw, str) or not raw.strip():
             continue
         abs_root = os.path.abspath(os.path.expanduser(raw.strip()))
@@ -155,48 +154,81 @@ def build_workspace_listing(
         if real_root in seen_roots or not os.path.isdir(abs_root):
             continue
         seen_roots.add(real_root)
+        valid_roots.append(abs_root)
+
+    if not valid_roots:
+        return ""
+
+    is_en = mesajlar.get_lang() == "en"
+    sections: list[str] = []
+    remaining = cap
+
+    for idx, abs_root in enumerate(valid_roots):
+        if remaining <= 0:
+            break
+        dirs_left = len(valid_roots) - idx
+        dir_budget = min(remaining, max(1, remaining // dirs_left))
 
         found: list[str] = []
         extra_count = 0
+        extra_capped = False
+        pruned_dirs = 0
         for cur_root, dirnames, filenames in os.walk(abs_root, followlinks=False):
             rel_dir = os.path.relpath(cur_root, abs_root)
             depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
-            dirnames[:] = sorted(
+            visible_dirs = sorted(
                 d
                 for d in dirnames
                 if d not in _LISTING_SKIP_DIRS and not d.startswith(".")
             )
             if depth >= depth_cap:
+                pruned_dirs += len(visible_dirs)
                 dirnames[:] = []
+            else:
+                dirnames[:] = visible_dirs
             for fn in sorted(filenames):
                 if fn.startswith("."):
                     continue
                 rel_p = fn if rel_dir == "." else os.path.join(rel_dir, fn)
                 rel_p = rel_p.replace(os.sep, "/")
-                if len(found) < remaining:
+                if len(found) < dir_budget:
                     found.append(rel_p)
                 else:
                     extra_count += 1
+                    if extra_count >= _EXTRA_SCAN_CAP:
+                        extra_capped = True
+                        dirnames[:] = []
+                        break
+            if extra_capped:
+                break
 
-        if not found:
+        if not found and pruned_dirs == 0:
             continue
         remaining -= len(found)
         total_cnt = len(found) + extra_count
+        plus = "+" if extra_capped else ""
         lbl = (
-            f"{total_cnt} files"
-            if mesajlar.get_lang() == "en"
-            else f"{total_cnt} dosya"
+            f"{total_cnt}{plus} files"
+            if is_en
+            else f"{total_cnt}{plus} dosya"
         )
         block_lines = [f"- `{abs_root}` ({lbl}):"]
         for rel_p in found:
             block_lines.append(f"  - `{rel_p}`")
         if extra_count > 0:
             more_lbl = (
-                f"... (+{extra_count} more)"
-                if mesajlar.get_lang() == "en"
-                else f"... (+{extra_count} dosya daha)"
+                f"... (+{extra_count}{plus} more)"
+                if is_en
+                else f"... (+{extra_count}{plus} dosya daha)"
             )
             block_lines.append(f"  - {more_lbl}")
+        if pruned_dirs > 0:
+            prune_lbl = (
+                f"... ({pruned_dirs} deeper subdirs omitted; max_depth={depth_cap})"
+                if is_en
+                else f"... ({pruned_dirs} daha derin alt dizin atlandı; max_depth={depth_cap})"
+            )
+            block_lines.append(f"  - {prune_lbl}")
         sections.append("\n".join(block_lines))
 
     return "\n".join(sections)
@@ -207,6 +239,7 @@ def build_gemini_md(
     komut_list: list[str],
     gorev_metni: str,
     *,
+    oku_list: list[str] | None = None,
     kopru: bool = False,
     worktree_path: str | None = None,
     worktree_branch: str | None = None,
@@ -225,6 +258,8 @@ def build_gemini_md(
     extra_line = "".join(f"- {ln}\n" for ln in rule_lines)
     peer_clean = (peer_context or "").strip()
     listing_clean = (workspace_listing or "").strip()
+    clean_oku = [p.strip() for p in (oku_list or []) if isinstance(p, str) and p.strip()]
+    has_dirs = bool(yaz_list or clean_oku)
 
     if mesajlar.get_lang() == "en":
         if yaz_list:
@@ -234,6 +269,12 @@ def build_gemini_md(
             )
         else:
             yaz_line = "- Write permission: none (read-only; do not create or edit files)."
+
+        oku_line = (
+            f"- Read scope: {', '.join(clean_oku)}.\n"
+            if clean_oku and not listing_clean
+            else ""
+        )
 
         if komut_list:
             komut_line = f"- Allowed commands (prefix): {', '.join(komut_list)}."
@@ -250,12 +291,18 @@ def build_gemini_md(
             else ""
         )
 
-        kopru_line = (
-            "- Peer bridge (MCP: baton_bridge): Use only when genuinely needed (skip routine "
-            "board/status checks); call claude_sor on critical ambiguity or dizin_listele for deeper dirs.\n"
-            if kopru
-            else ""
-        )
+        if kopru and has_dirs:
+            kopru_line = (
+                "- Peer bridge (MCP: baton_bridge): Use only when genuinely needed (skip routine "
+                "board/status checks); call claude_sor on critical ambiguity or dizin_listele for deeper dirs.\n"
+            )
+        elif kopru:
+            kopru_line = (
+                "- Peer bridge (MCP: baton_bridge): Use only when genuinely needed (skip routine "
+                "board/status checks); call claude_sor on critical ambiguity.\n"
+            )
+        else:
+            kopru_line = ""
 
         json_line = (
             ""
@@ -271,6 +318,7 @@ def build_gemini_md(
         return (
             "# Frame\n"
             f"{yaz_line}\n"
+            f"{oku_line}"
             f"{komut_line}\n"
             f"{worktree_line}"
             "- Do not delete unrequested files; do not relax tests; "
@@ -293,6 +341,12 @@ def build_gemini_md(
     else:
         yaz_line = "- Yazma izni yok (salt okunur): dosya oluşturma veya değiştirme."
 
+    oku_line = (
+        f"- Okuma kapsamı: {', '.join(clean_oku)}.\n"
+        if clean_oku and not listing_clean
+        else ""
+    )
+
     if komut_list:
         komut_line = f"- İzinli komutlar (önek): {', '.join(komut_list)}."
     else:
@@ -307,12 +361,18 @@ def build_gemini_md(
         else ""
     )
 
-    kopru_line = (
-        "- Ortak köprü (MCP: baton_bridge): Yalnız gerektiğinde kullan (rutin pano/durum "
-        "sorgusu yapma); kritik belirsizlikte claude_sor, derin klasör gerekirse dizin_listele çağır.\n"
-        if kopru
-        else ""
-    )
+    if kopru and has_dirs:
+        kopru_line = (
+            "- Ortak köprü (MCP: baton_bridge): Yalnız gerektiğinde kullan (rutin pano/durum "
+            "sorgusu yapma); kritik belirsizlikte claude_sor, derin klasör gerekirse dizin_listele çağır.\n"
+        )
+    elif kopru:
+        kopru_line = (
+            "- Ortak köprü (MCP: baton_bridge): Yalnız gerektiğinde kullan (rutin pano/durum "
+            "sorgusu yapma); kritik belirsizlikte claude_sor çağır.\n"
+        )
+    else:
+        kopru_line = ""
 
     json_line = (
         ""
@@ -328,6 +388,7 @@ def build_gemini_md(
     return (
         "# Çerçeve\n"
         f"{yaz_line}\n"
+        f"{oku_line}"
         f"{komut_line}\n"
         f"{worktree_line}"
         "- İstenmeyen dosya silme; mevcut testleri gevşetme; "
@@ -503,7 +564,7 @@ def get_last_error_from_log(hata_path: str) -> str | None:
     if not os.path.isfile(hata_path):
         return None
     try:
-        with open(hata_path, "r", encoding="utf-8") as f:
+        with open(hata_path, "r", encoding="utf-8", errors="replace") as f:
             lines = [
                 line.strip()
                 for line in f

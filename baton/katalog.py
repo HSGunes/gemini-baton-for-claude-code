@@ -385,6 +385,14 @@ def load_catalog(refresh: bool = False) -> dict[str, Any]:
     return result
 
 
+def _model_version_tuple(model_id: str) -> tuple[int, ...]:
+    """Model kimliğinden sayısal sürüm demetini çıkarır (yoksa boş demet)."""
+    match = GEMINI_MODEL_RE.fullmatch(model_id)
+    if not match:
+        return ()
+    return _parse_version_tuple(match.group(1))
+
+
 def resolve_alias(
     name: str,
     models: list[dict[str, str]] | None = None,
@@ -395,8 +403,6 @@ def resolve_alias(
     cleaned = name.strip()
     if not cleaned:
         return DEFAULT_MODEL
-    if cleaned in LEGACY_ALIASES and not prefer_existing_for_legacy:
-        return LEGACY_ALIASES[cleaned]
     if models is None:
         models = load_catalog()["models"]
     orch_aliases = build_orchestrator_aliases(models)
@@ -405,13 +411,20 @@ def resolve_alias(
     dynamic = build_aliases(models)
     if cleaned in LEGACY_ALIASES:
         legacy_target = LEGACY_ALIASES[cleaned]
-        catalog_ids = {
-            m["id"] for m in models if isinstance(m, dict) and "id" in m
-        }
-        if legacy_target in catalog_ids:
-            return legacy_target
         if cleaned in dynamic:
-            return dynamic[cleaned]
+            dyn_target = dynamic[cleaned]
+            if _model_version_tuple(dyn_target) > _model_version_tuple(
+                legacy_target
+            ):
+                return dyn_target
+        if prefer_existing_for_legacy:
+            catalog_ids = {
+                m["id"] for m in models if isinstance(m, dict) and "id" in m
+            }
+            if legacy_target in catalog_ids:
+                return legacy_target
+            if cleaned in dynamic:
+                return dynamic[cleaned]
         return legacy_target
     if cleaned in dynamic:
         return dynamic[cleaned]

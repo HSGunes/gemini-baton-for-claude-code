@@ -11,10 +11,82 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Callable
 
 from baton import katalog, mesajlar, ortam, rapor, worktree
 import baton_kopru
+
+_ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+def _safe_nonneg_int(val: Any) -> int | None:
+    """Convert val to a non-negative int, rejecting booleans and malformed values."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        iv = int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return iv if iv >= 0 else None
+
+
+def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a child started with start_new_session=True and its entire process group."""
+    try:
+        pgid = os.getpgid(proc.pid)
+    except OSError:
+        pgid = proc.pid
+    if pgid <= 0 or pgid == os.getpgrp():
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        return
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    deadline = time.time() + 0.5
+    while time.time() < deadline:
+        proc.poll()
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return
+        except OSError:
+            return
+        time.sleep(0.03)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def _mark_steer_message_read(
+    db_path: str, msg_id: int, okuyucu: str
+) -> None:
+    """Mark a delivered steering message read using baton_kopru (with SQLite fallback)."""
+    mark_fn = getattr(baton_kopru, "mesajlari_okundu_isaretle", None)
+    if callable(mark_fn):
+        mark_fn(db_path, [msg_id], okuyucu=okuyucu)
+        return
+    with baton_kopru._db_conn(db_path, write=True) as conn:
+        if okuyucu:
+            conn.execute(
+                "INSERT OR IGNORE INTO mesaj_okuma (mesaj_id, okuyucu) VALUES (?, ?)",
+                (msg_id, okuyucu),
+            )
+            conn.execute(
+                "UPDATE mesajlar SET okundu = 1 WHERE id = ? AND alici = ?",
+                (msg_id, okuyucu),
+            )
+        else:
+            conn.execute(
+                "UPDATE mesajlar SET okundu = 1 WHERE id = ?",
+                (msg_id,),
+            )
 
 
 def run_dogrulama_komut(
@@ -24,18 +96,53 @@ def run_dogrulama_komut(
 ) -> tuple[int, str]:
     """Doğrulama komutunu çalıştırır ve (çıkış_kodu, birleşik_çıktı) döner."""
     try:
-        proc = subprocess.run(
+        if subprocess.run is not _ORIG_SUBPROCESS_RUN:
+            proc = subprocess.run(
+                komut,
+                shell=True,
+                cwd=cwd,
+                timeout=zaman_asimi,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                start_new_session=True,
+            )
+            return proc.returncode, proc.stdout or ""
+
+        popen_proc = subprocess.Popen(
             komut,
             shell=True,
             cwd=cwd,
-            timeout=zaman_asimi,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
             encoding="utf-8",
             errors="replace",
+            start_new_session=True,
         )
-        return proc.returncode, proc.stdout or ""
+        try:
+            out_str, _ = popen_proc.communicate(timeout=zaman_asimi)
+            return int(popen_proc.returncode or 0), out_str or ""
+        except subprocess.TimeoutExpired as e:
+            _kill_process_group(popen_proc)
+            try:
+                tail_out, tail_err = popen_proc.communicate(timeout=2.0)
+            except Exception:
+                tail_out, tail_err = "", ""
+                try:
+                    popen_proc.kill()
+                    popen_proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+            out = rapor._decode_output(tail_out) or rapor._decode_output(e.stdout)
+            err = rapor._decode_output(tail_err) or rapor._decode_output(e.stderr)
+            if err:
+                out = f"{out.rstrip(chr(10))}\n{err}" if out else err
+            note = mesajlar.tr("verify_timeout", timeout=zaman_asimi)
+            out = f"{out.rstrip(chr(10))}\n{note}" if out else note
+            return 124, out
     except subprocess.TimeoutExpired as e:
         out = rapor._decode_output(e.stdout)
         err = rapor._decode_output(e.stderr)
@@ -113,15 +220,29 @@ def _wait_for_dependencies(
             if dep_status == "bitti":
                 continue
             if dep_status in ("hata", "iptal", "kayip"):
-                meta["durum"] = "hata"
-                meta["hata"] = mesajlar.tr(
+                dep_err = mesajlar.tr(
                     "err_dep_failed", dep=dep, durum=dep_status
                 )
-                meta["sonra_bekleniyor"] = False
-                meta["son_adim"] = None
-                ortam.save_meta(task_dir, meta)
+
+                def _mark_dep_failed(
+                    m: dict[str, Any], _err: str = dep_err
+                ) -> None:
+                    m["durum"] = "hata"
+                    m["hata"] = _err
+                    m["sonra_bekleniyor"] = False
+                    m["son_adim"] = None
+
+                updated = ortam.update_meta(
+                    task_dir, _mark_dep_failed, preserve_cancelled=True
+                )
+                if updated is None:
+                    _mark_dep_failed(meta)
+                    ortam.save_meta(task_dir, meta)
+                else:
+                    meta.clear()
+                    meta.update(updated)
                 default_rapor = {
-                    "ozet": meta["hata"],
+                    "ozet": dep_err,
                     "degisen_dosyalar": [],
                     "calistirilan_testler": [],
                     "acik_konular": [],
@@ -140,10 +261,24 @@ def _wait_for_dependencies(
         time.sleep(0.05 if elapsed_w < 1.0 else 0.2)
 
     _append_prereq_context(task_dir, state_root, deps)
-    meta["sonra_bekleniyor"] = False
-    meta["son_adim"] = None
-    meta["baslangic_zamani"] = datetime.now().isoformat()
-    ortam.save_meta(task_dir, meta)
+    done_iso = datetime.now().isoformat()
+
+    def _mark_deps_ready(m: dict[str, Any]) -> None:
+        m["sonra_bekleniyor"] = False
+        m["son_adim"] = None
+        m["baslangic_zamani"] = done_iso
+
+    updated_ready = ortam.update_meta(
+        task_dir, _mark_deps_ready, preserve_cancelled=True
+    )
+    if updated_ready is not None:
+        meta.clear()
+        meta.update(updated_ready)
+        if updated_ready.get("durum") == "iptal":
+            return False
+    else:
+        _mark_deps_ready(meta)
+        ortam.save_meta(task_dir, meta)
     return True
 
 
@@ -165,11 +300,41 @@ def run_bekci(etiket: str) -> None:
     hata_path = os.path.join(task_dir, "hata.log")
     yanit_path = os.path.join(task_dir, "yanit.md")
     rapor_path = os.path.join(task_dir, "rapor.json")
+    kopru_db = baton_kopru.get_kopru_db_path(state_root)
+    meta_lock = threading.Lock()
+
+    def _sync_meta(
+        patch_fn: Callable[[dict[str, Any]], None],
+    ) -> dict[str, Any]:
+        nonlocal meta
+        with meta_lock:
+            updated = ortam.update_meta(
+                task_dir, patch_fn, preserve_cancelled=True
+            )
+            if updated is not None:
+                meta = updated
+            else:
+                patch_fn(meta)
+                ortam.save_meta(task_dir, meta)
+            return meta
 
     start_time = time.time()
-    meta["baslangic_zamani"] = datetime.now().isoformat()
-    meta["bekci_pid"] = os.getpid()
-    ortam.save_meta(task_dir, meta)
+    bekci_pid_val = os.getpid()
+    bekci_st_val = ortam._read_proc_starttime(bekci_pid_val)
+    init_iso = datetime.now().isoformat()
+
+    def _init_bekci_meta(m: dict[str, Any]) -> None:
+        m["baslangic_zamani"] = init_iso
+        m["bekci_pid"] = bekci_pid_val
+        if bekci_st_val is not None:
+            m["bekci_starttime"] = bekci_st_val
+        else:
+            m.pop("bekci_starttime", None)
+        m["pid_starttime"] = None
+
+    _sync_meta(_init_bekci_meta)
+    if meta.get("durum") == "iptal":
+        sys.exit(0)
 
     tur = meta.get("tur", 1)
     deps = meta.get("sonra")
@@ -266,15 +431,26 @@ def run_bekci(etiket: str) -> None:
     child_env["BATON_DEPTH"] = str(baton_kopru.get_depth() + 1)
 
     agy_proc: subprocess.Popen[str] | None = None
+    agy_pgid: list[int | None] = [None]
     sigterm_received = [False]
     prev_sigterm = None
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         sigterm_received[0] = True
+        pg = agy_pgid[0]
+        if pg is not None and pg > 0 and pg != os.getpgrp():
+            try:
+                os.killpg(pg, signal.SIGTERM)
+                return
+            except Exception:
+                pass
         if agy_proc is not None and agy_proc.poll() is None:
             try:
                 pgid = os.getpgid(agy_proc.pid)
-                os.killpg(pgid, signal.SIGTERM)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGTERM)
+                else:
+                    agy_proc.terminate()
             except Exception:
                 try:
                     agy_proc.terminate()
@@ -285,6 +461,29 @@ def run_bekci(etiket: str) -> None:
         prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
     except Exception:
         prev_sigterm = None
+
+    pre_meta = ortam.load_meta(task_dir)
+    if sigterm_received[0] or (pre_meta and pre_meta.get("durum") == "iptal"):
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+
+        def _mark_pre_cancel(m: dict[str, Any]) -> None:
+            m["durum"] = "iptal"
+            m["sure_s"] = round(time.time() - start_time, 2)
+            prev_total = sum(
+                float(t.get("sure_s", 0.0)) for t in m.get("turler", [])
+            )
+            m["toplam_sure_s"] = round(prev_total + m["sure_s"], 2)
+
+        _sync_meta(_mark_pre_cancel)
+        try:
+            baton_kopru.sorulari_iptal_et(kopru_db, etiket)
+        except Exception:
+            pass
+        sys.exit(0)
 
     try:
         agy_proc = subprocess.Popen(
@@ -306,14 +505,19 @@ def run_bekci(etiket: str) -> None:
                 pass
         with open(hata_path, "a", encoding="utf-8") as hf:
             hf.write(f"ERROR: agy başlatılamadı: {e}\n")
-        meta["durum"] = "hata"
-        meta["hata"] = f"agy başlatılamadı: {e}"
-        meta["sure_s"] = round(time.time() - start_time, 2)
-        prev_total = sum(
-            float(t.get("sure_s", 0.0)) for t in meta.get("turler", [])
-        )
-        meta["toplam_sure_s"] = round(prev_total + meta["sure_s"], 2)
-        ortam.save_meta(task_dir, meta)
+        spawn_err = f"agy başlatılamadı: {e}"
+        spawn_elapsed = round(time.time() - start_time, 2)
+
+        def _mark_spawn_err(m: dict[str, Any]) -> None:
+            m["durum"] = "hata"
+            m["hata"] = spawn_err
+            m["sure_s"] = spawn_elapsed
+            prev_total = sum(
+                float(t.get("sure_s", 0.0)) for t in m.get("turler", [])
+            )
+            m["toplam_sure_s"] = round(prev_total + spawn_elapsed, 2)
+
+        _sync_meta(_mark_spawn_err)
 
         default_rapor = {
             "ozet": "",
@@ -322,97 +526,47 @@ def run_bekci(etiket: str) -> None:
             "acik_konular": [],
             "basarili": False,
         }
-        with open(rapor_path, "w", encoding="utf-8") as rf:
-            json.dump(default_rapor, rf, indent=2, ensure_ascii=False)
+        ortam._atomic_write_json(task_dir, "rapor.json", default_rapor)
         with open(yanit_path, "w", encoding="utf-8") as yf:
             yf.write("")
+        try:
+            baton_kopru.sorulari_iptal_et(kopru_db, etiket)
+        except Exception:
+            pass
         sys.exit(1)
 
-    meta_lock = threading.Lock()
-    with meta_lock:
-        meta["pid"] = agy_proc.pid
-        ortam.save_meta(task_dir, meta)
+    try:
+        agy_pgid[0] = os.getpgid(agy_proc.pid)
+    except OSError:
+        agy_pgid[0] = agy_proc.pid
+    agy_starttime = ortam._read_proc_starttime(agy_proc.pid)
 
-    hata_file = open(hata_path, "a", encoding="utf-8")
-    olaylar_file = open(olaylar_path, "a", encoding="utf-8")
+    def _record_agy_pid(m: dict[str, Any]) -> None:
+        assert agy_proc is not None
+        m["pid"] = agy_proc.pid
+        if agy_starttime is not None:
+            m["pid_starttime"] = agy_starttime
+        else:
+            m.pop("pid_starttime", None)
+
+    _sync_meta(_record_agy_pid)
+
+    hata_file: Any = None
+    olaylar_file: Any = None
+    stderr_thread: threading.Thread | None = None
+    watchdog_thread: threading.Thread | None = None
+    steer_thread: threading.Thread | None = None
 
     last_activity = [time.time()]
     bg_idle_wait = [False]
     idle_timed_out = [False]
     stop_watchdog = threading.Event()
-    kopru_db = baton_kopru.get_kopru_db_path(state_root)
-
-    def read_stderr() -> None:
-        assert agy_proc is not None
-        assert agy_proc.stderr is not None
-        for err_line in iter(agy_proc.stderr.readline, ""):
-            last_activity[0] = time.time()
-            hata_file.write(err_line)
-            hata_file.flush()
-            if rapor._is_benign_stderr_status(err_line):
-                bg_idle_wait[0] = True
-                with meta_lock:
-                    meta["son_adim"] = mesajlar.tr("step_waiting_bg")
-                    ortam.save_meta(task_dir, meta)
-
-    stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-    stderr_thread.start()
-
-    raw_idle = meta.get("hareketsiz_sure")
-    idle_limit = (
-        float(raw_idle)
-        if isinstance(raw_idle, (int, float))
-        and not isinstance(raw_idle, bool)
-        and float(raw_idle) > 0
-        else 0.0
-    )
-
-    def idle_watchdog() -> None:
-        assert agy_proc is not None
-        poll_s = min(0.2, max(0.05, idle_limit / 4.0))
-        while not stop_watchdog.wait(poll_s):
-            if agy_proc.poll() is not None:
-                break
-            if bg_idle_wait[0]:
-                last_activity[0] = time.time()
-                continue
-            if os.path.isfile(kopru_db) and baton_kopru.bekleyen_sorulari_getir(
-                kopru_db, etiket=etiket
-            ):
-                last_activity[0] = time.time()
-                continue
-            if (time.time() - last_activity[0]) >= idle_limit:
-                idle_timed_out[0] = True
-                try:
-                    pgid = os.getpgid(agy_proc.pid)
-                    os.killpg(pgid, signal.SIGTERM)
-                except Exception:
-                    try:
-                        agy_proc.terminate()
-                    except Exception:
-                        pass
-                kill_deadline = time.time() + 1.5
-                while time.time() < kill_deadline and agy_proc.poll() is None:
-                    time.sleep(0.05)
-                if agy_proc.poll() is None:
-                    try:
-                        pgid = os.getpgid(agy_proc.pid)
-                        os.killpg(pgid, signal.SIGKILL)
-                    except Exception:
-                        try:
-                            agy_proc.kill()
-                        except Exception:
-                            pass
-                break
-
-    watchdog_thread: threading.Thread | None = None
-    if idle_limit > 0:
-        watchdog_thread = threading.Thread(target=idle_watchdog, daemon=True)
-        watchdog_thread.start()
-
     stdin_lock = threading.Lock()
     steer_stop = threading.Event()
-    steer_thread: threading.Thread | None = None
+    token_exceeded = [False]
+    token_used_at_stop = [0]
+    terminal_persisted = False
+    unexpected_err: Exception | None = None
 
     def _close_stream_stdin() -> None:
         if not use_stream_input or agy_proc is None or agy_proc.stdin is None:
@@ -424,248 +578,375 @@ def run_bekci(etiket: str) -> None:
             except OSError:
                 pass
 
-    if use_stream_input and agy_proc.stdin is not None:
-        init_ndjson = (
-            json.dumps(
-                {
-                    "type": "user",
-                    "message": {"role": "user", "content": pointer_prompt},
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
+    def _pgid_alive(pgid: int) -> bool:
         try:
-            with stdin_lock:
-                agy_proc.stdin.write(init_ndjson)
-                agy_proc.stdin.flush()
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return False
         except OSError:
-            pass
-
-        def _steer_loop() -> None:
-            assert agy_proc is not None
-            target_recipient = f"gemini:{etiket}"
-            while not steer_stop.wait(0.25):
-                if agy_proc.poll() is not None:
-                    break
-                if not os.path.isfile(kopru_db):
-                    continue
-                try:
-                    msgs = baton_kopru.mesajlari_oku(
-                        kopru_db,
-                        alici=target_recipient,
-                        sadece_okunmamis=True,
-                        limit=10,
-                        okundu_isaretle=True,
-                        okuyucu=target_recipient,
-                    )
-                except Exception:
-                    continue
-                for m in msgs:
-                    if str(m.get("konu") or "").strip().lower() not in (
-                        "yonlendir",
-                        "steer",
-                    ):
-                        continue
-                    line_out = (
-                        json.dumps(
-                            {
-                                "type": "user",
-                                "message": {
-                                    "role": "user",
-                                    "content": str(m.get("icerik") or ""),
-                                },
-                            },
-                            ensure_ascii=False,
-                        )
-                        + "\n"
-                    )
-                    with stdin_lock:
-                        if agy_proc.stdin is None or agy_proc.stdin.closed:
-                            return
-                        try:
-                            agy_proc.stdin.write(line_out)
-                            agy_proc.stdin.flush()
-                        except OSError:
-                            return
-
-        steer_thread = threading.Thread(target=_steer_loop, daemon=True)
-        steer_thread.start()
-
-    final_response = ""
-    structured_output: dict[str, Any] | None = None
-    result_status = None
-    result_duration = None
-    result_error = ""
-    raw_token_limit = meta.get("maks_token")
-    token_limit = (
-        int(raw_token_limit)
-        if isinstance(raw_token_limit, (int, float))
-        and not isinstance(raw_token_limit, bool)
-        and int(raw_token_limit) > 0
-        else 0
-    )
-    token_exceeded = [False]
-    token_used_at_stop = [0]
+            return False
 
     def _terminate_agy_group() -> None:
-        assert agy_proc is not None
-        if agy_proc.poll() is not None:
+        _close_stream_stdin()
+        if agy_proc is None:
             return
-        try:
-            pgid = os.getpgid(agy_proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
-        except Exception:
+        pg = agy_pgid[0]
+        if pg is None:
+            try:
+                pg = os.getpgid(agy_proc.pid)
+            except OSError:
+                pg = agy_proc.pid
+        own_pgrp = os.getpgrp()
+        can_pg = pg is not None and pg > 0 and pg != own_pgrp
+
+        # Always signal agy_pgid even if agy_proc already exited so grandchildren
+        # holding stdout/stderr open are also cleaned up.
+        if can_pg:
+            assert pg is not None
+            try:
+                os.killpg(pg, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            except Exception:
+                if agy_proc.poll() is None:
+                    try:
+                        agy_proc.terminate()
+                    except Exception:
+                        pass
+        elif agy_proc.poll() is None:
             try:
                 agy_proc.terminate()
             except Exception:
                 pass
+
         kill_deadline = time.time() + 1.5
-        while time.time() < kill_deadline and agy_proc.poll() is None:
+        while time.time() < kill_deadline:
+            proc_done = agy_proc.poll() is not None
+            grp_done = (not can_pg) or (pg is not None and not _pgid_alive(pg))
+            if proc_done and grp_done:
+                break
             time.sleep(0.05)
-        if agy_proc.poll() is None:
-            try:
-                pgid = os.getpgid(agy_proc.pid)
-                os.killpg(pgid, signal.SIGKILL)
-            except Exception:
+
+        proc_alive = agy_proc.poll() is None
+        grp_alive = can_pg and pg is not None and _pgid_alive(pg)
+        if proc_alive or grp_alive:
+            if can_pg:
+                assert pg is not None
+                try:
+                    os.killpg(pg, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                except Exception:
+                    if agy_proc.poll() is None:
+                        try:
+                            agy_proc.kill()
+                        except Exception:
+                            pass
+            elif agy_proc.poll() is None:
                 try:
                     agy_proc.kill()
                 except Exception:
                     pass
 
-    def _check_token_budget() -> bool:
-        if token_limit <= 0 or token_exceeded[0]:
-            return False
-        tt = meta.get("token_toplami") or {}
-        tot_field = int(tt.get("total_tokens", 0) or 0)
-        io_sum = int(tt.get("input_tokens", 0) or 0) + int(
-            tt.get("output_tokens", 0) or 0
-        )
-        cur_total = max(tot_field, io_sum)
-        if cur_total > token_limit:
-            token_exceeded[0] = True
-            token_used_at_stop[0] = cur_total
-            return True
-        return False
+    try:
+        hata_file = open(hata_path, "a", encoding="utf-8")
+        olaylar_file = open(olaylar_path, "a", encoding="utf-8")
 
-    token_keys = (
-        "input_tokens",
-        "output_tokens",
-        "thinking_tokens",
-        "cache_read_tokens",
-        "total_tokens",
-    )
-    prev_round_tokens: dict[str, int] = {
-        k: (
-            int((meta.get("token_toplami") or {}).get(k, 0) or 0)
-            if int(meta.get("tur", 1)) > 1
+        def read_stderr() -> None:
+            assert agy_proc is not None
+            assert agy_proc.stderr is not None
+            for err_line in iter(agy_proc.stderr.readline, ""):
+                last_activity[0] = time.time()
+                if hata_file is not None and not hata_file.closed:
+                    try:
+                        hata_file.write(err_line)
+                        hata_file.flush()
+                    except OSError:
+                        pass
+                if rapor._is_benign_stderr_status(err_line):
+                    bg_idle_wait[0] = True
+                    step_txt = mesajlar.tr("step_waiting_bg")
+                    _sync_meta(lambda m, st=step_txt: m.__setitem__("son_adim", st))
+
+        stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+        stderr_thread.start()
+
+        raw_idle = meta.get("hareketsiz_sure")
+        idle_limit = (
+            float(raw_idle)
+            if isinstance(raw_idle, (int, float))
+            and not isinstance(raw_idle, bool)
+            and float(raw_idle) > 0
+            else 0.0
+        )
+
+        def idle_watchdog() -> None:
+            assert agy_proc is not None
+            poll_s = min(0.2, max(0.05, idle_limit / 4.0))
+            while not stop_watchdog.wait(poll_s):
+                if agy_proc.poll() is not None:
+                    break
+                if bg_idle_wait[0]:
+                    last_activity[0] = time.time()
+                    continue
+                if os.path.isfile(kopru_db) and baton_kopru.bekleyen_sorulari_getir(
+                    kopru_db, etiket=etiket
+                ):
+                    last_activity[0] = time.time()
+                    continue
+                if (time.time() - last_activity[0]) >= idle_limit:
+                    idle_timed_out[0] = True
+                    _terminate_agy_group()
+                    break
+
+        if idle_limit > 0:
+            watchdog_thread = threading.Thread(target=idle_watchdog, daemon=True)
+            watchdog_thread.start()
+
+        if use_stream_input and agy_proc.stdin is not None:
+            init_ndjson = (
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {"role": "user", "content": pointer_prompt},
+                    },
+                    ensure_ascii=False,
+                )
+                + "\n"
+            )
+            try:
+                with stdin_lock:
+                    agy_proc.stdin.write(init_ndjson)
+                    agy_proc.stdin.flush()
+            except OSError:
+                pass
+
+            def _steer_loop() -> None:
+                assert agy_proc is not None
+                target_recipient = f"gemini:{etiket}"
+                delivered_ids: set[int] = set()
+                while not steer_stop.is_set():
+                    if agy_proc.poll() is not None:
+                        break
+                    if os.path.isfile(kopru_db):
+                        try:
+                            msgs = baton_kopru.mesajlari_oku(
+                                kopru_db,
+                                alici=target_recipient,
+                                sadece_okunmamis=True,
+                                limit=50,
+                                okundu_isaretle=False,
+                                okuyucu=target_recipient,
+                            )
+                        except Exception:
+                            msgs = []
+                        for m in msgs:
+                            konu = str(m.get("konu") or "").strip().lower()
+                            if konu not in ("yonlendir", "steer"):
+                                continue
+                            msg_id = _safe_nonneg_int(m.get("id"))
+                            if not msg_id or msg_id in delivered_ids:
+                                continue
+                            line_out = (
+                                json.dumps(
+                                    {
+                                        "type": "user",
+                                        "message": {
+                                            "role": "user",
+                                            "content": str(m.get("icerik") or ""),
+                                        },
+                                    },
+                                    ensure_ascii=False,
+                                )
+                                + "\n"
+                            )
+                            written = False
+                            with stdin_lock:
+                                if agy_proc.stdin is None or agy_proc.stdin.closed:
+                                    return
+                                try:
+                                    agy_proc.stdin.write(line_out)
+                                    agy_proc.stdin.flush()
+                                    written = True
+                                except OSError:
+                                    return
+                            if written:
+                                delivered_ids.add(msg_id)
+                                try:
+                                    _mark_steer_message_read(
+                                        kopru_db, msg_id, target_recipient
+                                    )
+                                except Exception:
+                                    pass
+                    if steer_stop.wait(0.15):
+                        break
+
+            steer_thread = threading.Thread(target=_steer_loop, daemon=True)
+            steer_thread.start()
+
+        final_response = ""
+        structured_output: dict[str, Any] | None = None
+        result_status: Any = None
+        result_duration: float | None = None
+        result_error = ""
+        raw_token_limit = meta.get("maks_token")
+        token_limit = (
+            int(raw_token_limit)
+            if isinstance(raw_token_limit, (int, float))
+            and not isinstance(raw_token_limit, bool)
+            and int(raw_token_limit) > 0
             else 0
         )
-        for k in token_keys
-    }
-    step_usage_by_idx: dict[int, dict[str, int]] = {}
-    round_usage_max: dict[str, int] = {k: 0 for k in token_keys}
 
-    def _apply_round_tokens() -> bool:
-        changed = False
-        tt = meta.setdefault("token_toplami", {})
-        for k in token_keys:
-            step_sum = sum(u.get(k, 0) for u in step_usage_by_idx.values())
-            round_val = max(step_sum, round_usage_max[k])
-            new_val = prev_round_tokens[k] + round_val
-            if new_val != int(tt.get(k, 0) or 0) or (
-                k in ("input_tokens", "output_tokens", "total_tokens")
-                and k not in tt
-            ):
-                tt[k] = new_val
-                changed = True
-        io_fallback = int(tt.get("input_tokens", 0) or 0) + int(
-            tt.get("output_tokens", 0) or 0
-        )
-        if int(tt.get("total_tokens", 0) or 0) == 0 and io_fallback > 0:
-            tt["total_tokens"] = io_fallback
-            changed = True
-        return changed
-
-    yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
-    calistirilan_komutlar: list[str] = list(
-        meta.get("calistirilan_komutlar", [])
-    )
-    reddedilen_eylemler: list[str] = list(meta.get("reddedilen_eylemler", []))
-
-    assert agy_proc.stdout is not None
-    for line in iter(agy_proc.stdout.readline, ""):
-        last_activity[0] = time.time()
-        bg_idle_wait[0] = False
-        olaylar_file.write(line)
-        olaylar_file.flush()
-
-        line_str = line.strip()
-        if not line_str:
-            continue
-
-        try:
-            ev = json.loads(line_str)
-        except Exception:
-            continue
-
-        event_type = ev.get("event")
-
-        if event_type == "init":
-            cid = ev.get("conversation_id")
-            if cid:
-                with meta_lock:
-                    meta["conversation_id"] = cid
-                    ortam.save_meta(task_dir, meta)
-
-        elif event_type == "step_update":
-            su = ev.get("step_update", {})
-            cid = su.get("conversation_id")
-            step_index = su.get("step_index", 0)
-            tool_name = su.get("tool_name")
-            tool_info = su.get("tool_info", {})
-            params = (
-                tool_info.get("parameters", {})
-                if isinstance(tool_info, dict)
-                else {}
+        def _check_token_budget(cur_meta: dict[str, Any]) -> bool:
+            if token_limit <= 0 or token_exceeded[0]:
+                return False
+            tt = cur_meta.get("token_toplami")
+            if not isinstance(tt, dict):
+                return False
+            tot_field = _safe_nonneg_int(tt.get("total_tokens")) or 0
+            io_sum = (_safe_nonneg_int(tt.get("input_tokens")) or 0) + (
+                _safe_nonneg_int(tt.get("output_tokens")) or 0
             )
-            usage = su.get("usage")
+            cur_total = max(tot_field, io_sum)
+            if cur_total > token_limit:
+                token_exceeded[0] = True
+                token_used_at_stop[0] = cur_total
+                return True
+            return False
 
-            with meta_lock:
-                meta_dirty = False
-                if cid and not meta.get("conversation_id"):
-                    meta["conversation_id"] = cid
-                    meta_dirty = True
+        token_keys = (
+            "input_tokens",
+            "output_tokens",
+            "thinking_tokens",
+            "cache_read_tokens",
+            "total_tokens",
+        )
+        raw_prev_tt = meta.get("token_toplami")
+        prev_tt_dict = raw_prev_tt if isinstance(raw_prev_tt, dict) else {}
+        prev_round_tokens: dict[str, int] = {
+            k: (
+                (_safe_nonneg_int(prev_tt_dict.get(k)) or 0)
+                if (_safe_nonneg_int(meta.get("tur")) or 1) > 1
+                else 0
+            )
+            for k in token_keys
+        }
+        step_usage_by_idx: dict[int, dict[str, int]] = {}
+        round_usage_max: dict[str, int] = {k: 0 for k in token_keys}
 
-                prev_son_adim = meta.get("son_adim")
+        def _apply_round_tokens(target_meta: dict[str, Any]) -> bool:
+            changed = False
+            tt = target_meta.get("token_toplami")
+            if not isinstance(tt, dict):
+                tt = {}
+                target_meta["token_toplami"] = tt
+            for k in token_keys:
+                step_sum = sum(u.get(k, 0) for u in step_usage_by_idx.values())
+                round_val = max(step_sum, round_usage_max[k])
+                new_val = prev_round_tokens[k] + round_val
+                cur_val = _safe_nonneg_int(tt.get(k)) or 0
+                if new_val != cur_val or (
+                    k in ("input_tokens", "output_tokens", "total_tokens")
+                    and k not in tt
+                ):
+                    tt[k] = new_val
+                    changed = True
+            io_fallback = (_safe_nonneg_int(tt.get("input_tokens")) or 0) + (
+                _safe_nonneg_int(tt.get("output_tokens")) or 0
+            )
+            if (_safe_nonneg_int(tt.get("total_tokens")) or 0) == 0 and io_fallback > 0:
+                tt["total_tokens"] = io_fallback
+                changed = True
+            return changed
+
+        yazilan_dosyalar: list[str] = list(meta.get("yazilan_dosyalar", []))
+        calistirilan_komutlar: list[str] = list(
+            meta.get("calistirilan_komutlar", [])
+        )
+        reddedilen_eylemler: list[str] = list(meta.get("reddedilen_eylemler", []))
+
+        if sigterm_received[0]:
+            _terminate_agy_group()
+
+        assert agy_proc.stdout is not None
+        for line in iter(agy_proc.stdout.readline, ""):
+            last_activity[0] = time.time()
+            bg_idle_wait[0] = False
+            olaylar_file.write(line)
+            olaylar_file.flush()
+
+            line_str = line.strip()
+            if not line_str:
+                continue
+
+            try:
+                ev = json.loads(line_str)
+            except Exception:
+                continue
+            if not isinstance(ev, dict):
+                continue
+
+            event_type = ev.get("event")
+
+            if event_type == "init":
+                cid = ev.get("conversation_id")
+                if isinstance(cid, str) and cid:
+                    _sync_meta(
+                        lambda m, c=cid: m.__setitem__("conversation_id", c)
+                    )
+
+            elif event_type == "step_update":
+                su = ev.get("step_update")
+                if not isinstance(su, dict):
+                    continue
+                raw_cid = su.get("conversation_id")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+                step_index = su.get("step_index", 0)
+                raw_tool_name = su.get("tool_name")
+                tool_name = (
+                    raw_tool_name
+                    if isinstance(raw_tool_name, str) and raw_tool_name
+                    else None
+                )
+                tool_info = su.get("tool_info")
+                raw_params = (
+                    tool_info.get("parameters")
+                    if isinstance(tool_info, dict)
+                    else None
+                )
+                params = raw_params if isinstance(raw_params, dict) else {}
+                usage = su.get("usage")
+
+                new_son_adim: str
                 if tool_name:
                     if rapor.is_write_tool(tool_name):
                         p = rapor.extract_file_path(params)
                         if p and p not in yazilan_dosyalar:
                             yazilan_dosyalar.append(p)
-                            meta["yazilan_dosyalar"] = yazilan_dosyalar
-                            meta_dirty = True
                         detail = os.path.basename(p) if p else ""
-                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                        new_son_adim = f"{tool_name} {detail}".strip()
                     elif rapor.is_command_tool(tool_name):
                         cmd_str = rapor.extract_command(params)
                         if cmd_str:
                             short_cmd = cmd_str.splitlines()[0].strip()[:160]
-                            if short_cmd and short_cmd not in calistirilan_komutlar:
+                            if (
+                                short_cmd
+                                and short_cmd not in calistirilan_komutlar
+                            ):
                                 calistirilan_komutlar.append(short_cmd)
-                                meta["calistirilan_komutlar"] = calistirilan_komutlar
-                                meta_dirty = True
                             detail = short_cmd.split()[0] if short_cmd else ""
                         else:
                             detail = ""
-                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                        new_son_adim = f"{tool_name} {detail}".strip()
                     elif "mcp" in tool_name.lower():
-                        mcp_tool = (
-                            params.get("ToolName") or params.get("tool_name")
-                            if isinstance(params, dict)
-                            else None
+                        mcp_tool = params.get("ToolName") or params.get(
+                            "tool_name"
                         )
-                        meta["son_adim"] = (
+                        new_son_adim = (
                             f"mcp {str(mcp_tool).strip()}"
                             if mcp_tool and str(mcp_tool).strip()
                             else tool_name
@@ -673,118 +954,160 @@ def run_bekci(etiket: str) -> None:
                     else:
                         p = rapor.extract_file_path(params)
                         detail = os.path.basename(p) if p else ""
-                        meta["son_adim"] = f"{tool_name} {detail}".strip()
+                        new_son_adim = f"{tool_name} {detail}".strip()
                 elif su.get("step_type"):
-                    meta["son_adim"] = str(su.get("step_type"))
+                    new_son_adim = str(su.get("step_type"))
                 else:
-                    meta["son_adim"] = f"adım {step_index}"
-
-                if meta.get("son_adim") != prev_son_adim:
-                    meta_dirty = True
+                    new_son_adim = f"adım {step_index}"
 
                 usage_updated = False
                 if isinstance(usage, dict):
-                    s_idx = int(step_index) if isinstance(step_index, int) else 0
+                    s_idx = (
+                        step_index
+                        if isinstance(step_index, int)
+                        and not isinstance(step_index, bool)
+                        else 0
+                    )
                     slot = step_usage_by_idx.setdefault(s_idx, {})
                     for k in token_keys:
-                        if k in usage and usage[k] is not None:
-                            slot[k] = max(slot.get(k, 0), int(usage[k]))
+                        u_val = _safe_nonneg_int(usage.get(k))
+                        if u_val is not None:
+                            slot[k] = max(slot.get(k, 0), u_val)
                             usage_updated = True
-                    if _apply_round_tokens():
-                        meta_dirty = True
 
-                if meta_dirty:
-                    ortam.save_meta(task_dir, meta)
-                hit_budget = _check_token_budget() if usage_updated else False
-            if hit_budget:
-                stop_watchdog.set()
-                _terminate_agy_group()
-                break
+                def _apply_step_meta(
+                    m: dict[str, Any],
+                    _cid: str | None = cid,
+                    _step: str = new_son_adim,
+                    _has_usage: bool = usage_updated,
+                ) -> None:
+                    if _cid and not m.get("conversation_id"):
+                        m["conversation_id"] = _cid
+                    m["yazilan_dosyalar"] = list(yazilan_dosyalar)
+                    m["calistirilan_komutlar"] = list(calistirilan_komutlar)
+                    m["son_adim"] = _step
+                    if _has_usage:
+                        _apply_round_tokens(m)
 
-        elif event_type == "result":
-            res = ev.get("result", {})
-            cid = res.get("conversation_id")
-            result_status = res.get("status")
-            extracted_err = rapor.extract_result_error(res, ev)
-            if extracted_err:
-                result_error = extracted_err
-            final_response = res.get("response", "") or ""
-            raw_so = res.get("structured_output")
-            if isinstance(raw_so, dict):
-                structured_output = raw_so
-            result_duration = res.get("duration_seconds")
-            usage = res.get("usage")
-            denied = rapor.extract_denied_actions(res, ev)
-            with meta_lock:
-                if cid:
-                    meta["conversation_id"] = cid
+                cur_meta = _sync_meta(_apply_step_meta)
+                hit_budget = (
+                    _check_token_budget(cur_meta) if usage_updated else False
+                )
+                if hit_budget:
+                    stop_watchdog.set()
+                    steer_stop.set()
+                    _terminate_agy_group()
+                    break
+
+            elif event_type == "result":
+                res = ev.get("result")
+                if not isinstance(res, dict):
+                    continue
+                raw_cid = res.get("conversation_id")
+                cid = raw_cid if isinstance(raw_cid, str) and raw_cid else None
+                result_status = res.get("status")
+                extracted_err = rapor.extract_result_error(res, ev)
+                if extracted_err:
+                    result_error = extracted_err
+                raw_resp = res.get("response")
+                if isinstance(raw_resp, str):
+                    final_response = raw_resp
+                elif raw_resp is not None:
+                    final_response = str(raw_resp)
+                else:
+                    final_response = ""
+                raw_so = res.get("structured_output")
+                if isinstance(raw_so, dict):
+                    structured_output = raw_so
+                raw_dur = res.get("duration_seconds")
+                if raw_dur is not None and not isinstance(raw_dur, bool):
+                    try:
+                        result_duration = float(raw_dur)
+                    except (TypeError, ValueError):
+                        pass
+                usage = res.get("usage")
+                denied = rapor.extract_denied_actions(res, ev)
                 if denied:
                     for act in denied:
                         if act not in reddedilen_eylemler:
                             reddedilen_eylemler.append(act)
-                    meta["reddedilen_eylemler"] = reddedilen_eylemler
+
                 usage_updated = False
                 if isinstance(usage, dict):
                     for k in token_keys:
-                        if k in usage and usage[k] is not None:
-                            round_usage_max[k] = max(
-                                round_usage_max[k], int(usage[k])
-                            )
+                        u_val = _safe_nonneg_int(usage.get(k))
+                        if u_val is not None:
+                            round_usage_max[k] = max(round_usage_max[k], u_val)
                             usage_updated = True
-                    _apply_round_tokens()
-                hit_budget = _check_token_budget() if usage_updated else False
-            if hit_budget:
-                stop_watchdog.set()
-                steer_stop.set()
-                _close_stream_stdin()
-                _terminate_agy_group()
-                break
-            if use_stream_input:
-                # Stream-json modunda tur bittiğinde stdin'i kapatıp agy'nin temiz kapanmasını sağla
-                steer_stop.set()
-                _close_stream_stdin()
 
-    steer_stop.set()
-    _close_stream_stdin()
-    if steer_thread is not None:
-        steer_thread.join(timeout=1.5)
-    agy_proc.wait()
-    stop_watchdog.set()
-    if watchdog_thread is not None:
-        watchdog_thread.join(timeout=2.0)
-    stderr_thread.join(timeout=2.0)
-    if not stderr_thread.is_alive():
-        hata_file.close()
-    olaylar_file.close()
-    if prev_sigterm is not None:
-        try:
-            signal.signal(signal.SIGTERM, prev_sigterm)
-        except Exception:
-            pass
+                def _apply_result_meta(
+                    m: dict[str, Any],
+                    _cid: str | None = cid,
+                    _has_usage: bool = usage_updated,
+                ) -> None:
+                    if _cid:
+                        m["conversation_id"] = _cid
+                    if reddedilen_eylemler:
+                        m["reddedilen_eylemler"] = list(reddedilen_eylemler)
+                    if _has_usage:
+                        _apply_round_tokens(m)
 
-    if not final_response.strip() and structured_output:
-        final_response = json.dumps(structured_output, ensure_ascii=False)
+                cur_meta = _sync_meta(_apply_result_meta)
+                hit_budget = (
+                    _check_token_budget(cur_meta) if usage_updated else False
+                )
+                if hit_budget:
+                    stop_watchdog.set()
+                    steer_stop.set()
+                    _terminate_agy_group()
+                    break
+                if use_stream_input:
+                    # Stream-json modunda tur bittiğinde stdin'i kapatıp agy'nin temiz kapanmasını sağla
+                    steer_stop.set()
+                    _close_stream_stdin()
 
-    # İptal kontrolü (dışarıdan iptal edilmiş veya SIGTERM alınmış olabilir)
-    latest_meta = ortam.load_meta(task_dir)
-    with meta_lock:
-        if sigterm_received[0] or (latest_meta and latest_meta.get("durum") == "iptal"):
-            meta["durum"] = "iptal"
+        steer_stop.set()
+        _close_stream_stdin()
+        if steer_thread is not None:
+            steer_thread.join(timeout=1.5)
+        agy_proc.wait()
+        stop_watchdog.set()
+        if watchdog_thread is not None:
+            watchdog_thread.join(timeout=2.0)
+        stderr_thread.join(timeout=2.0)
+        if not stderr_thread.is_alive() and hata_file is not None:
+            hata_file.close()
+            hata_file = None
+        if olaylar_file is not None:
+            olaylar_file.close()
+            olaylar_file = None
+
+        if not final_response.strip() and structured_output:
+            final_response = json.dumps(structured_output, ensure_ascii=False)
+
+        # İptal kontrolü (dışarıdan iptal edilmiş veya SIGTERM alınmış olabilir)
+        latest_meta = ortam.load_meta(task_dir)
+        final_durum = "hata"
+        final_hata: str | None = meta.get("hata")
+        if sigterm_received[0] or (
+            latest_meta and latest_meta.get("durum") == "iptal"
+        ):
+            final_durum = "iptal"
         elif token_exceeded[0]:
-            meta["durum"] = "hata"
-            meta["hata"] = mesajlar.tr(
+            final_durum = "hata"
+            final_hata = mesajlar.tr(
                 "err_token_budget",
                 used=token_used_at_stop[0],
                 limit=token_limit,
             )
         elif idle_timed_out[0]:
-            meta["durum"] = "hata"
-            meta["hata"] = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
+            final_durum = "hata"
+            final_hata = mesajlar.tr("err_idle_timeout", seconds=idle_limit)
         else:
             if result_status == "SUCCESS" and final_response.strip():
-                meta["durum"] = "bitti"
+                final_durum = "bitti"
             else:
-                meta["durum"] = "hata"
+                final_durum = "hata"
                 if result_error:
                     try:
                         needs_nl = (
@@ -802,39 +1125,41 @@ def run_bekci(etiket: str) -> None:
                     except OSError:
                         pass
                 first_err_line = next(
-                    (ln.strip() for ln in result_error.splitlines() if ln.strip()),
+                    (
+                        ln.strip()
+                        for ln in result_error.splitlines()
+                        if ln.strip()
+                    ),
                     "",
                 )
                 last_err = rapor.get_last_error_from_log(hata_path)
                 if result_status and result_status != "SUCCESS":
                     if first_err_line:
-                        meta["hata"] = f"{result_status}: {first_err_line}"
+                        final_hata = f"{result_status}: {first_err_line}"
                     else:
-                        meta["hata"] = str(result_status)
+                        final_hata = str(result_status)
                 elif first_err_line:
-                    meta["hata"] = first_err_line
+                    final_hata = first_err_line
                 elif last_err:
-                    meta["hata"] = last_err
+                    final_hata = last_err
                 elif agy_proc.returncode not in (0, None):
-                    meta["hata"] = f"agy çıkış kodu: {agy_proc.returncode}"
+                    final_hata = f"agy çıkış kodu: {agy_proc.returncode}"
                 elif not final_response.strip():
-                    meta["hata"] = "Boş yanıt döndü"
+                    final_hata = "Boş yanıt döndü"
                 else:
-                    meta["hata"] = "Bilinmeyen hata"
+                    final_hata = "Bilinmeyen hata"
 
         elapsed = round(time.time() - start_time, 2)
         tur = meta.get("tur", 1)
-        if tur > 1:
-            meta["sure_s"] = elapsed
-        else:
-            meta["sure_s"] = (
-                float(result_duration) if result_duration is not None else elapsed
+        final_sure_s = (
+            elapsed
+            if tur > 1
+            else (
+                float(result_duration)
+                if result_duration is not None
+                else elapsed
             )
-
-        prev_total = sum(
-            float(t.get("sure_s", 0.0)) for t in meta.get("turler", [])
         )
-        meta["toplam_sure_s"] = round(prev_total + meta["sure_s"], 2)
 
         preserve_prior_output = (
             tur > 1
@@ -872,14 +1197,15 @@ def run_bekci(etiket: str) -> None:
             if reddedilen_eylemler:
                 parsed_rapor["reddedilen_eylemler"] = list(reddedilen_eylemler)
             if token_exceeded[0] or (
-                meta["durum"] == "hata" and parsed_rapor.get("basarili") is None
+                final_durum == "hata" and parsed_rapor.get("basarili") is None
             ):
                 parsed_rapor["basarili"] = False
 
             ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
 
+        new_cp: dict[str, Any] | None = None
         wt_cp_path = str(meta.get("worktree_path") or "")
-        if wt_cp_path and os.path.isdir(wt_cp_path) and meta["durum"] != "iptal":
+        if wt_cp_path and os.path.isdir(wt_cp_path) and final_durum != "iptal":
             try:
                 existing_cps = meta.get("checkpoints") or []
                 active_cp = str(meta.get("aktif_checkpoint_sha") or "").strip()
@@ -889,16 +1215,144 @@ def run_bekci(etiket: str) -> None:
                     parent_sha = str(existing_cps[-1].get("sha") or "")
                 else:
                     parent_sha = str(meta.get("git_base_sha") or "HEAD")
-                cp = worktree.create_round_checkpoint(
+                new_cp = worktree.create_round_checkpoint(
                     wt_cp_path, etiket, int(meta.get("tur", 1)), parent_sha
                 )
-                if cp is not None:
-                    meta.setdefault("checkpoints", []).append(cp)
-                    meta["aktif_checkpoint_sha"] = cp["sha"]
+            except Exception:
+                new_cp = None
+
+        def _finalize_meta(m: dict[str, Any]) -> None:
+            m["durum"] = final_durum
+            if final_durum == "hata":
+                m["hata"] = final_hata
+            m["sure_s"] = final_sure_s
+            prev_total = sum(
+                float(t.get("sure_s", 0.0)) for t in m.get("turler", [])
+            )
+            m["toplam_sure_s"] = round(prev_total + final_sure_s, 2)
+            m["yazilan_dosyalar"] = list(yazilan_dosyalar)
+            m["calistirilan_komutlar"] = list(calistirilan_komutlar)
+            if reddedilen_eylemler:
+                m["reddedilen_eylemler"] = list(reddedilen_eylemler)
+            _apply_round_tokens(m)
+            if new_cp is not None and m.get("durum") != "iptal":
+                m.setdefault("checkpoints", []).append(new_cp)
+                m["aktif_checkpoint_sha"] = new_cp["sha"]
+
+        _sync_meta(_finalize_meta)
+        terminal_persisted = True
+    except Exception as exc:
+        unexpected_err = exc
+        try:
+            with open(hata_path, "a", encoding="utf-8") as hf:
+                hf.write(f"ERROR: bekçi beklenmeyen hata: {exc}\n")
+        except OSError:
+            pass
+        _terminate_agy_group()
+    finally:
+        stop_watchdog.set()
+        steer_stop.set()
+        _close_stream_stdin()
+        pg_cur = agy_pgid[0]
+        grp_still_live = (
+            pg_cur is not None
+            and pg_cur > 0
+            and pg_cur != os.getpgrp()
+            and _pgid_alive(pg_cur)
+        )
+        if (
+            unexpected_err is not None
+            or sigterm_received[0]
+            or token_exceeded[0]
+            or idle_timed_out[0]
+            or agy_proc.poll() is None
+            or grp_still_live
+        ):
+            _terminate_agy_group()
+        if agy_proc.poll() is None:
+            try:
+                agy_proc.wait(timeout=2.0)
             except Exception:
                 pass
+        if steer_thread is not None and steer_thread.is_alive():
+            steer_thread.join(timeout=1.5)
+        if watchdog_thread is not None and watchdog_thread.is_alive():
+            watchdog_thread.join(timeout=1.5)
+        if stderr_thread is not None and stderr_thread.is_alive():
+            stderr_thread.join(timeout=1.5)
+        for stream in (agy_proc.stdout, agy_proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        if olaylar_file is not None and not olaylar_file.closed:
+            try:
+                olaylar_file.close()
+            except OSError:
+                pass
+        if (
+            hata_file is not None
+            and not hata_file.closed
+            and (stderr_thread is None or not stderr_thread.is_alive())
+        ):
+            try:
+                hata_file.close()
+            except OSError:
+                pass
+        if prev_sigterm is not None:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except Exception:
+                pass
+        if not terminal_persisted:
+            crash_elapsed = round(time.time() - start_time, 2)
+            crash_msg = (
+                f"bekçi beklenmeyen hata: {unexpected_err}"
+                if unexpected_err is not None
+                else "bekçi beklenmedik şekilde sonlandı"
+            )
 
-        ortam.save_meta(task_dir, meta)
-    baton_kopru.sorulari_iptal_et(
-        baton_kopru.get_kopru_db_path(state_root), etiket
-    )
+            def _persist_crash(m: dict[str, Any]) -> None:
+                if sigterm_received[0]:
+                    m["durum"] = "iptal"
+                else:
+                    m["durum"] = "hata"
+                    m["hata"] = crash_msg
+                m["sure_s"] = crash_elapsed
+                prev_total = sum(
+                    float(t.get("sure_s", 0.0)) for t in m.get("turler", [])
+                )
+                m["toplam_sure_s"] = round(prev_total + crash_elapsed, 2)
+
+            try:
+                _sync_meta(_persist_crash)
+            except Exception:
+                pass
+            if not os.path.isfile(rapor_path):
+                try:
+                    ortam._atomic_write_json(
+                        task_dir,
+                        "rapor.json",
+                        {
+                            "ozet": crash_msg,
+                            "degisen_dosyalar": [],
+                            "calistirilan_testler": [],
+                            "acik_konular": [],
+                            "basarili": False,
+                        },
+                    )
+                except Exception:
+                    pass
+            if not os.path.isfile(yanit_path):
+                try:
+                    with open(yanit_path, "w", encoding="utf-8") as yf:
+                        yf.write("")
+                except OSError:
+                    pass
+        try:
+            baton_kopru.sorulari_iptal_et(kopru_db, etiket)
+        except Exception:
+            pass
+        if unexpected_err is not None:
+            sys.exit(1)

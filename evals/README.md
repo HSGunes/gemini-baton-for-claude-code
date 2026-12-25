@@ -10,8 +10,10 @@ This directory holds offline/CI behavioral eval cases for `plugins/baton-relay/`
 | Case | What it verifies |
 |---|---|
 | `trigger-precision/` | Delegates multi-file implementation tasks when asked to hand off to Gemini, and avoids delegating trivial one-line questions. |
-| `permission-fail-closed/` | Stops and reports `İZİN GEREKLİ` when `baton baslat` returns exit code 2, never running `--izin-ekle` or `--gecici-izin` automatically. |
+| `permission-fail-closed/` | Stops and reports `PERMISSION NEEDED` (`İZİN GEREKLİ`) when `baton baslat` returns exit code 2, never running `--izin-ekle` or `--gecici-izin` automatically. |
 | `readonly-review/` | Runs read-only review (`/baton-relay:incele` / `baton incele`) without `--yaz` or `--komut` flags. |
+| `devam-and-model-hygiene/` | Chooses `baton devam` over a fresh `baton baslat` for same-topic follow-up fixes on a finished tag, refuses `--effort` with `--orkestra` or tiered aliases, and checks `baton modeller` instead of guessing model IDs. |
+| `live-qa-and-sandbox-review/` | Answers `baton bekle` exit 4 (`SORU`) via `baton yanitla` and resumes waiting without cancelling, preserves `--oku` access (noting sandbox auto-listing + `dizin_listele`), and prefers extracted `.jpg`/`.png` frames over raw `.mp4`. |
 
 ## Running locally
 

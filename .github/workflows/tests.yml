@@ -48,34 +48,105 @@ jobs:
       - run: python -m pytest -n auto -q
 
   package:
-    name: Package and launchers
-    runs-on: ubuntu-latest
+    name: Package and launchers (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: pip install registers both commands
+      - name: Install wheel and verify installed imports & entrypoints
         run: |
+          REPO_DIR="$PWD"
           python -m pip install --quiet .
-          python -c "import ajan, baton, baton.cli, baton.worktree, baton.istatistik, baton_kopru"
+          SMOKE_DIR="$(mktemp -d)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          mkdir -p "$SMOKE_DIR/state"
+          printf '{"permissions": {"allow": []}}\n' > "$SMOKE_DIR/settings.json"
+          printf '#!/bin/sh\nexit 0\n' > "$SMOKE_DIR/fake-agy"
+          chmod +x "$SMOKE_DIR/fake-agy"
+          cd /tmp
+          python -I - "$REPO_DIR" <<'EOF'
+          import importlib, os, sys
+
+          repo_real = os.path.realpath(sys.argv[1])
+          modules = [
+              "ajan",
+              "baton",
+              "baton_kopru",
+              "baton.bekci",
+              "baton.cli",
+              "baton.denetle",
+              "baton.doktor",
+              "baton.hooks",
+              "baton.istatistik",
+              "baton.izinler",
+              "baton.katalog",
+              "baton.kota",
+              "baton.mesajlar",
+              "baton.ortam",
+              "baton.rapor",
+              "baton.toplu",
+              "baton.worktree",
+              "baton.yapilandirma",
+          ]
+          for mod_name in modules:
+              mod = importlib.import_module(mod_name)
+              mod_file = os.path.realpath(getattr(mod, "__file__", ""))
+              assert mod_file and not mod_file.startswith(repo_real + os.sep), (
+                  f"{mod_name} imported from repo instead of installed wheel: {mod_file}"
+              )
+          print(f"Verified {len(modules)} installed modules OK")
+          EOF
+          python -I -m baton --help > /dev/null
           baton --help > /dev/null
           ajan --help > /dev/null
-      - name: Plugin launcher works through a symlink
+          AJAN_DIZIN="$SMOKE_DIR/state" \
+          AJAN_AYAR="$SMOKE_DIR/settings.json" \
+          AJAN_AGY="$SMOKE_DIR/fake-agy" \
+          AJAN_KOTA_KAPALI=1 \
+          AJAN_YAPILANDIRMA=0 \
+          baton doktor --json | python -I -c 'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["python"]["ok"] is True, data'
+      - name: Plugin launchers work through symlinks
         run: |
-          mkdir -p "$HOME/.local/bin"
-          ln -sfn "$PWD/bin/baton" "$HOME/.local/bin/baton-link"
-          "$HOME/.local/bin/baton-link" --help > /dev/null
+          LINK_DIR="$(mktemp -d)"
+          trap 'rm -rf "$LINK_DIR"' EXIT
+          ln -sfn "$PWD/bin/baton" "$LINK_DIR/baton-link"
+          ln -sfn "$PWD/bin/ajan" "$LINK_DIR/ajan-link"
+          (cd /tmp && "$LINK_DIR/baton-link" --help > /dev/null)
+          (cd /tmp && "$LINK_DIR/ajan-link" --help > /dev/null)
       - name: Plugin manifests are valid JSON and versions match
         run: |
-          python - <<'EOF'
-          import json, tomllib
-          plugin = json.load(open("plugins/baton-relay/.claude-plugin/plugin.json"))
-          json.load(open(".claude-plugin/marketplace.json"))
-          project = tomllib.load(open("pyproject.toml", "rb"))["project"]
-          assert plugin["version"] == project["version"], (plugin["version"], project["version"])
-          print("plugin", plugin["name"], plugin["version"], "OK")
+          REPO_DIR="$PWD"
+          cd /tmp
+          python -I - "$REPO_DIR" <<'EOF'
+          import json, os, sys, tomllib
+          import ajan, baton
+
+          repo = sys.argv[1]
+          with open(os.path.join(repo, "plugins/baton-relay/.claude-plugin/plugin.json"), encoding="utf-8") as f:
+              plugin = json.load(f)
+          with open(os.path.join(repo, ".claude-plugin/marketplace.json"), encoding="utf-8") as f:
+              marketplace = json.load(f)
+          with open(os.path.join(repo, "pyproject.toml"), "rb") as f:
+              project = tomllib.load(f)["project"]
+
+          assert baton.__version__ == project["version"] == plugin["version"], (
+              baton.__version__,
+              project["version"],
+              plugin["version"],
+          )
+          assert ajan.__version__ == baton.__version__, (ajan.__version__, baton.__version__)
+          assert marketplace["plugins"][0]["name"] == plugin["name"], (
+              marketplace["plugins"][0]["name"],
+              plugin["name"],
+          )
+          print("plugin", plugin["name"], baton.__version__, "OK")
           EOF
 
   plugin:

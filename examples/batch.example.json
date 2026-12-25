@@ -10,7 +10,7 @@
       "oku": ["./src"],
       "komut": ["python3 -m pytest"],
       "worktree": true,
-      "gecici_izin": true,
+      "gecici_izin": false,
       "dogrulama_komutu": "python3 -m pytest tests/test_api.py -q"
     },
     {
@@ -19,7 +19,7 @@
       "yaz": ["./src/client"],
       "oku": ["./src"],
       "worktree": true,
-      "gecici_izin": true
+      "gecici_izin": false
     },
     {
       "etiket": "integration_docs",
@@ -27,7 +27,7 @@
       "yaz": ["./docs"],
       "oku": ["./src"],
       "worktree": true,
-      "gecici_izin": true,
+      "gecici_izin": false,
       "sonra": ["backend_api", "cli_client"]
     }
   ]

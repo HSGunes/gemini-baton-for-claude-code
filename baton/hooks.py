@@ -18,6 +18,8 @@ MANAGED_FLAG = "--baton-managed"
 HOOK_EVENTS: tuple[str, ...] = ("SessionStart", "SubagentStop", "PostToolUse")
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
 _SUBAGENT_RECENT_WINDOW_S = 180.0
+_DEFAULT_STDIN_MAX_BYTES = 65536
+_PRE_WRITE_STDIN_MAX_BYTES = 16 * 1024 * 1024
 
 
 def resolve_settings_path(
@@ -257,15 +259,26 @@ def remove_hooks(settings_path: str) -> dict[str, Any]:
     return {"ok": True, "path": settings_path, "removed": total_removed}
 
 
-def _read_optional_stdin(stdin_text: str | None) -> str:
+def _read_optional_stdin(
+    stdin_text: str | None, *, max_bytes: int = _DEFAULT_STDIN_MAX_BYTES
+) -> tuple[str, bool]:
+    cap = max(1, int(max_bytes))
     if stdin_text is not None:
-        return stdin_text
+        if (
+            len(stdin_text) > cap
+            or len(stdin_text.encode("utf-8", errors="replace")) > cap
+        ):
+            return stdin_text[:cap], True
+        return stdin_text, False
     try:
         if sys.stdin is None or sys.stdin.isatty():
-            return ""
-        return sys.stdin.read(65536)
+            return "", False
+        data = sys.stdin.read(cap + 1)
     except Exception:
-        return ""
+        return "", False
+    if len(data) > cap or len(data.encode("utf-8", errors="replace")) > cap:
+        return data[:cap], True
+    return data, False
 
 
 def _handle_session_start(state_root: str) -> tuple[int, str, str]:
@@ -418,79 +431,156 @@ def _handle_post_bash(state_root: str) -> tuple[int, str, str]:
 
 
 def _handle_gemini_pre_write(
-    state_root: str, etiket: str, stdin_text: str
+    state_root: str,
+    etiket: str,
+    stdin_text: str,
+    *,
+    truncated: bool = False,
 ) -> tuple[int, str, str]:
     """Fail-closed scope & secret guard before Gemini writes/edits a file."""
     tag = (etiket or "").strip()
-    if not tag:
-        return 0, "", ""
+    label = tag or "unknown"
     try:
-        tdir = ortam.validate_etiket(tag, state_root)
-    except ValueError:
-        return 0, "", ""
-    meta = ortam.load_meta(tdir) if os.path.isdir(tdir) else None
-    if not meta:
-        return 0, "", ""
-    payload_obj = _parse_hook_payload(stdin_text)
-    if not isinstance(payload_obj, dict):
-        return 0, "", ""
-    tool_in = (
-        payload_obj.get("tool_input")
-        if isinstance(payload_obj.get("tool_input"), dict)
-        else payload_obj
-    )
-    target_path = ""
-    for k in ("Path", "path", "file_path", "TargetFile", "target_file"):
-        v = tool_in.get(k)
-        if isinstance(v, str) and v.strip():
-            target_path = v.strip()
-            break
-    if target_path:
-        allowed_raw = meta.get("yaz") or []
-        allowed_dirs = [
-            os.path.realpath(os.path.abspath(os.path.expanduser(str(d))))
-            for d in allowed_raw
-            if isinstance(d, str) and d.strip()
-        ]
-        if not allowed_dirs:
+        if truncated:
             return (
                 2,
                 "",
-                f"[baton-guard:{tag}] Read-only task blocked write: {target_path}\n",
+                f"[baton-guard:{label}] Write payload exceeded stdin limit and was blocked.\n",
             )
-        cand_real = os.path.realpath(os.path.abspath(os.path.expanduser(target_path)))
-        if not any(izinler.path_covers(ad, cand_real) for ad in allowed_dirs):
+        if not stdin_text or not stdin_text.strip():
             return (
                 2,
                 "",
-                f"[baton-guard:{tag}] Write outside --yaz scope blocked: {target_path}\n",
+                f"[baton-guard:{label}] Empty pre-write payload blocked (fail-closed).\n",
             )
+        payload_obj = _parse_hook_payload(stdin_text)
+        if not isinstance(payload_obj, dict):
+            return (
+                2,
+                "",
+                f"[baton-guard:{label}] Malformed pre-write JSON payload blocked (fail-closed).\n",
+            )
+        tool_in = (
+            payload_obj.get("tool_input")
+            if isinstance(payload_obj.get("tool_input"), dict)
+            else payload_obj
+        )
 
-    text_chunks: list[str] = []
-    for ck in ("Content", "content", "Replacement", "replacement", "CodeContent", "new_string"):
-        cv = tool_in.get(ck)
-        if isinstance(cv, str) and cv:
-            text_chunks.append(cv)
-    edits_list = tool_in.get("Edits")
-    if isinstance(edits_list, list):
-        for ed in edits_list:
-            if isinstance(ed, dict) and isinstance(ed.get("Replacement"), str):
-                text_chunks.append(ed["Replacement"])
-    combined = "\n".join(text_chunks)
-    if combined:
-        for label, pat in denetle._SECRET_PATTERNS:
-            m = pat.search(combined)
-            if m:
-                tok = m.group(1)
-                tok_low = tok.lower()
-                if any(pw in tok_low for pw in denetle._PLACEHOLDER_WORDS):
-                    continue
+        if tag:
+            try:
+                tdir = ortam.validate_etiket(tag, state_root)
+            except ValueError as e:
                 return (
                     2,
                     "",
-                    f"[baton-guard:{tag}] Blocked possible {label} secret in write payload.\n",
+                    f"[baton-guard:{tag}] Invalid task tag blocked write: {e}\n",
                 )
-    return 0, "", ""
+            meta = ortam.load_meta(tdir) if os.path.isdir(tdir) else None
+            if not isinstance(meta, dict):
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Task metadata missing/unreadable; write blocked.\n",
+                )
+
+            target_path = ""
+            for k in ("Path", "path", "file_path", "TargetFile", "target_file"):
+                v = tool_in.get(k)
+                if isinstance(v, str) and v.strip():
+                    target_path = v.strip()
+                    break
+            if not target_path:
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Missing target path in write payload; blocked.\n",
+                )
+            if "\x00" in target_path:
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Invalid NUL byte in target path; blocked.\n",
+                )
+
+            allowed_raw = meta.get("yaz") or []
+            if not isinstance(allowed_raw, list):
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Invalid --yaz metadata; write blocked.\n",
+                )
+            allowed_dirs: list[str] = []
+            for d in allowed_raw:
+                if isinstance(d, str) and d.strip():
+                    if "\x00" in d:
+                        return (
+                            2,
+                            "",
+                            f"[baton-guard:{tag}] Invalid NUL byte in --yaz metadata; write blocked.\n",
+                        )
+                    allowed_dirs.append(
+                        os.path.realpath(
+                            os.path.abspath(os.path.expanduser(d.strip()))
+                        )
+                    )
+            if not allowed_dirs:
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Read-only task blocked write: {target_path}\n",
+                )
+            cand_real = os.path.realpath(
+                os.path.abspath(os.path.expanduser(target_path))
+            )
+            if not any(izinler.path_covers(ad, cand_real) for ad in allowed_dirs):
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Write outside --yaz scope blocked: {target_path}\n",
+                )
+
+        text_chunks: list[str] = []
+        for ck in (
+            "Content",
+            "content",
+            "Replacement",
+            "replacement",
+            "CodeContent",
+            "new_string",
+        ):
+            cv = tool_in.get(ck)
+            if isinstance(cv, str) and cv:
+                text_chunks.append(cv)
+        for ek in ("Edits", "edits"):
+            edits_list = tool_in.get(ek)
+            if isinstance(edits_list, list):
+                for ed in edits_list:
+                    if not isinstance(ed, dict):
+                        continue
+                    for rk in ("Replacement", "replacement", "new_string"):
+                        rv = ed.get(rk)
+                        if isinstance(rv, str) and rv:
+                            text_chunks.append(rv)
+        combined = "\n".join(text_chunks)
+        if combined:
+            for sec_label, pat in denetle._SECRET_PATTERNS:
+                for m in pat.finditer(combined):
+                    tok = m.group(1)
+                    tok_low = tok.lower()
+                    if any(pw in tok_low for pw in denetle._PLACEHOLDER_WORDS):
+                        continue
+                    return (
+                        2,
+                        "",
+                        f"[baton-guard:{label}] Blocked possible {sec_label} secret in write payload.\n",
+                    )
+        return 0, "", ""
+    except Exception as e:
+        return (
+            2,
+            "",
+            f"[baton-guard:{label}] Pre-write guard error (fail-closed): {e}\n",
+        )
 
 
 def _handle_gemini_stop(state_root: str, etiket: str) -> tuple[int, str, str]:
@@ -541,13 +631,25 @@ def run_hook_event(
         if slug == "session-start":
             return _handle_session_start(eff_root)
         if slug == "subagent-stop":
-            payload = _read_optional_stdin(stdin_text)
+            payload, _ = _read_optional_stdin(stdin_text)
             return _handle_subagent_stop(eff_root, payload)
         if slug == "post-bash":
             return _handle_post_bash(eff_root)
         if slug == "gemini-pre-write":
-            payload = _read_optional_stdin(stdin_text)
-            return _handle_gemini_pre_write(eff_root, etiket, payload)
+            try:
+                payload, truncated = _read_optional_stdin(
+                    stdin_text, max_bytes=_PRE_WRITE_STDIN_MAX_BYTES
+                )
+                return _handle_gemini_pre_write(
+                    eff_root, etiket, payload, truncated=truncated
+                )
+            except Exception as e:
+                tag = (etiket or "").strip() or "unknown"
+                return (
+                    2,
+                    "",
+                    f"[baton-guard:{tag}] Pre-write guard error (fail-closed): {e}\n",
+                )
         if slug == "gemini-stop":
             return _handle_gemini_stop(eff_root, etiket)
     except Exception:

@@ -74,16 +74,19 @@ def git_head_sha(repo_root: str) -> str | None:
     return sha or None
 
 
-def git_dirty_files(repo_root: str) -> list[str]:
-    """Return sorted repo-relative paths of currently modified or untracked files."""
+def git_dirty_files(repo_root: str, strict: bool = False) -> list[str] | None:
+    """Return sorted repo-relative paths of currently modified or untracked files.
+
+    When strict=True and git status fails or times out, return None so callers fail closed.
+    """
     try:
         proc = _run_git(
             repo_root, ["status", "--porcelain", "-z", "-uall"], timeout=10.0
         )
     except Exception:
-        return []
+        return None if strict else []
     if proc.returncode != 0:
-        return []
+        return None if strict else []
     tokens = proc.stdout.split("\0")
     dirty: list[str] = []
     idx = 0
@@ -233,6 +236,7 @@ def remove_worktree(
     *,
     branch_name: str = "",
     etiket: str = "",
+    force_delete_branch: bool = False,
 ) -> bool:
     """Remove a task worktree, prune stale metadata, and safely delete auto-created baton/ branch and checkpoint refs."""
     abs_wt = os.path.abspath(worktree_dir)
@@ -253,8 +257,9 @@ def remove_worktree(
     except Exception:
         pass
     if branch_name and branch_name.startswith("baton/"):
+        del_flag = "-D" if force_delete_branch else "-d"
         try:
-            _run_git(repo_root, ["branch", "-d", branch_name], timeout=5.0)
+            _run_git(repo_root, ["branch", del_flag, branch_name], timeout=5.0)
         except Exception:
             pass
     return not os.path.exists(abs_wt)
@@ -859,6 +864,18 @@ def _run_git_bytes(
     )
 
 
+def _git_identity_args(repo_or_dir: str) -> list[str]:
+    """Return fallback -c user.name / user.email git flags if identity isn't configured."""
+    name_proc = _run_git(repo_or_dir, ["config", "user.name"], timeout=5.0)
+    email_proc = _run_git(repo_or_dir, ["config", "user.email"], timeout=5.0)
+    identity_args: list[str] = []
+    if name_proc.returncode != 0 or not name_proc.stdout.strip():
+        identity_args.extend(["-c", "user.name=Baton"])
+    if email_proc.returncode != 0 or not email_proc.stdout.strip():
+        identity_args.extend(["-c", "user.email=baton@local"])
+    return identity_args
+
+
 def _ensure_commit_in_worktree(wt_path: str, etiket: str) -> tuple[bool, str]:
     """Commit any uncommitted/untracked changes inside the task worktree."""
     status_proc = _run_git(wt_path, ["status", "--porcelain"], timeout=10.0)
@@ -871,14 +888,7 @@ def _ensure_commit_in_worktree(wt_path: str, etiket: str) -> tuple[bool, str]:
     if add_proc.returncode != 0:
         return False, (add_proc.stderr or add_proc.stdout).strip()
 
-    name_proc = _run_git(wt_path, ["config", "user.name"], timeout=5.0)
-    email_proc = _run_git(wt_path, ["config", "user.email"], timeout=5.0)
-    identity_args: list[str] = []
-    if not name_proc.stdout.strip():
-        identity_args.extend(["-c", "user.name=Baton"])
-    if not email_proc.stdout.strip():
-        identity_args.extend(["-c", "user.email=baton@local"])
-
+    identity_args = _git_identity_args(wt_path)
     commit_proc = _run_git(
         wt_path,
         [*identity_args, "commit", "-m", f"baton({etiket}): task changes"],
@@ -917,7 +927,13 @@ def apply_worktree(
     diff_info = collect_task_diff(meta, task_dir, stat_only=False)
     if not diff_info.get("has_changes"):
         cleaned = (
-            remove_worktree(repo_root, wt_path, branch_name=wt_branch)
+            remove_worktree(
+                repo_root,
+                wt_path,
+                branch_name=wt_branch,
+                etiket=etiket,
+                force_delete_branch=True,
+            )
             if (temizle and not onizle)
             else False
         )
@@ -929,7 +945,13 @@ def apply_worktree(
             "cleaned": cleaned,
         }
 
-    dirty_main = git_dirty_files(repo_root)
+    dirty_main = git_dirty_files(repo_root, strict=True)
+    if dirty_main is None:
+        return {
+            "ok": False,
+            "error_key": "err_apply_conflict",
+            "detail": "git status failed on main repository; refusing to apply.",
+        }
     if dirty_main:
         return {
             "ok": False,
@@ -961,14 +983,68 @@ def apply_worktree(
                 "detail": f"existing untracked target(s): {', '.join(collisions)}",
             }
         real_wt = os.path.realpath(wt_path)
+        real_repo = os.path.realpath(repo_root)
+        untracked_plan: list[tuple[str, str, str | None]] = []
         for rel in untracked:
+            if not rel or os.path.isabs(rel):
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": f"invalid untracked path: {rel}",
+                }
+            norm_rel = os.path.normpath(rel)
+            if norm_rel in (".", "..") or norm_rel.startswith(".." + os.sep):
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": f"untracked path escapes repository: {rel}",
+                }
             src = os.path.join(wt_path, rel)
+            if not os.path.lexists(src):
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": f"untracked source missing: {rel}",
+                }
             if os.path.isdir(src) and not os.path.islink(src):
                 return {
                     "ok": False,
                     "error_key": "err_apply_conflict",
                     "detail": f"untracked directory unsupported in patch mode: {rel}",
                 }
+            dst = os.path.join(repo_root, norm_rel)
+            if os.path.lexists(dst):
+                return {
+                    "ok": False,
+                    "error_key": "err_apply_conflict",
+                    "detail": f"existing untracked target(s): {rel}",
+                }
+            rel_parts = norm_rel.split(os.sep)
+            cur = repo_root
+            for part in rel_parts[:-1]:
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    real_cur = os.path.realpath(cur)
+                    try:
+                        in_repo = (
+                            os.path.commonpath([real_repo, real_cur])
+                            == real_repo
+                        )
+                    except ValueError:
+                        in_repo = False
+                    if not in_repo or not os.path.isdir(real_cur):
+                        return {
+                            "ok": False,
+                            "error_key": "err_apply_conflict",
+                            "detail": f"untracked destination parent escapes repo or is not a dir: {rel}",
+                        }
+                elif os.path.lexists(cur) and not os.path.isdir(cur):
+                    return {
+                        "ok": False,
+                        "error_key": "err_apply_conflict",
+                        "detail": f"untracked destination parent is a file: {rel}",
+                    }
+            symlink_target: str | None = None
             if os.path.islink(src):
                 link_target = os.readlink(src)
                 resolved_target = os.path.realpath(
@@ -984,6 +1060,22 @@ def apply_worktree(
                         "error_key": "err_apply_conflict",
                         "detail": f"symlink escapes worktree: {rel}",
                     }
+                if os.path.isabs(link_target):
+                    # Convert absolute in-worktree symlink to repo-relative so
+                    # --temizle never leaves a dangling link to deleted wt_path.
+                    rel_in_wt = os.path.relpath(resolved_target, real_wt)
+                    dst_target = (
+                        real_repo
+                        if rel_in_wt == "."
+                        else os.path.join(real_repo, rel_in_wt)
+                    )
+                    dst_parent_real = os.path.dirname(
+                        os.path.join(real_repo, norm_rel)
+                    )
+                    symlink_target = os.path.relpath(dst_target, dst_parent_real)
+                else:
+                    symlink_target = link_target
+            untracked_plan.append((src, dst, symlink_target))
         if patch_bytes:
             check_proc = _run_git_bytes(
                 repo_root, ["apply", "--check", "-"], input_bytes=patch_bytes
@@ -1018,16 +1110,14 @@ def apply_worktree(
                         "utf-8", errors="replace"
                     ).strip(),
                 }
-        for rel in untracked:
-            src = os.path.join(wt_path, rel)
-            dst = os.path.join(repo_root, rel)
+        for src, dst, symlink_target in untracked_plan:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
-            if os.path.islink(src):
-                os.symlink(os.readlink(src), dst)
+            if symlink_target is not None:
+                os.symlink(symlink_target, dst)
             else:
                 shutil.copy2(src, dst, follow_symlinks=False)
     else:
-        if not wt_branch:
+        if not wt_branch and not git_head_sha(wt_path):
             return {"ok": False, "error_key": "err_apply_no_worktree"}
         if onizle:
             patch_parts = _run_git_bytes(wt_path, ["diff", "--binary", base_sha])
@@ -1082,10 +1172,64 @@ def apply_worktree(
                 "detail": commit_err,
             }
 
-        if yontem == "merge":
-            merge_cmd = ["merge", "--no-ff", "--no-edit", wt_branch]
+        wt_head_sha = git_head_sha(wt_path)
+        if not wt_head_sha:
+            return {
+                "ok": False,
+                "error_key": "err_apply_conflict",
+                "detail": "could not resolve worktree HEAD commit",
+            }
+        branch_sha: str | None = None
+        if wt_branch:
+            b_proc = _run_git(
+                repo_root,
+                ["rev-parse", "--verify", f"refs/heads/{wt_branch}"],
+                timeout=5.0,
+            )
+            if b_proc.returncode == 0:
+                branch_sha = b_proc.stdout.strip() or None
+
+        identity_args = _git_identity_args(repo_root)
+        if wt_branch and branch_sha == wt_head_sha:
+            if yontem == "merge":
+                merge_cmd = [
+                    *identity_args,
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    wt_branch,
+                ]
+            else:
+                merge_cmd = [*identity_args, "merge", "--squash", wt_branch]
         else:
-            merge_cmd = ["merge", "--squash", wt_branch]
+            if branch_sha and branch_sha != base_sha:
+                anc_proc = _run_git(
+                    repo_root,
+                    ["merge-base", "--is-ancestor", branch_sha, wt_head_sha],
+                    timeout=5.0,
+                )
+                if anc_proc.returncode != 0:
+                    return {
+                        "ok": False,
+                        "error_key": "err_apply_conflict",
+                        "detail": (
+                            f"worktree HEAD ({wt_head_sha[:12]}) diverged from branch "
+                            f"'{wt_branch}' ({branch_sha[:12]}); refusing to drop commits"
+                        ),
+                    }
+            if yontem == "merge":
+                merge_label = etiket or wt_branch or "worktree"
+                merge_cmd = [
+                    *identity_args,
+                    "merge",
+                    "--no-ff",
+                    "-m",
+                    f"Merge worktree '{merge_label}' ({wt_head_sha[:12]})",
+                    wt_head_sha,
+                ]
+            else:
+                merge_cmd = [*identity_args, "merge", "--squash", wt_head_sha]
+
         merge_proc = _run_git(repo_root, merge_cmd, timeout=30.0)
         if merge_proc.returncode != 0:
             git_dir_proc = _run_git(
@@ -1116,7 +1260,13 @@ def apply_worktree(
 
     cleaned = False
     if temizle and not onizle:
-        cleaned = remove_worktree(repo_root, wt_path, branch_name=wt_branch)
+        cleaned = remove_worktree(
+            repo_root,
+            wt_path,
+            branch_name=wt_branch,
+            etiket=etiket,
+            force_delete_branch=True,
+        )
 
     return {
         "ok": True,

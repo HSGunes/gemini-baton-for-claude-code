@@ -11,7 +11,6 @@ import stat
 import subprocess
 import sys
 import threading
-import time
 from typing import Any
 
 from baton import hooks, toplu
@@ -410,7 +409,12 @@ def test_mcp_resources_subscribe_and_tasks_lifecycle(tmp_path: Any) -> None:
     # 2. run_mcp_server üzerinden resources/subscribe -> notifications/resources/updated -> unsubscribe
     in_q: queue.Queue[str | None] = queue.Queue()
     out_lines: list[dict[str, Any]] = []
+    out_lock = threading.Lock()
+    sub_evt = threading.Event()
+    unsub_evt = threading.Event()
+    unsub_done = threading.Event()
     out_evt = threading.Event()
+    extra_notif_evt = threading.Event()
 
     class _QueueIn:
         def readline(self) -> str:
@@ -422,9 +426,16 @@ def test_mcp_resources_subscribe_and_tasks_lifecycle(tmp_path: Any) -> None:
             for ln in s.splitlines():
                 if ln.strip():
                     msg = json.loads(ln)
-                    out_lines.append(msg)
-                    if msg.get("method") == "notifications/resources/updated":
-                        out_evt.set()
+                    with out_lock:
+                        out_lines.append(msg)
+                        if msg.get("id") == 11:
+                            sub_evt.set()
+                        elif msg.get("id") == 12:
+                            unsub_evt.set()
+                        if msg.get("method") == "notifications/resources/updated":
+                            out_evt.set()
+                            if unsub_done.is_set():
+                                extra_notif_evt.set()
             return len(s)
 
     srv_thread = threading.Thread(
@@ -451,14 +462,14 @@ def test_mcp_resources_subscribe_and_tasks_lifecycle(tmp_path: Any) -> None:
         )
         + "\n"
     )
-    time.sleep(0.15)
+    assert sub_evt.wait(timeout=3.0), f"No subscribe response received: {out_lines}"
     baton_kopru.pano_yaz(db_path, anahtar="k1", deger="v1", yazar="claude")
     assert out_evt.wait(timeout=3.0), f"No resource update received: {out_lines}"
-    notifs = [m for m in out_lines if m.get("method") == "notifications/resources/updated"]
+    with out_lock:
+        notifs = [m for m in out_lines if m.get("method") == "notifications/resources/updated"]
     assert notifs[0]["params"]["uri"] == "baton://board"
 
     # Unsubscribe sonrası yeni değişiklik bildirim üretmemeli
-    count_before = len(notifs)
     in_q.put(
         json.dumps(
             {
@@ -470,12 +481,18 @@ def test_mcp_resources_subscribe_and_tasks_lifecycle(tmp_path: Any) -> None:
         )
         + "\n"
     )
-    time.sleep(0.15)
+    assert unsub_evt.wait(timeout=3.0), f"No unsubscribe response received: {out_lines}"
+    with out_lock:
+        count_before = sum(
+            1 for m in out_lines if m.get("method") == "notifications/resources/updated"
+        )
+        unsub_done.set()
     baton_kopru.pano_yaz(db_path, anahtar="k2", deger="v2", yazar="claude")
-    time.sleep(0.2)
+    assert not extra_notif_evt.wait(timeout=0.15), f"Unexpected update after unsubscribe: {out_lines}"
     in_q.put(None)
     srv_thread.join(timeout=3.0)
-    notifs_after = [m for m in out_lines if m.get("method") == "notifications/resources/updated"]
+    with out_lock:
+        notifs_after = [m for m in out_lines if m.get("method") == "notifications/resources/updated"]
     assert len(notifs_after) == count_before
 
 

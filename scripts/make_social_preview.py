@@ -253,7 +253,7 @@ def render_social_preview() -> Image.Image:
         )
 
     cursor_x = (canvas_w - total_w) / 2
-    for index, (node, box_w) in enumerate(zip(FLOW_NODES, box_widths)):
+    for index, (node, box_w) in enumerate(zip(FLOW_NODES, box_widths, strict=False)):
         x0 = cursor_x
         x1 = cursor_x + box_w
         draw.rounded_rectangle(

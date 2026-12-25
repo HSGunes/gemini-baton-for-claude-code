@@ -1,3 +1,5 @@
 #!/bin/sh
-# Plugin launcher: runs the bundled single-file ajan.py with the user's python3.
-exec python3 "$(dirname "$(readlink -f "$0")")/../ajan.py" "$@"
+# Plugin launcher: runs the bundled ajan.py facade (baton/ package) with the user's python3.
+set -e
+SELF=$(readlink -f "$0" 2>/dev/null || python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$0")
+exec python3 "$(dirname "$SELF")/../ajan.py" "$@"

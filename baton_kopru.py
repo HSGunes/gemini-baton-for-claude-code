@@ -227,6 +227,27 @@ def _enable_wal_safe(conn: sqlite3.Connection) -> None:
             raise
 
 
+def _is_schema_current_readonly(conn: sqlite3.Connection) -> bool:
+    """Yazma kilidi almadan veritabanı şemasının güncel olduğunu doğrular."""
+    try:
+        tables = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        if not {"mesajlar", "mesaj_okuma", "sorular", "pano"}.issubset(tables):
+            return False
+        info_rows = conn.execute("PRAGMA table_info(pano)").fetchall()
+        cols = {str(r[1]) for r in info_rows}
+        if "proje" not in cols:
+            return False
+        pk_cols = {str(r[1]) for r in info_rows if int(r[5] or 0) > 0}
+        return pk_cols == {"proje", "anahtar"}
+    except sqlite3.Error:
+        return False
+
+
 @contextmanager
 def _db_conn(
     db_path: str, *, write: bool = False
@@ -248,8 +269,16 @@ def _db_conn(
                 st = os.stat(abs_db)
                 db_key = (abs_db, st.st_ino)
                 if st.st_size == 0 or db_key not in _INITIALIZED_DBS:
-                    _enable_wal_safe(conn)
-                    _ensure_schema(conn, db_key, force=True)
+                    if (
+                        existed
+                        and st.st_size > 0
+                        and not write
+                        and _is_schema_current_readonly(conn)
+                    ):
+                        _INITIALIZED_DBS.add(db_key)
+                    else:
+                        _enable_wal_safe(conn)
+                        _ensure_schema(conn, db_key, force=True)
         if write:
             conn.execute("BEGIN IMMEDIATE")
         try:
@@ -449,7 +478,7 @@ def mesajlari_oku(
                     continue
                 if not reader or it["alici"] == reader:
                     direct_ids.append(it["id"])
-                if reader:
+                elif reader:
                     read_pairs.append((it["id"], reader))
             if read_pairs:
                 conn.executemany(
@@ -463,6 +492,65 @@ def mesajlari_oku(
                     direct_ids,
                 )
     return items
+
+
+def mesajlari_okundu_isaretle(
+    db_path: str, mesaj_ids: list[int], okuyucu: str = ""
+) -> int:
+    """Belirtilen mesajlar.id kayıtlarını okundu olarak işaretler ve etkilenen kimlik sayısını döner."""
+    if not mesaj_ids or not os.path.isfile(db_path):
+        return 0
+    clean_ids: list[int] = []
+    seen: set[int] = set()
+    for mid in mesaj_ids:
+        if mid is None or isinstance(mid, bool):
+            continue
+        try:
+            imid = int(mid)
+        except (ValueError, TypeError):
+            continue
+        if imid not in seen:
+            seen.add(imid)
+            clean_ids.append(imid)
+    if not clean_ids:
+        return 0
+
+    reader = (okuyucu or "").strip()
+    affected: set[int] = set()
+    chunk_size = 500
+    with _db_conn(db_path, write=True) as conn:
+        for i in range(0, len(clean_ids), chunk_size):
+            chunk = clean_ids[i : i + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            rows = conn.execute(
+                f"SELECT id, alici, okundu FROM mesajlar WHERE id IN ({placeholders})",
+                chunk,
+            ).fetchall()
+            if not rows:
+                continue
+            if reader:
+                for r in rows:
+                    mid = int(r["id"])
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO mesaj_okuma (mesaj_id, okuyucu) VALUES (?, ?)",
+                        (mid, reader),
+                    )
+                    if cur.rowcount and cur.rowcount > 0:
+                        affected.add(mid)
+            direct_candidates = [
+                int(r["id"])
+                for r in rows
+                if int(r["okundu"] or 0) == 0
+                and (not reader or str(r["alici"]) == reader)
+            ]
+            if direct_candidates:
+                d_ph = ",".join("?" for _ in direct_candidates)
+                conn.execute(
+                    f"UPDATE mesajlar SET okundu = 1 WHERE id IN ({d_ph}) AND (alici = ? OR ? = '')",
+                    [*direct_candidates, reader, reader],
+                )
+                affected.update(direct_candidates)
+    return len(affected)
 
 
 def pano_yaz(
@@ -964,10 +1052,7 @@ def kopru_temizle(
             WHERE zaman < ?
               AND (
                   okundu = 1
-                  OR (
-                      alici = 'hepsi'
-                      AND EXISTS (SELECT 1 FROM mesaj_okuma mo WHERE mo.mesaj_id = mesajlar.id)
-                  )
+                  OR EXISTS (SELECT 1 FROM mesaj_okuma mo WHERE mo.mesaj_id = mesajlar.id)
               )
             """,
             (cutoff_iso,),
@@ -1226,6 +1311,12 @@ def claude_danis_calistir(
     cwd: str | None = None
     extra_add_dirs: list[str] = []
     if calisma_dizini and calisma_dizini.strip():
+        if "\x00" in calisma_dizini:
+            err = _t(
+                "Geçersiz çalışma dizini (NUL baytı içeremez).",
+                "Invalid working directory (cannot contain NUL byte).",
+            )
+            return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
         cand = os.path.abspath(os.path.expanduser(calisma_dizini.strip()))
         if not os.path.isdir(cand):
             err = (
@@ -1253,6 +1344,26 @@ def claude_danis_calistir(
         if fallback_model and fallback_model.strip()
         else os.environ.get("BATON_CLAUDE_FALLBACK_MODEL", "").strip()
     )
+    clean_oturum_id = oturum_id.strip() if isinstance(oturum_id, str) else ""
+    for param_name, raw_val, clean_val in (
+        ("model", model, chosen_model),
+        ("effort", effort, chosen_effort),
+        ("fallback_model", fallback_model, chosen_fallback),
+        ("oturum_id", oturum_id, clean_oturum_id),
+    ):
+        if (isinstance(raw_val, str) and "\x00" in raw_val) or (
+            clean_val
+            and (
+                clean_val.startswith("-")
+                or "\x00" in clean_val
+                or any(ch.isspace() for ch in clean_val)
+            )
+        ):
+            err = _t(
+                f"Geçersiz {param_name} parametresi ('-' ile başlayamaz, boşluk/NUL içeremez): {clean_val or raw_val!r}",
+                f"Invalid {param_name} parameter (cannot start with '-' or contain whitespace/NUL): {clean_val or raw_val!r}",
+            )
+            return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
     eff_budget: float | None = max_budget_usd
     if eff_budget is None:
         raw_b = os.environ.get("BATON_CLAUDE_MAX_BUDGET_USD", "").strip()
@@ -1306,8 +1417,8 @@ def claude_danis_calistir(
     ]
     for ad in extra_add_dirs:
         cmd.extend(["--add-dir", ad])
-    if oturum_id and oturum_id.strip():
-        cmd.extend(["--resume", oturum_id.strip()])
+    if clean_oturum_id:
+        cmd.extend(["--resume", clean_oturum_id])
     elif not oturum_kaydet:
         cmd.append("--no-session-persistence")
     if eff_budget is not None and float(eff_budget) > 0:
@@ -1324,12 +1435,22 @@ def claude_danis_calistir(
     stdout_text = ""
     stderr_text = ""
 
+    def _kill_pg(p: subprocess.Popen[str]) -> None:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except OSError:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
     try:
         if callable(progress_cb):
             proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
                 env=child_env,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -1353,32 +1474,31 @@ def claude_danis_calistir(
             deadline = t0 + eff_timeout
             prog_step = max(0.05, float(progress_interval))
             timed_out = False
-            while not done_evt.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    timed_out = True
+            try:
+                while not done_evt.is_set():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        timed_out = True
+                        _kill_pg(proc)
+                        reader_thread.join(timeout=2.0)
+                        break
+                    if done_evt.wait(min(prog_step, remaining)):
+                        break
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except OSError:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                    reader_thread.join(timeout=2.0)
-                    break
-                if done_evt.wait(min(prog_step, remaining)):
-                    break
-                try:
-                    progress_cb(
-                        round(time.monotonic() - t0, 2),
-                        eff_timeout,
-                        _t(
-                            "Claude danışmanlığı bekleniyor...",
-                            "Waiting for Claude consultation...",
-                        ),
-                    )
-                except Exception:
-                    pass
+                        progress_cb(
+                            round(time.monotonic() - t0, 2),
+                            eff_timeout,
+                            _t(
+                                "Claude danışmanlığı bekleniyor...",
+                                "Waiting for Claude consultation...",
+                            ),
+                        )
+                    except Exception:
+                        pass
+            except BaseException:
+                _kill_pg(proc)
+                reader_thread.join(timeout=2.0)
+                raise
             if timed_out:
                 raise subprocess.TimeoutExpired(cmd, eff_timeout)
             reader_thread.join(timeout=2.0)
@@ -1386,19 +1506,37 @@ def claude_danis_calistir(
             stdout_text = comm_result["out"]
             stderr_text = comm_result["err"]
         else:
-            run_proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
                 env=child_env,
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=eff_timeout,
+                start_new_session=True,
             )
-            returncode = run_proc.returncode
-            stdout_text = run_proc.stdout or ""
-            stderr_text = run_proc.stderr or ""
+            try:
+                out, err = proc.communicate(timeout=eff_timeout)
+            except subprocess.TimeoutExpired:
+                _kill_pg(proc)
+                try:
+                    proc.communicate(timeout=2.0)
+                except Exception:
+                    pass
+                raise
+            except BaseException:
+                _kill_pg(proc)
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    pass
+                raise
+            returncode = proc.returncode if proc.returncode is not None else 1
+            stdout_text = out or ""
+            stderr_text = err or ""
     except subprocess.TimeoutExpired:
         err = (
             f"Claude advisory call timed out ({eff_timeout}s)."
@@ -1669,6 +1807,9 @@ _LIST_SKIP_DIRS = frozenset(
 )
 
 
+_DIZIN_LISTELE_MAX_SCAN = 10_000
+
+
 def dizin_listele_oku(
     state_root: str,
     etiket: str = "",
@@ -1686,7 +1827,16 @@ def dizin_listele_oku(
     pat = (desen or "").strip()
     req_dir = (dizin or "").strip()
 
+    if "\x00" in req_dir or "\x00" in pat:
+        return {
+            "hata": _t(
+                "Geçersiz dizin veya desen (NUL baytı içeremez).",
+                "Invalid directory or pattern (cannot contain NUL byte).",
+            )
+        }
+
     target_roots: list[str] = []
+    allowed_roots: list[str] | None = None
     if etiket and etiket.strip():
         loaded = _load_task_meta(state_root, etiket.strip())
         if loaded is None:
@@ -1697,14 +1847,17 @@ def dizin_listele_oku(
             }
         _, meta = loaded
         allowed_raw = list(meta.get("yaz") or []) + list(meta.get("oku") or [])
-        allowed_roots: list[str] = []
+        allowed_roots = []
         seen_a: set[str] = set()
         for p in allowed_raw:
-            if not isinstance(p, str) or not p.strip():
+            if not isinstance(p, str) or not p.strip() or "\x00" in p:
                 continue
-            abs_p = os.path.abspath(os.path.expanduser(p.strip()))
-            real_p = os.path.realpath(abs_p)
-            if real_p not in seen_a and os.path.isdir(abs_p):
+            try:
+                abs_p = os.path.abspath(os.path.expanduser(p.strip()))
+                real_p = os.path.realpath(abs_p)
+            except (ValueError, OSError):
+                continue
+            if real_p not in seen_a and os.path.isdir(real_p):
                 seen_a.add(real_p)
                 allowed_roots.append(real_p)
         if not allowed_roots:
@@ -1715,8 +1868,16 @@ def dizin_listele_oku(
                 )
             }
         if req_dir:
-            cand_abs = os.path.abspath(os.path.expanduser(req_dir))
-            cand_real = os.path.realpath(cand_abs)
+            try:
+                cand_abs = os.path.abspath(os.path.expanduser(req_dir))
+                cand_real = os.path.realpath(cand_abs)
+            except (ValueError, OSError) as e:
+                return {
+                    "hata": _t(
+                        f"Geçersiz dizin yolu: {e}",
+                        f"Invalid directory path: {e}",
+                    )
+                }
             if not any(
                 _izinler.path_covers(ar, cand_real) for ar in allowed_roots
             ):
@@ -1744,7 +1905,17 @@ def dizin_listele_oku(
                     "dizin parameter is required when no task tag is set.",
                 )
             }
-        cand_real = os.path.realpath(os.path.abspath(os.path.expanduser(req_dir)))
+        try:
+            cand_real = os.path.realpath(
+                os.path.abspath(os.path.expanduser(req_dir))
+            )
+        except (ValueError, OSError) as e:
+            return {
+                "hata": _t(
+                    f"Geçersiz dizin yolu: {e}",
+                    f"Invalid directory path: {e}",
+                )
+            }
         if not os.path.isdir(cand_real):
             return {
                 "hata": _t(
@@ -1756,21 +1927,47 @@ def dizin_listele_oku(
 
     dosyalar: list[str] = []
     kirpildi = False
+    scanned = 0
+    max_scan = _DIZIN_LISTELE_MAX_SCAN
     for root_dir in target_roots:
         for cur_root, dirnames, filenames in os.walk(root_dir, followlinks=False):
             rel_dir = os.path.relpath(cur_root, root_dir)
             depth = 0 if rel_dir == "." else rel_dir.count(os.sep) + 1
-            dirnames[:] = sorted(
-                d
-                for d in dirnames
-                if d not in _LIST_SKIP_DIRS and not d.startswith(".")
-            )
-            if depth >= depth_cap:
+            kept_dirs: list[str] = []
+            for d in sorted(dirnames):
+                scanned += 1
+                if scanned > max_scan:
+                    kirpildi = True
+                    break
+                if d in _LIST_SKIP_DIRS or d.startswith("."):
+                    continue
+                if os.path.islink(os.path.join(cur_root, d)):
+                    continue
+                kept_dirs.append(d)
+            if kirpildi:
                 dirnames[:] = []
+                break
+            dirnames[:] = [] if depth >= depth_cap else kept_dirs
             for fn in sorted(filenames):
+                scanned += 1
+                if scanned > max_scan:
+                    kirpildi = True
+                    break
                 if fn.startswith("."):
                     continue
                 full_p = os.path.join(cur_root, fn)
+                if os.path.islink(full_p):
+                    if not os.path.exists(full_p):
+                        continue
+                    try:
+                        real_target = os.path.realpath(full_p)
+                    except (ValueError, OSError):
+                        continue
+                    if allowed_roots is not None and not any(
+                        _izinler.path_covers(ar, real_target)
+                        for ar in allowed_roots
+                    ):
+                        continue
                 rel_p = fn if rel_dir == "." else os.path.join(rel_dir, fn)
                 if pat and not (
                     fnmatch.fnmatch(fn, pat)
@@ -2342,19 +2539,21 @@ def _build_mcp_tools(
     ]
 
     if rol == "gemini":
+        has_etiket = bool(etiket and etiket.strip())
         # Global agy MCP sunucusu delege edilmiş görev içinde (BATON_DEPTH>=max, etiketsiz)
-        # tekrar yüklendiğinde görev-kapsamlı baton_bridge ile 10 aracı çiftleme.
+        # tekrar yüklendiğinde görev-kapsamlı baton_bridge ile araçları çiftleme.
         if (
             get_depth() >= get_max_depth()
-            and not (etiket and etiket.strip())
-            and not allow_elicitation
+            and not has_etiket
             and os.environ.get("BATON_CANLI_KOORDINATOR") != "1"
         ):
             return []
-        active_gemini: list[dict[str, Any]] = [dizin_listele_tool]
+        active_gemini: list[dict[str, Any]] = []
+        if has_etiket:
+            active_gemini.append(dizin_listele_tool)
         has_live_coord = (
             os.environ.get("BATON_CANLI_KOORDINATOR") == "1"
-            or bool(etiket and etiket.strip())
+            or has_etiket
             or allow_elicitation
         )
         if has_live_coord:
@@ -3459,6 +3658,9 @@ def handle_mcp_request(
     params = req.get("params") if isinstance(req.get("params"), dict) else {}
     eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
 
+    if method is None and req_id is not None and ("result" in req or "error" in req):
+        return None
+
     if method == "notifications/initialized" or (
         isinstance(method, str) and method.startswith("notifications/")
     ):
@@ -4011,6 +4213,7 @@ def run_mcp_server(
 
             elicitation_cb = None
             if client_supports_elicitation:
+                cur_req_id = req.get("id")
 
                 def _elicit(
                     soru: str,
@@ -4018,6 +4221,7 @@ def run_mcp_server(
                     secenekler: list[str],
                     timeout_s: float = DEFAULT_SORU_TIMEOUT,
                     _mode: str = mode,
+                    _req_id: Any = cur_req_id,
                 ) -> dict[str, Any]:
                     nonlocal elicit_counter
                     elicit_counter += 1
@@ -4065,7 +4269,7 @@ def run_mcp_server(
                         if (
                             nxt.get("method") == "notifications/cancelled"
                             and isinstance(nxt.get("params"), dict)
-                            and nxt["params"].get("requestId") == req.get("id")
+                            and nxt["params"].get("requestId") == _req_id
                         ):
                             return {"action": "cancel", "yanit": ""}
                         if (
