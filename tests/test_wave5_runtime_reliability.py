@@ -45,6 +45,11 @@ def _init_repo(repo: Any, *, configure_identity: bool = True) -> str:
         capture_output=True,
     )
     subprocess.run(
+        ["git", "-C", str(repo), "config", "core.autocrlf", "false"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(
         ["git", "-C", str(repo), "config", "user.email", "t@example.com"],
         check=True,
         capture_output=True,
@@ -597,7 +602,7 @@ def test_worktree_reliability_identity_cleanup_conflicts_detached_and_strict_dir
     worktree.create_worktree(repo_noid, wt_noid, br_noid)
     (tmp_path / "wt_noid" / "app.py").write_text("VALUE = 100\n", encoding="utf-8")
 
-    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     for k in ("GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL"):
         monkeypatch.delenv(k, raising=False)

@@ -197,9 +197,20 @@ print(json.dumps({{"result": "HARDENED_OK", "session_id": "s-h1", "total_cost_us
     assert argv[argv.index("--fallback-model") + 1] == "haiku"
     assert "--bare" not in argv
 
-    # Ayrık /tmp/... ve $HOME/... dosyalarında cwd='/' olmamalı, --add-dir eklenmeli
-    cwd_inf, add_dirs = baton_kopru._infer_cwd_and_add_dirs(["/etc/hosts", str(f1)])
-    assert cwd_inf != "/"
+    # Ayrık sistem dosyası ve tmp_path dosyalarında cwd kök dizin olmamalı, --add-dir eklenmeli
+    sys_file = (
+        os.path.join(
+            os.environ.get("WINDIR", r"C:\Windows"),
+            "System32",
+            "drivers",
+            "etc",
+            "hosts",
+        )
+        if os.name == "nt"
+        else "/etc/hosts"
+    )
+    cwd_inf, add_dirs = baton_kopru._infer_cwd_and_add_dirs([sys_file, str(f1)])
+    assert cwd_inf is not None and os.path.dirname(cwd_inf) != cwd_inf
     assert len(add_dirs) == 1
 
 

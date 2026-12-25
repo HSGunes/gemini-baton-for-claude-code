@@ -121,7 +121,7 @@ def test_pano_migration_project_scope_delete_and_prune(tmp_path: Any) -> None:
     baton_kopru.pano_yaz(db_path, "k_g", "val_g", yazar="claude", proje="")
     # Aynı projede güncelleme proje kapsamını korur; farklı projede aynı anahtar birbirini ezmez
     updated = baton_kopru.pano_yaz(db_path, "k_a", "val_a2", yazar="gemini", proje="/repo/alpha")
-    assert updated["proje"] == "/repo/alpha"
+    assert updated["proje"] == os.path.abspath("/repo/alpha")
     baton_kopru.pano_yaz(db_path, "k_a", "val_beta_same_key", yazar="claude", proje="/repo/beta")
     beta_same = baton_kopru.pano_oku(db_path, anahtar="k_a", proje="/repo/beta")
     assert beta_same[0]["deger"] == "val_beta_same_key"

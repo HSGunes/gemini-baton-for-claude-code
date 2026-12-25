@@ -381,7 +381,13 @@ def test_lifecycle_dogrula_exit4_devam_guards_archive_bekle_denetle_and_turkish_
     args = type(
         "Args",
         (),
-        {"etiket": "dq_t", "test": f"{sys.executable} -c 'exit(1)'", "tur": 2, "cwd": None, "zaman_asimi": 5},
+        {
+            "etiket": "dq_t",
+            "test": f'"{sys.executable}" -c "import sys; sys.exit(1)"',
+            "tur": 2,
+            "cwd": None,
+            "zaman_asimi": 5,
+        },
     )()
     with pytest.raises(SystemExit) as exc:
         ajan.cmd_dogrula(args)

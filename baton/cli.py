@@ -3348,6 +3348,15 @@ def cmd_mcp(args: argparse.Namespace) -> None:
 
 
 def main() -> None:
+    if os.name == "nt":
+        for _stream in (sys.stdout, sys.stderr):
+            reconf = getattr(_stream, "reconfigure", None)
+            if callable(reconf):
+                try:
+                    reconf(encoding="utf-8", errors="replace")
+                except Exception:
+                    pass
+
     parser = argparse.ArgumentParser(
         description=mesajlar.tr("help_desc"), prog="baton"
     )

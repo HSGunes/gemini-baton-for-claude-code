@@ -596,7 +596,7 @@ def test_eksik_izin_cikis_2_ve_onerilen_kural(test_env: dict[str, Any]) -> None:
         env=env,
     )
     assert res.returncode == 2
-    assert f"write_file({yaz_yol})" in res.stderr
+    assert f"write_file({os.path.abspath(yaz_yol)})" in res.stderr
     assert f"command({komut})" in res.stderr
 
 
@@ -634,7 +634,7 @@ def test_izin_ekle_yedekleyip_ekler(test_env: dict[str, Any]) -> None:
     # settings.json dosyasının güncellendiğini doğrula
     data = json.loads(settings_path.read_text(encoding="utf-8"))
     allow_rules = data["permissions"]["allow"]
-    assert f"write_file({yaz_yol})" in allow_rules
+    assert f"write_file({os.path.abspath(yaz_yol)})" in allow_rules
     assert f"command({komut})" in allow_rules
 
 
@@ -1143,7 +1143,10 @@ def test_ajan_dil_ingilizce_hata_ve_rapor(test_env: dict[str, Any]) -> None:
     )
     assert res_err.returncode == 2
     assert "Error: Missing permissions in settings.json:" in res_err.stderr
-    assert "write_file(/unauthorized/test/dir)" in res_err.stderr
+    assert (
+        f"write_file({os.path.abspath('/unauthorized/test/dir')})"
+        in res_err.stderr
+    )
     assert "Use '--izin-ekle' flag to automatically add permissions." in res_err.stderr
 
     # 2. Görev dosyası bulunamadı hata mesajı (ajan tarafından üretilen hata ve çıkış kodu 1)
@@ -1341,18 +1344,16 @@ def test_iptal_once_meta_iptal_yazar_sonra_sinyal_gonderir(
         alive_calls["n"] += 1
         return alive_calls["n"] <= 3
 
-    def fake_killpg(pgid: int, sig: int) -> None:
+    def fake_terminate(
+        pid: int | None, *, force: bool = False, include_group: bool = True
+    ) -> None:
         m = ajan.load_meta(str(task_dir))
         observed_statuses.append(m.get("durum") if m else None)
 
-    def fake_kill(pid: int, sig: int) -> None:
-        m = ajan.load_meta(str(task_dir))
-        observed_statuses.append(m.get("durum") if m else None)
+    from baton import _platform
 
     monkeypatch.setattr(ajan, "is_pid_alive", fake_alive)
-    monkeypatch.setattr(os, "getpgid", lambda pid: pid)
-    monkeypatch.setattr(os, "killpg", fake_killpg)
-    monkeypatch.setattr(os, "kill", fake_kill)
+    monkeypatch.setattr(_platform, "terminate_pid_tree", fake_terminate)
 
     args = type("Args", (), {"etiket": "canli_iptal"})()
     ajan.cmd_iptal(args)
@@ -1702,8 +1703,9 @@ def test_is_pid_alive_zombi_ve_cocuk_toplama(tmp_path: Any) -> None:
     while is_pid_alive(child.pid) and time.time() < deadline:
         time.sleep(0.05)
     assert is_pid_alive(child.pid) is False
-    with pytest.raises(ChildProcessError):
-        os.waitpid(child.pid, os.WNOHANG)  # zaten toplanmış olmalı
+    if hasattr(os, "waitpid") and hasattr(os, "WNOHANG"):
+        with pytest.raises(ChildProcessError):
+            os.waitpid(child.pid, os.WNOHANG)  # zaten toplanmış olmalı
 
     # 2. Çocuk olmayan zombi: yalnız /proc/<pid>/stat ile görülebilir (Linux).
     if not os.path.exists("/proc/self/stat"):
@@ -1778,7 +1780,14 @@ def test_dogrula_sifir_tur_ve_calistir_devam_hatasi(test_env: dict[str, Any]) ->
     res_b1 = run_ajan(["baslat", "dogrula_0", "-m", "iş", "--bekle"], env=env)
     assert res_b1.returncode == 0
     res_d0 = run_ajan(
-        ["dogrula", "dogrula_0", "--test", f"{sys.executable} -c 'exit(1)'", "--tur", "0"],
+        [
+            "dogrula",
+            "dogrula_0",
+            "--test",
+            f'"{sys.executable}" -c "import sys; sys.exit(1)"',
+            "--tur",
+            "0",
+        ],
         env=env,
     )
     assert res_d0.returncode == 1
@@ -1797,7 +1806,7 @@ def test_dogrula_sifir_tur_ve_calistir_devam_hatasi(test_env: dict[str, Any]) ->
             "dogrula",
             "dogrula_devam_err",
             "--test",
-            f"{sys.executable} -c 'exit(1)'",
+            f'"{sys.executable}" -c "import sys; sys.exit(1)"',
             "--tur",
             "3",
         ],
@@ -2081,7 +2090,7 @@ def test_ingilizce_alt_komutlar_ve_bayrak_esdegerleri(
             "verify",
             "en_task_1",
             "--test",
-            f"{sys.executable} -c 'exit(1)'",
+            f'"{sys.executable}" -c "import sys; sys.exit(1)"',
             "--rounds",
             "1",
         ],

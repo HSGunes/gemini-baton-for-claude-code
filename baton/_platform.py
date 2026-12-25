@@ -44,11 +44,24 @@ def find_executable(binary: str) -> str | None:
         return None
     bin_s = str(binary).strip()
     found = shutil.which(bin_s)
-    if found:
-        return found
-    if _is_windows() and bin_s.lower().endswith(".py") and os.path.isfile(bin_s):
-        return os.path.abspath(bin_s)
-    return None
+    if _is_windows():
+        pathext = {
+            ext.strip().lower()
+            for ext in os.environ.get(
+                "PATHEXT", ".COM;.EXE;.BAT;.CMD"
+            ).split(";")
+            if ext.strip()
+        }
+        pathext.add(".py")
+        if found:
+            _, ext = os.path.splitext(found)
+            if ext.lower() in pathext:
+                return found
+            return None
+        if bin_s.lower().endswith(".py") and os.path.isfile(bin_s):
+            return os.path.abspath(bin_s)
+        return None
+    return found
 
 
 def resolve_exec_cmd(binary: str) -> list[str]:
@@ -100,13 +113,29 @@ def _is_pid_alive_windows(pid: int) -> bool:
     process_query_limited_info = 0x1000
     still_active = 259
     try:
-        kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-        handle = kernel32.OpenProcess(process_query_limited_info, False, pid)
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        kernel32.OpenProcess.argtypes = [
+            ctypes.c_uint32,
+            ctypes.c_int,
+            ctypes.c_uint32,
+        ]
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+
+        handle = kernel32.OpenProcess(process_query_limited_info, 0, int(pid))
         if not handle:
             return False
         try:
-            exit_code = ctypes.c_ulong(0)
-            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+            exit_code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(
+                handle, ctypes.byref(exit_code)
+            ):
                 return False
             return exit_code.value == still_active
         finally:
