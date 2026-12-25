@@ -29,7 +29,7 @@ Use `baton-relay:ajan-yonetici` (implementation: `/baton-relay:devret <task>`, r
 6. **Cancel / clean / stats**: `baton iptal TAG` (running tasks only, else exit 1), `baton temizle --gun 7` (also removes old worktrees and bridge rows), `baton istatistik [--hatalar]` (`stats --errors`) for success, model, error-category, and denied-action metrics.
 
 ## Rules & Tokens
-- Gemini writes the code (preserving Claude quota); `ajan-yonetici` stays on `sonnet` (use Opus only when requested).
+- Gemini writes the code (preserving Claude quota); `ajan-yonetici` inherits the active session model (`model: inherit`; pass an explicit model alias only when overriding).
 - Do not run `baton izle` or `baton izle --tumu` from Claude tool calls (they are for interactive human terminals); use `baton rapor` instead of reading full `yanit.md` for standard implementation tasks.
 - Prefer `baton devam` for same-topic follow-ups (typically up to 3–4 rounds) to keep session context; compact with `baton sikistir` or hand off via `baton aktar` / a fresh task only when rounds pile up or the topic changes.
 - Tasks touching distinct files (or using `--worktree`) can run in parallel; avoid overlapping in-place writes.

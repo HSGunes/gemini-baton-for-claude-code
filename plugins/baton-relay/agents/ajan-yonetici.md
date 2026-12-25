@@ -3,7 +3,7 @@ name: ajan-yonetici
 description: Delegates implementation or read-only review work to a Gemini sub-agent (baton/ajan CLI). Writes a goal/contract-focused brief, launches, waits, runs verification itself, and returns a concise evidence-backed summary while preserving main context.
 tools: Bash, Read, Grep, Glob, Write
 disallowedTools: Edit, NotebookEdit
-model: sonnet
+model: inherit
 maxTurns: 25
 effort: medium
 ---

@@ -4383,7 +4383,7 @@ def test_plugin_yonergeleri_hedef_odakli_ve_tutarli() -> None:
         assert plugin_meta[url_key].startswith("https://")
     assert os.path.isfile(os.path.join(repo_root, "PRIVACY.md"))
 
-    assert "model: sonnet" in agent_md
+    assert "model: inherit" in agent_md
     assert "never" in agent_md.lower()
     assert "--izin-ekle" in agent_md
     assert "--gecici-izin" in agent_md
