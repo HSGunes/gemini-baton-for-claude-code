@@ -485,16 +485,22 @@ def test_ortam_update_meta_pid_starttime_idle_and_etiket(
         assert ortam.gorev_canli({"pid": my_pid, "pid_starttime": my_st + 12345}) is False
         assert ortam.gorev_canli({"bekci_pid": my_pid, "bekci_starttime": my_st + 12345}) is False
 
-    # Spaces & parentheses in /proc/<pid>/stat comm field
+    # Spaces & parentheses in /proc/<pid>/stat comm field (works on macOS too)
     fake_fields = ["S"] + [str(i) for i in range(4, 22)] + ["987654321", "0"]
     fake_stat = f"4242 (weird (proc) name) {' '.join(fake_fields)}\n"
     orig_open = open
+    orig_isdir = os.path.isdir
 
     def _fake_open(path: Any, *args: Any, **kwargs: Any) -> Any:
         if str(path) == "/proc/4242/stat":
             return io.StringIO(fake_stat)
         return orig_open(path, *args, **kwargs)
 
+    monkeypatch.setattr(
+        ortam.os.path,
+        "isdir",
+        lambda p: True if str(p) == "/proc" else orig_isdir(p),
+    )
     monkeypatch.setattr("builtins.open", _fake_open)
     assert ortam._read_proc_starttime(4242) == 987654321
     monkeypatch.undo()

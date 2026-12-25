@@ -2,17 +2,76 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import datetime
+import hashlib
 import json
 import os
 import re
 import shutil
 import subprocess
 import tempfile
-from typing import Any
+from typing import Any, Iterator
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 WORKTREE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 WORKTREE_AUTO = "__AUTO__"
+
+
+@contextmanager
+def _repo_git_lock(repo_or_wt: str) -> Iterator[None]:
+    """Serialize mutating git worktree/ref operations on the same repo across parallel workers."""
+    if fcntl is None or not repo_or_wt:
+        yield
+        return
+    common_dir = ""
+    try:
+        p = _run_git(
+            repo_or_wt,
+            ["rev-parse", "--git-common-dir"],
+            timeout=5.0,
+        )
+        if p.returncode == 0 and p.stdout.strip():
+            raw_cd = p.stdout.strip()
+            common_dir = (
+                raw_cd
+                if os.path.isabs(raw_cd)
+                else os.path.normpath(os.path.join(repo_or_wt, raw_cd))
+            )
+    except Exception:
+        common_dir = ""
+    lock_target = common_dir or repo_or_wt
+    key = hashlib.sha256(
+        os.path.realpath(lock_target).encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+    lock_path = os.path.join(tempfile.gettempdir(), f"baton_wt_{key}.lock")
+    fd = None
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except OSError:
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            fd = None
+    try:
+        yield
+    finally:
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _run_git(
@@ -175,33 +234,37 @@ def create_worktree(
     repo_root: str, worktree_dir: str, branch_name: str
 ) -> tuple[str, str]:
     """Create a git worktree at worktree_dir on branch_name (existing or new from HEAD)."""
-    if not git_head_sha(repo_root):
-        raise ValueError("no_head")
-    abs_wt = os.path.abspath(worktree_dir)
-    if _local_branch_exists(repo_root, branch_name):
-        cmd = ["worktree", "add", abs_wt, branch_name]
-    else:
-        cmd = ["worktree", "add", "-b", branch_name, abs_wt, "HEAD"]
-    try:
-        proc = _run_git(repo_root, cmd, timeout=30.0)
-    except Exception as e:
-        raise RuntimeError(str(e)) from e
-    if proc.returncode != 0:
-        err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-        raise RuntimeError(err)
-    return abs_wt, branch_name
+    with _repo_git_lock(repo_root):
+        if not git_head_sha(repo_root):
+            raise ValueError("no_head")
+        abs_wt = os.path.abspath(worktree_dir)
+        if _local_branch_exists(repo_root, branch_name):
+            cmd = ["worktree", "add", abs_wt, branch_name]
+        else:
+            cmd = ["worktree", "add", "-b", branch_name, abs_wt, "HEAD"]
+        try:
+            proc = _run_git(repo_root, cmd, timeout=30.0)
+        except Exception as e:
+            raise RuntimeError(str(e)) from e
+        if proc.returncode != 0:
+            err = (
+                proc.stderr or proc.stdout or f"exit {proc.returncode}"
+            ).strip()
+            raise RuntimeError(err)
+        return abs_wt, branch_name
 
 
 def repair_worktree(repo_root: str, new_worktree_dir: str) -> None:
     """Best-effort repair after moving an archived task directory."""
-    try:
-        _run_git(
-            repo_root,
-            ["worktree", "repair", os.path.abspath(new_worktree_dir)],
-            timeout=10.0,
-        )
-    except Exception:
-        pass
+    with _repo_git_lock(repo_root):
+        try:
+            _run_git(
+                repo_root,
+                ["worktree", "repair", os.path.abspath(new_worktree_dir)],
+                timeout=10.0,
+            )
+        except Exception:
+            pass
 
 
 def _cleanup_checkpoint_refs(repo_root: str, etiket: str) -> None:
@@ -239,30 +302,35 @@ def remove_worktree(
     force_delete_branch: bool = False,
 ) -> bool:
     """Remove a task worktree, prune stale metadata, and safely delete auto-created baton/ branch and checkpoint refs."""
-    abs_wt = os.path.abspath(worktree_dir)
-    tag = (etiket or "").strip()
-    if not tag and os.path.basename(abs_wt) == "worktree":
-        tag = os.path.basename(os.path.dirname(abs_wt))
-    _cleanup_checkpoint_refs(repo_root, tag)
-    try:
-        _run_git(
-            repo_root, ["worktree", "remove", "--force", abs_wt], timeout=15.0
-        )
-    except Exception:
-        pass
-    if os.path.exists(abs_wt):
-        shutil.rmtree(abs_wt, ignore_errors=True)
-    try:
-        _run_git(repo_root, ["worktree", "prune"], timeout=10.0)
-    except Exception:
-        pass
-    if branch_name and branch_name.startswith("baton/"):
-        del_flag = "-D" if force_delete_branch else "-d"
+    with _repo_git_lock(repo_root):
+        abs_wt = os.path.abspath(worktree_dir)
+        tag = (etiket or "").strip()
+        if not tag and os.path.basename(abs_wt) == "worktree":
+            tag = os.path.basename(os.path.dirname(abs_wt))
+        _cleanup_checkpoint_refs(repo_root, tag)
         try:
-            _run_git(repo_root, ["branch", del_flag, branch_name], timeout=5.0)
+            _run_git(
+                repo_root,
+                ["worktree", "remove", "--force", abs_wt],
+                timeout=15.0,
+            )
         except Exception:
             pass
-    return not os.path.exists(abs_wt)
+        if os.path.exists(abs_wt):
+            shutil.rmtree(abs_wt, ignore_errors=True)
+        try:
+            _run_git(repo_root, ["worktree", "prune"], timeout=10.0)
+        except Exception:
+            pass
+        if branch_name and branch_name.startswith("baton/"):
+            del_flag = "-D" if force_delete_branch else "-d"
+            try:
+                _run_git(
+                    repo_root, ["branch", del_flag, branch_name], timeout=5.0
+                )
+            except Exception:
+                pass
+        return not os.path.exists(abs_wt)
 
 
 def remap_paths_to_worktree(
@@ -728,7 +796,10 @@ def create_round_checkpoint(
         ref_name = (
             f"refs/baton/checkpoints/{_sanitize_ref_segment(etiket)}/r{int(tur)}"
         )
-        ur = _run_git(wt_path, ["update-ref", ref_name, commit_sha], timeout=10.0)
+        with _repo_git_lock(wt_path):
+            ur = _run_git(
+                wt_path, ["update-ref", ref_name, commit_sha], timeout=10.0
+            )
         if ur.returncode != 0:
             return None
         return {

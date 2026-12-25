@@ -85,7 +85,10 @@ def _inspect_mcp_server(
                     exp_cmd = os.path.expanduser(cmd_s)
                     if not os.path.exists(exp_cmd):
                         stale_paths.append(exp_cmd)
-                elif shutil.which(cmd_s) is None:
+                elif (
+                    cmd_s not in ("baton", "ajan")
+                    and shutil.which(cmd_s) is None
+                ):
                     stale_paths.append(cmd_s)
             args = entry.get("args")
             if isinstance(args, list):

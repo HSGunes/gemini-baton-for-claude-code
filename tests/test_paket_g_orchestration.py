@@ -280,8 +280,8 @@ print(json.dumps({
     )
     assert r_run.returncode == 1  # t_fail başarısız olduğu için
     run_data = json.loads(r_run.stdout)
-    assert run_data["sonuclar"]["t_a"]["basarili"] is True
-    assert run_data["sonuclar"]["t_b"]["basarili"] is True
+    assert run_data["sonuclar"]["t_a"]["basarili"] is True, run_data["sonuclar"]["t_a"]
+    assert run_data["sonuclar"]["t_b"]["basarili"] is True, run_data["sonuclar"]["t_b"]
     assert run_data["sonuclar"]["t_fail"]["basarili"] is False
     assert run_data["sonuclar"]["t_down"]["durum"] == "atlandi"
     assert "shared.py" in run_data["dosya_cakismalari"]
