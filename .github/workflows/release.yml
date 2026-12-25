@@ -45,8 +45,10 @@ jobs:
           import json
           import os
           import re
+          import sys
           import tomllib
 
+          sys.path.insert(0, os.getcwd())
           import ajan
           import baton
 
