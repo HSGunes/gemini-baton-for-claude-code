@@ -251,6 +251,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "cmd_yonlendir",
             "cmd_gorsel",
             "cmd_medya",
+            "cmd_ses",
             "cmd_arastir",
             "main",
         ),
@@ -306,6 +307,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "validate_resolution",
             "build_media_brief",
             "prepare_medya_config",
+            "prepare_ses_config",
         ),
     ),
     (

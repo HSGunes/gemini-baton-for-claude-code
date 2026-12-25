@@ -376,6 +376,44 @@ def test_medya_and_arastir_cli_e2e(tmp_path: Path) -> None:
     assert r_meta["arastir_ayarlar"]["alanlar"] == ["antigravity.google"]
     assert r_meta["arastir_ayarlar"]["derinlik"] == "derin"
 
+    # 3. baton ses / audio (audio-only shortcut)
+    audio_file = media_dir / "voice_note.mp3"
+    audio_file.write_bytes(b"ID3" + b"\x00" * 32)
+    rs = _run_baton(
+        [
+            "audio",
+            "voice-check",
+            "-f",
+            str(audio_file),
+            "--zaman",
+            "0:00-0:30",
+            "--bekle",
+            "--json",
+        ],
+        env=env,
+        cwd=tmp_path,
+    )
+    assert rs.returncode == 0, f"stdout={rs.stdout}\nstderr={rs.stderr}"
+    s_payload = json.loads(rs.stdout)
+    assert s_payload["gorev_tipi"] == "ses"
+    assert s_payload["durum"] == "bitti"
+    s_meta = json.loads(
+        (tmp_path / "state" / "voice-check" / "meta.json").read_text(encoding="utf-8")
+    )
+    assert s_meta["yaz"] == []
+    assert s_meta["sandbox"] is True
+    assert s_meta["serbest_cikti"] is True
+    assert s_meta["medya_ayarlar"]["transkript"] is True
+
+    # Non-audio file rejected cleanly by baton ses
+    rs_bad = _run_baton(
+        ["ses", "voice-bad", "-f", str(doc)],
+        env=env,
+        cwd=tmp_path,
+    )
+    assert rs_bad.returncode == 1
+    assert "baton medya" in rs_bad.stderr
+
 
 def test_v013_i18n_parity_and_facade_exports() -> None:
     """TR and EN message catalogs remain symmetric and ajan.py re-exports v0.13.0 APIs."""
@@ -383,12 +421,14 @@ def test_v013_i18n_parity_and_facade_exports() -> None:
     for sym in (
         "cmd_gorsel",
         "cmd_medya",
+        "cmd_ses",
         "cmd_arastir",
         "inspect_image",
         "deliver_generated_images",
         "prepare_gorsel_config",
         "classify_media_file",
         "prepare_medya_config",
+        "prepare_ses_config",
         "normalize_domain",
         "prepare_arastir_config",
     ):

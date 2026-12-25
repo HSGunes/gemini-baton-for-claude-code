@@ -697,3 +697,44 @@ def test_expand_user_windows_backslash_style(
     assert medya._expand_user("~\\clip.mp4") == os.path.join(str(tmp_path), "clip.mp4")
     assert arastir._expand_user("~\\docs") == os.path.join(str(tmp_path), "docs")
 
+
+def test_audio_brief_warns_against_subsecond_slicing_and_prepare_ses_config(
+    tmp_path: Path,
+) -> None:
+    """AudioOptions briefs forbid <1s slices and prepare_ses_config validates audio-only files."""
+    clip = tmp_path / "voice.mp3"
+    clip.write_bytes(b"ID3" + b"\x00" * 32)
+    pdf = tmp_path / "doc.pdf"
+    pdf.write_bytes(b"%PDF-1.4\n")
+
+    cfg_en = medya.prepare_ses_config(dosyalar=[str(clip)], lang="en")
+    assert cfg_en["medya_ayarlar"]["transkript"] is True
+    assert "<1s" in cfg_en["brief"]
+    assert "AudioOptions" in cfg_en["brief"]
+
+    cfg_tr = medya.prepare_ses_config(
+        dosyalar=[str(clip)],
+        prompt="Konuşmacının özetini çıkar",
+        lang="tr",
+    )
+    assert cfg_tr["medya_ayarlar"]["transkript"] is False
+    assert "<1s" in cfg_tr["brief"]
+    assert "AudioOptions" in cfg_tr["brief"]
+
+    cfg_tr_force = medya.prepare_ses_config(
+        dosyalar=[str(clip)],
+        prompt="Özetle",
+        transkript=True,
+        lang="tr",
+    )
+    assert cfg_tr_force["medya_ayarlar"]["transkript"] is True
+
+    with pytest.raises(ValueError, match="baton medya"):
+        medya.prepare_ses_config(dosyalar=[str(pdf)], lang="tr")
+
+    with pytest.raises(ValueError, match="baton medya"):
+        medya.prepare_ses_config(dosyalar=[str(pdf)], lang="en")
+
+    with pytest.raises(ValueError):
+        medya.prepare_ses_config(dosyalar=[], lang="en")
+

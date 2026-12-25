@@ -3539,6 +3539,82 @@ def cmd_medya(args: argparse.Namespace) -> None:
         sys.exit(int(code or 0))
 
 
+def cmd_ses(args: argparse.Namespace) -> None:
+    """Ses dosyalarını (.mp3/.wav/.m4a/.aac/.ogg/.opus/.flac) salt-okunur yerel olarak dinler."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    try:
+        ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    if getattr(args, "transkript_yok", False):
+        transkript_opt: bool | None = False
+    elif getattr(args, "transkript", False):
+        transkript_opt = True
+    else:
+        transkript_opt = None
+
+    try:
+        prepared = medya.prepare_ses_config(
+            dosyalar=list(getattr(args, "dosyalar", None) or []),
+            prompt=getattr(args, "mesaj", None),
+            zaman=getattr(args, "zaman", None),
+            transkript=transkript_opt,
+            serbest_cikti=not bool(getattr(args, "yapilandirilmis", False)),
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    show_report = bool(getattr(args, "rapor", False))
+    want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
+    ns = argparse.Namespace(
+        etiket=etiket,
+        gorev_dosyalari=None,
+        mesaj=prepared["brief"],
+        sablon=None,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=[],
+        oku=list(prepared["oku_dirs"]),
+        komut=[],
+        sure=getattr(args, "sure", None),
+        sandbox=True,
+        izin_ekle=False,
+        gecici_izin=False,
+        serbest_cikti=bool(prepared["serbest_cikti"]),
+        kopru=False,
+        kopru_yok=bool(getattr(args, "kopru_yok", False)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
+        maks_token=getattr(args, "maks_token", None),
+        sunucu=bool(getattr(args, "sunucu", False)),
+        canli_girdi=False,
+        bekle=want_wait,
+        _force_readonly=True,
+        _meta_extra={
+            "gorev_tipi": "ses",
+            "medya_ayarlar": prepared["medya_ayarlar"],
+        },
+        _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
+        _bekle_return=show_report or as_json,
+        _bekle_sessiz=as_json and (show_report or as_json),
+    )
+    code = cmd_baslat(ns)
+    if show_report or as_json:
+        if as_json:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=True))
+        elif code == 0:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+        sys.exit(int(code or 0))
+
+
 def cmd_arastir(args: argparse.Namespace) -> None:
     """Web araması ve isteğe bağlı yerel kod bağlamıyla kaynaklı salt-okunur araştırma yapar."""
     etiket = args.etiket
@@ -5073,6 +5149,123 @@ def main() -> None:
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
+    # 27b. ses / audio (audio-focused shortcut over native multimodal AudioOptions)
+    p_ses = subparsers.add_parser(
+        "ses",
+        aliases=["audio", "dinle", "listen"],
+        help=mesajlar.tr("help_cmd_ses"),
+        description=mesajlar.tr("help_cmd_ses"),
+    )
+    p_ses.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_ses.add_argument(
+        "-f",
+        "--dosya",
+        "--file",
+        dest="dosyalar",
+        action="append",
+        required=True,
+        help=mesajlar.tr("help_arg_ses_dosya"),
+    )
+    p_ses.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        dest="mesaj",
+        default=None,
+        help=mesajlar.tr("help_arg_mesaj"),
+    )
+    p_ses.add_argument(
+        "--zaman",
+        "--range",
+        dest="zaman",
+        default=None,
+        help=mesajlar.tr("help_arg_medya_zaman"),
+    )
+    p_ses.add_argument(
+        "--transkript",
+        "--transcript",
+        dest="transkript",
+        action="store_true",
+        help=mesajlar.tr("help_arg_medya_transkript"),
+    )
+    p_ses.add_argument(
+        "--transkript-yok",
+        "--no-transcript",
+        dest="transkript_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_ses_transkript_yok"),
+    )
+    p_ses.add_argument(
+        "--yapilandirilmis",
+        "--structured",
+        dest="yapilandirilmis",
+        action="store_true",
+        help=mesajlar.tr("help_arg_yapilandirilmis"),
+    )
+    p_ses.add_argument(
+        "--model", default=None, help=mesajlar.tr("help_arg_model")
+    )
+    p_ses.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_ses.add_argument(
+        "--sure", "--max-time", dest="sure", help=mesajlar.tr("help_arg_sure")
+    )
+    p_ses.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_ses.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_ses.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_ses.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_ses.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_ses.add_argument(
+        "--rapor",
+        "--report",
+        dest="rapor",
+        action="store_true",
+        help=mesajlar.tr("help_cmd_rapor"),
+    )
+    p_ses.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_ses.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
     # 28. arastir / research (grounded web + codebase deep research)
     p_arastir = subparsers.add_parser(
         "arastir",
@@ -5279,6 +5472,10 @@ def main() -> None:
         "img": cmd_gorsel,
         "medya": cmd_medya,
         "media": cmd_medya,
+        "ses": cmd_ses,
+        "audio": cmd_ses,
+        "dinle": cmd_ses,
+        "listen": cmd_ses,
         "arastir": cmd_arastir,
         "research": cmd_arastir,
     }

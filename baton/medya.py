@@ -541,7 +541,9 @@ def _build_read_file_instructions(
             )
             lines.append(
                 f"- **Audio (`AudioOptions`)**: Call `read_file` with `AudioOptions`"
-                f"{time_hint} (advance in <=30 min windows if longer).{tr_part}"
+                f"{time_hint} (read the full clip or coarse multi-second windows up to <=30 min; "
+                "never slice audio into sub-second `<1s` chunks, which can fail with 400 "
+                f"empty/malformed media errors).{tr_part}"
             )
         if "belge" in kind_set:
             res_part = f', `MediaResolution="{cozunurluk}"`' if cozunurluk else ""
@@ -596,7 +598,9 @@ def _build_read_file_instructions(
             )
             lines.append(
                 f"- **Ses (`AudioOptions`)**: `read_file` çağrısında `AudioOptions` kullan"
-                f"{time_hint} (daha uzunsa en fazla 30 dakikalık pencerelerle ilerle).{tr_part}"
+                f"{time_hint} (klibi tek seferde veya çok saniyelik geniş pencerelerle en fazla "
+                "30 dakikalık bloklarda oku; 1 saniyeden küçük `<1s` dilimlere bölme, boş/bozuk "
+                f"medya 400 hatasına yol açabilir).{tr_part}"
             )
         if "belge" in kind_set:
             res_part = f', `MediaResolution="{cozunurluk}"`' if cozunurluk else ""
@@ -844,3 +848,48 @@ def prepare_medya_config(
             "sayfa_adi": norm_sayfa_adi,
         },
     }
+
+
+def prepare_ses_config(
+    *,
+    dosyalar: list[str],
+    prompt: str | None = None,
+    zaman: str | None = None,
+    transkript: bool | None = None,
+    serbest_cikti: bool = True,
+    lang: str | None = None,
+) -> dict[str, Any]:
+    """Validate audio-only files and return ready-to-run Baton task config for `baton ses`."""
+    eff_lang = _resolve_lang(lang)
+    if not dosyalar or not isinstance(dosyalar, (list, tuple)):
+        msg = (
+            "At least one audio file path is required."
+            if eff_lang == "en"
+            else "En az bir ses dosyası yolu gereklidir."
+        )
+        raise ValueError(msg)
+
+    audio_exts = ", ".join(MEDIA_EXTENSIONS["ses"])
+    for path in dosyalar:
+        info = classify_media_file(path)
+        if info["tur"] != "ses":
+            if eff_lang == "en":
+                raise ValueError(
+                    f"`baton ses`/`audio` only accepts audio files ({audio_exts}); "
+                    f"got {info['tur']} ('{info['uzanti']}'). Use `baton medya` for other media types."
+                )
+            raise ValueError(
+                f"`baton ses` yalnızca ses dosyalarını ({audio_exts}) kabul eder; "
+                f"verilen tür: {info['tur']} ('{info['uzanti']}'). Diğer medya türleri için `baton medya` kullanın."
+            )
+
+    has_prompt = isinstance(prompt, str) and bool(prompt.strip())
+    eff_transkript = (not has_prompt) if transkript is None else bool(transkript)
+    return prepare_medya_config(
+        dosyalar=list(dosyalar),
+        prompt=prompt,
+        zaman=zaman,
+        transkript=eff_transkript,
+        serbest_cikti=serbest_cikti,
+        lang=eff_lang,
+    )
