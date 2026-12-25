@@ -300,6 +300,8 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
     (
         medya,
         (
+            "detect_audio_container_issue",
+            "normalize_audio_files",
             "classify_media_file",
             "validate_time_range",
             "validate_page_range",

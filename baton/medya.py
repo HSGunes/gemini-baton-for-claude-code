@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import os
 import re
+import subprocess
+import tempfile
 from typing import Any
 
 from baton import _platform, mesajlar
@@ -140,6 +142,193 @@ def _parse_page_bounds(raw: str) -> tuple[int, int]:
     start = int(m.group(1))
     end = int(m.group(2)) if m.group(2) is not None else start
     return start, end
+
+
+def _subprocess_no_window_kwargs() -> dict[str, Any]:
+    if _platform.IS_WINDOWS and hasattr(subprocess, "CREATE_NO_WINDOW"):
+        return {"creationflags": subprocess.CREATE_NO_WINDOW}
+    return {}
+
+
+def detect_audio_container_issue(path: str) -> str | None:
+    """Detect audio files whose container header causes MIME sniffers to treat them as video.
+
+    For example, Samsung/Android voice recorders write `.m4a` files with an ISO-BMFF
+    `ftyp3gp4`/`ftyp3gp5` major brand (`video/3gpp`), which `read_file(AudioOptions)`
+    rejects unless remuxed/transcoded to a clean audio container.
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(32)
+    except OSError:
+        return None
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12].lower()
+        if brand.startswith((b"3gp", b"3g2")):
+            return "video/3gpp"
+    if len(head) >= 4 and head[:4] == b"\x1a\x45\xdf\xa3":
+        return "video/webm"
+    return None
+
+
+def _is_valid_mp3_bytes(path: str) -> bool:
+    try:
+        if os.path.getsize(path) <= 0:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(4)
+    except OSError:
+        return False
+    if len(head) < 2:
+        return False
+    if head[:3] == b"ID3":
+        return True
+    return head[0] == 0xFF and (head[1] & 0xE0) == 0xE0
+
+
+def _sanitize_stem(path: str, idx: int) -> str:
+    stem = os.path.splitext(os.path.basename(path))[0]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._-")
+    if not cleaned:
+        cleaned = f"audio_{idx}"
+    return cleaned[:48]
+
+
+def normalize_audio_files(
+    files: list[dict[str, Any]],
+    *,
+    staging_dir: str | None = None,
+    lang: str | None = None,
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Transcode mismatched-container audio files (e.g. Samsung 3gpp .m4a) into clean MP3.
+
+    Never modifies the original user file; writes clean copies inside `staging_dir`
+    when `ffmpeg` is available and returns `(updated_files, extra_oku_dirs, notices)`.
+    """
+    eff_lang = _resolve_lang(lang)
+    updated: list[dict[str, Any]] = []
+    extra_oku_dirs: list[str] = []
+    notices: list[str] = []
+    seen_extra: set[str] = set()
+
+    for idx, item in enumerate(files, start=1):
+        if item.get("tur") != "ses":
+            updated.append(item)
+            continue
+
+        src_path = str(item["yol"])
+        issue = detect_audio_container_issue(src_path)
+        if not issue:
+            updated.append(item)
+            continue
+
+        if not staging_dir:
+            updated.append({**item, "kaynak_mime_sorunu": issue})
+            continue
+
+        ffmpeg_bin = _platform.find_executable("ffmpeg")
+        base_name = os.path.basename(src_path)
+        if not ffmpeg_bin:
+            updated.append({**item, "kaynak_mime_sorunu": issue})
+            if eff_lang == "en":
+                notices.append(
+                    f"Warning: '{base_name}' has a {issue} container header that AudioOptions "
+                    "may reject, and `ffmpeg` was not found for automatic MP3 conversion."
+                )
+            else:
+                notices.append(
+                    f"Uyarı: '{base_name}' dosyası AudioOptions'ın reddedebileceği {issue} "
+                    "kapsayıcı başlığı taşıyor; otomatik MP3 dönüşümü için `ffmpeg` bulunamadı."
+                )
+            continue
+
+        staging_abs = os.path.abspath(staging_dir)
+        os.makedirs(staging_abs, exist_ok=True)
+        dst_name = f"{_sanitize_stem(src_path, idx)}_{idx}.mp3"
+        dst_path = os.path.join(staging_abs, dst_name)
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=f".baton_aud_{os.getpid()}_",
+            suffix=".mp3",
+            dir=staging_abs,
+        )
+        os.close(fd)
+        converted_ok = False
+        try:
+            proc = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-loglevel",
+                    "error",
+                    "-i",
+                    src_path,
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-b:a",
+                    "64k",
+                    tmp_path,
+                ],
+                capture_output=True,
+                text=True,
+                timeout=180,
+                **_subprocess_no_window_kwargs(),
+            )
+            if proc.returncode == 0 and _is_valid_mp3_bytes(tmp_path):
+                _platform.atomic_replace(tmp_path, dst_path)
+                converted_ok = True
+        except (OSError, subprocess.TimeoutExpired):
+            converted_ok = False
+        finally:
+            if not converted_ok and os.path.exists(tmp_path):
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
+
+        if converted_ok:
+            new_size = os.path.getsize(dst_path)
+            updated.append(
+                {
+                    "yol": dst_path,
+                    "orijinal_yol": src_path,
+                    "tur": "ses",
+                    "uzanti": ".mp3",
+                    "boyut": new_size,
+                    "donusturuldu": True,
+                    "kaynak_mime_sorunu": issue,
+                }
+            )
+            key = os.path.normcase(staging_abs)
+            if key not in seen_extra:
+                seen_extra.add(key)
+                extra_oku_dirs.append(staging_abs)
+            if eff_lang == "en":
+                notices.append(
+                    f"Info: '{base_name}' had a {issue} container header; prepared a clean "
+                    f"MP3 copy ({_format_size(new_size)}) for AudioOptions without modifying the original."
+                )
+            else:
+                notices.append(
+                    f"Bilgi: '{base_name}' dosyasında {issue} kapsayıcı başlığı algılandı; "
+                    f"orijinale dokunmadan AudioOptions için temiz MP3 kopyası ({_format_size(new_size)}) hazırlandı."
+                )
+        else:
+            updated.append({**item, "kaynak_mime_sorunu": issue})
+            if eff_lang == "en":
+                notices.append(
+                    f"Warning: '{base_name}' has a {issue} container header and automatic "
+                    "ffmpeg MP3 conversion failed; passing original file."
+                )
+            else:
+                notices.append(
+                    f"Uyarı: '{base_name}' dosyasında {issue} başlığı algılandı ancak otomatik "
+                    "ffmpeg MP3 dönüşümü başarısız oldu; orijinal dosya iletiliyor."
+                )
+
+    return updated, extra_oku_dirs, notices
 
 
 def classify_media_file(path: str) -> dict[str, Any]:
@@ -664,7 +853,20 @@ def build_media_brief(
         if tur not in kinds:
             kinds.append(tur)
         label = _KIND_LABELS[eff_lang].get(tur, tur)
-        file_lines.append(f"- `{yol}` ({label}, {_format_size(boyut)})")
+        orig_yol = item.get("orijinal_yol")
+        if orig_yol:
+            if eff_lang == "en":
+                file_lines.append(
+                    f"- `{yol}` ({label}, {_format_size(boyut)}; clean MP3 copy of "
+                    f"`{orig_yol}` — read this path with `read_file`)"
+                )
+            else:
+                file_lines.append(
+                    f"- `{yol}` ({label}, {_format_size(boyut)}; `{orig_yol}` dosyasının "
+                    "temiz MP3 kopyası — `read_file` ile bu yolu oku)"
+                )
+        else:
+            file_lines.append(f"- `{yol}` ({label}, {_format_size(boyut)})")
 
     clean_prompt = (prompt or "").strip()
     clean_sheet = (sayfa_adi or "").strip() or None
@@ -784,6 +986,7 @@ def prepare_medya_config(
     formuller: bool = False,
     sayfa_adi: str | None = None,
     serbest_cikti: bool = True,
+    staging_dir: str | None = None,
     lang: str | None = None,
 ) -> dict[str, Any]:
     """Validate media inputs/options and return ready-to-run Baton task config."""
@@ -811,6 +1014,12 @@ def prepare_medya_config(
     norm_res = validate_resolution(cozunurluk)
     norm_sayfa_adi = (sayfa_adi or "").strip() or None
 
+    classified, extra_oku_dirs, notices = normalize_audio_files(
+        classified,
+        staging_dir=staging_dir,
+        lang=eff_lang,
+    )
+
     oku_dirs: list[str] = []
     seen_dirs: set[str] = set()
     for item in classified:
@@ -819,6 +1028,18 @@ def prepare_medya_config(
         if key not in seen_dirs:
             seen_dirs.add(key)
             oku_dirs.append(parent)
+        orig_yol = item.get("orijinal_yol")
+        if orig_yol:
+            orig_parent = os.path.dirname(str(orig_yol))
+            orig_key = os.path.normcase(os.path.abspath(orig_parent))
+            if orig_key not in seen_dirs:
+                seen_dirs.add(orig_key)
+                oku_dirs.append(orig_parent)
+    for extra_d in extra_oku_dirs:
+        key = os.path.normcase(os.path.abspath(extra_d))
+        if key not in seen_dirs:
+            seen_dirs.add(key)
+            oku_dirs.append(extra_d)
 
     brief = build_media_brief(
         classified,
@@ -837,6 +1058,7 @@ def prepare_medya_config(
         "brief": brief,
         "oku_dirs": oku_dirs,
         "serbest_cikti": bool(serbest_cikti),
+        "uyarilar": notices,
         "medya_ayarlar": {
             "dosyalar": classified,
             "zaman": norm_zaman,
@@ -857,6 +1079,7 @@ def prepare_ses_config(
     zaman: str | None = None,
     transkript: bool | None = None,
     serbest_cikti: bool = True,
+    staging_dir: str | None = None,
     lang: str | None = None,
 ) -> dict[str, Any]:
     """Validate audio-only files and return ready-to-run Baton task config for `baton ses`."""
@@ -891,5 +1114,6 @@ def prepare_ses_config(
         zaman=zaman,
         transkript=eff_transkript,
         serbest_cikti=serbest_cikti,
+        staging_dir=staging_dir,
         lang=eff_lang,
     )

@@ -426,6 +426,8 @@ def test_v013_i18n_parity_and_facade_exports() -> None:
         "inspect_image",
         "deliver_generated_images",
         "prepare_gorsel_config",
+        "detect_audio_container_issue",
+        "normalize_audio_files",
         "classify_media_file",
         "prepare_medya_config",
         "prepare_ses_config",

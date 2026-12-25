@@ -2500,6 +2500,9 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                         os.utime(tdir, (old_t, old_t))
                 else:
                     shutil.rmtree(tdir)
+                media_cache_dir = os.path.join(state_root, ".medya_hazir", entry)
+                if os.path.isdir(media_cache_dir):
+                    shutil.rmtree(media_cache_dir, ignore_errors=True)
                 print(mesajlar.tr("task_deleted", entry=entry))
                 cleaned += 1
         except Exception:
@@ -3475,6 +3478,7 @@ def cmd_medya(args: argparse.Namespace) -> None:
         print(str(e), file=sys.stderr)
         sys.exit(1)
 
+    staging_dir = os.path.join(state_root, ".medya_hazir", etiket)
     try:
         prepared = medya.prepare_medya_config(
             dosyalar=list(getattr(args, "dosyalar", None) or []),
@@ -3487,12 +3491,16 @@ def cmd_medya(args: argparse.Namespace) -> None:
             formuller=bool(getattr(args, "formuller", False)),
             sayfa_adi=getattr(args, "sayfa_adi", None),
             serbest_cikti=not bool(getattr(args, "yapilandirilmis", False)),
+            staging_dir=staging_dir,
         )
     except ValueError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
 
     as_json = bool(getattr(args, "json", False))
+    if not as_json:
+        for notice in prepared.get("uyarilar") or []:
+            print(notice, file=sys.stderr)
     show_report = bool(getattr(args, "rapor", False))
     want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
     ns = argparse.Namespace(
@@ -3556,6 +3564,7 @@ def cmd_ses(args: argparse.Namespace) -> None:
     else:
         transkript_opt = None
 
+    staging_dir = os.path.join(state_root, ".medya_hazir", etiket)
     try:
         prepared = medya.prepare_ses_config(
             dosyalar=list(getattr(args, "dosyalar", None) or []),
@@ -3563,12 +3572,16 @@ def cmd_ses(args: argparse.Namespace) -> None:
             zaman=getattr(args, "zaman", None),
             transkript=transkript_opt,
             serbest_cikti=not bool(getattr(args, "yapilandirilmis", False)),
+            staging_dir=staging_dir,
         )
     except ValueError as e:
         print(str(e), file=sys.stderr)
         sys.exit(1)
 
     as_json = bool(getattr(args, "json", False))
+    if not as_json:
+        for notice in prepared.get("uyarilar") or []:
+            print(notice, file=sys.stderr)
     show_report = bool(getattr(args, "rapor", False))
     want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
     ns = argparse.Namespace(

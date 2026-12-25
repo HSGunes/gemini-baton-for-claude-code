@@ -738,3 +738,70 @@ def test_audio_brief_warns_against_subsecond_slicing_and_prepare_ses_config(
     with pytest.raises(ValueError):
         medya.prepare_ses_config(dosyalar=[], lang="en")
 
+
+def test_detect_audio_container_issue_and_normalize_3gpp_m4a(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Samsung 3gpp .m4a and WebM-as-.m4a headers are detected and auto-converted cleanly."""
+    samsung_m4a = tmp_path / "Ses 261215_161244.m4a"
+    samsung_m4a.write_bytes(b"\x00\x00\x00\x18ftyp3gp4\x00\x00\x00\x003gp4isom")
+    normal_m4a = tmp_path / "clean.m4a"
+    normal_m4a.write_bytes(b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A isom")
+    webm_m4a = tmp_path / "weird.m4a"
+    webm_m4a.write_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 24)
+    clean_mp3 = tmp_path / "ok.mp3"
+    clean_mp3.write_bytes(b"ID3" + b"\x00" * 24)
+
+    assert medya.detect_audio_container_issue(str(samsung_m4a)) == "video/3gpp"
+    assert medya.detect_audio_container_issue(str(webm_m4a)) == "video/webm"
+    assert medya.detect_audio_container_issue(str(normal_m4a)) is None
+    assert medya.detect_audio_container_issue(str(clean_mp3)) is None
+
+    staging = tmp_path / "staging"
+
+    # 1. Missing ffmpeg: graceful warning without crashing or mutating original
+    monkeypatch.setattr(medya._platform, "find_executable", lambda _name: None)
+    cfg_no_ff = medya.prepare_ses_config(
+        dosyalar=[str(samsung_m4a)],
+        staging_dir=str(staging),
+        lang="tr",
+    )
+    assert cfg_no_ff["medya_ayarlar"]["dosyalar"][0]["yol"] == str(samsung_m4a)
+    assert cfg_no_ff["medya_ayarlar"]["dosyalar"][0]["kaynak_mime_sorunu"] == "video/3gpp"
+    assert any("ffmpeg" in n for n in cfg_no_ff["uyarilar"])
+
+    # 2. Available ffmpeg (mocked): writes valid MP3 inside staging_dir and updates brief + oku_dirs
+    monkeypatch.setattr(
+        medya._platform,
+        "find_executable",
+        lambda name: "/usr/bin/ffmpeg" if name == "ffmpeg" else None,
+    )
+
+    def _fake_ffmpeg(cmd: list[str], **_kwargs: Any) -> Any:
+        out_path = cmd[-1]
+        Path(out_path).write_bytes(b"ID3\x03\x00\x00\x00\x00\x00\x00" + b"\xff\xfb\x90\x00" * 10)
+
+        class _Res:
+            returncode = 0
+
+        return _Res()
+
+    monkeypatch.setattr(medya.subprocess, "run", _fake_ffmpeg)
+    cfg_conv = medya.prepare_ses_config(
+        dosyalar=[str(samsung_m4a)],
+        staging_dir=str(staging),
+        lang="en",
+    )
+    conv_item = cfg_conv["medya_ayarlar"]["dosyalar"][0]
+    assert conv_item["donusturuldu"] is True
+    assert conv_item["uzanti"] == ".mp3"
+    assert conv_item["orijinal_yol"] == str(samsung_m4a)
+    assert Path(conv_item["yol"]).is_file()
+    assert os.path.normcase(str(staging)) in {
+        os.path.normcase(d) for d in cfg_conv["oku_dirs"]
+    }
+    assert "clean MP3 copy" in cfg_conv["brief"]
+    assert conv_item["yol"] in cfg_conv["brief"]
+    assert any("video/3gpp" in n for n in cfg_conv["uyarilar"])
+
