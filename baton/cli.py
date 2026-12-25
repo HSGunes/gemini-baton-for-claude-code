@@ -16,16 +16,19 @@ from typing import Any
 
 from baton import (
     _platform,
+    arastir,
     bekci,
     denetle,
     doktor,
     gecmis,
+    gorsel,
     hooks,
     istatistik,
     izinler,
     katalog,
     kota,
     kur,
+    medya,
     mesajlar,
     ortam,
     rapor,
@@ -702,6 +705,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     devir_kaynak = getattr(args, "_devir_kaynak", None)
     if devir_kaynak:
         initial_meta["devir_kaynak"] = str(devir_kaynak)
+    meta_extra = getattr(args, "_meta_extra", None)
+    if isinstance(meta_extra, dict):
+        for k_ex, v_ex in meta_extra.items():
+            if k_ex not in initial_meta:
+                initial_meta[k_ex] = v_ex
     if handoff_checkpoints:
         initial_meta["checkpoints"] = handoff_checkpoints
         last_cp = handoff_checkpoints[-1]
@@ -1483,6 +1491,10 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             "kopru_sorulari": kopru_sorulari,
             "kopru_mesajlari": kopru_mesajlari,
         }
+        if meta and meta.get("gorev_tipi"):
+            payload["gorev_tipi"] = meta.get("gorev_tipi")
+        if meta and meta.get("gorsel_sonuc") is not None:
+            payload["gorsel_sonuc"] = meta.get("gorsel_sonuc")
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
 
@@ -1585,6 +1597,13 @@ def cmd_rapor(args: argparse.Namespace) -> None:
     if tasarim:
         print(mesajlar.tr("report_design_notes"))
         print(f"  {tasarim}")
+
+    if isinstance(meta, dict) and isinstance(meta.get("gorsel_sonuc"), dict):
+        g_lines = gorsel.format_gorsel_summary(meta["gorsel_sonuc"])
+        if g_lines:
+            print(mesajlar.tr("report_delivered_images"))
+            for gl in g_lines:
+                print(f"  {gl}")
 
     reddedilen = rapor_data.get("reddedilen_eylemler")
     if not reddedilen and isinstance(meta, dict):
@@ -3366,6 +3385,230 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     cmd_baslat(ns)
 
 
+def cmd_gorsel(args: argparse.Namespace) -> None:
+    """Nano Banana (image-generator) ile salt-okunur sandbox içinde görsel üretir veya düzenler."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    try:
+        ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        prepared = gorsel.prepare_gorsel_config(
+            etiket,
+            prompt=str(getattr(args, "mesaj", "") or ""),
+            cikti=getattr(args, "cikti", None),
+            referanslar=list(getattr(args, "referans", None) or []),
+            oran=getattr(args, "oran", None),
+            seffaf=bool(getattr(args, "seffaf", False)),
+            stil=getattr(args, "stil", None),
+            adet=int(getattr(args, "adet", 1)),
+            hedef_format=str(getattr(args, "format", "otomatik") or "otomatik"),
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    show_report = bool(getattr(args, "rapor", False))
+    want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
+    ns = argparse.Namespace(
+        etiket=etiket,
+        gorev_dosyalari=None,
+        mesaj=prepared["brief"],
+        sablon=None,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=[],
+        oku=list(prepared["oku_dirs"]),
+        komut=[],
+        sure=getattr(args, "sure", None),
+        sandbox=True,
+        izin_ekle=False,
+        gecici_izin=False,
+        serbest_cikti=False,
+        kopru=False,
+        kopru_yok=bool(getattr(args, "kopru_yok", False)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
+        maks_token=getattr(args, "maks_token", None),
+        sunucu=bool(getattr(args, "sunucu", False)),
+        canli_girdi=False,
+        bekle=want_wait,
+        _force_readonly=True,
+        _meta_extra={
+            "gorev_tipi": "gorsel",
+            "gorsel_ayarlar": prepared["gorsel_ayarlar"],
+        },
+        _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
+        _bekle_return=want_wait,
+        _bekle_sessiz=as_json and want_wait,
+    )
+    code = cmd_baslat(ns)
+    if not want_wait:
+        return
+    if as_json:
+        cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=True))
+        sys.exit(int(code or 0))
+    task_dir = os.path.join(state_root, etiket)
+    meta = ortam.load_meta(task_dir) or {}
+    if show_report:
+        cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+    elif isinstance(meta.get("gorsel_sonuc"), dict):
+        for line in gorsel.format_gorsel_summary(meta["gorsel_sonuc"]):
+            print(line)
+    sys.exit(int(code or 0))
+
+
+def cmd_medya(args: argparse.Namespace) -> None:
+    """Video, ses, PDF/Office belge, e-tablo veya görselleri yerel çoklu ortamla salt-okunur analiz eder."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    try:
+        ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        prepared = medya.prepare_medya_config(
+            dosyalar=list(getattr(args, "dosyalar", None) or []),
+            prompt=getattr(args, "mesaj", None),
+            zaman=getattr(args, "zaman", None),
+            sayfa=getattr(args, "sayfa", None),
+            fps=getattr(args, "fps", None),
+            cozunurluk=getattr(args, "cozunurluk", None),
+            transkript=bool(getattr(args, "transkript", False)),
+            formuller=bool(getattr(args, "formuller", False)),
+            sayfa_adi=getattr(args, "sayfa_adi", None),
+            serbest_cikti=not bool(getattr(args, "yapilandirilmis", False)),
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    show_report = bool(getattr(args, "rapor", False))
+    want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
+    ns = argparse.Namespace(
+        etiket=etiket,
+        gorev_dosyalari=None,
+        mesaj=prepared["brief"],
+        sablon=None,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=[],
+        oku=list(prepared["oku_dirs"]),
+        komut=[],
+        sure=getattr(args, "sure", None),
+        sandbox=True,
+        izin_ekle=False,
+        gecici_izin=False,
+        serbest_cikti=bool(prepared["serbest_cikti"]),
+        kopru=False,
+        kopru_yok=bool(getattr(args, "kopru_yok", False)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
+        maks_token=getattr(args, "maks_token", None),
+        sunucu=bool(getattr(args, "sunucu", False)),
+        canli_girdi=False,
+        bekle=want_wait,
+        _force_readonly=True,
+        _meta_extra={
+            "gorev_tipi": "medya",
+            "medya_ayarlar": prepared["medya_ayarlar"],
+        },
+        _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
+        _bekle_return=show_report or as_json,
+        _bekle_sessiz=as_json and (show_report or as_json),
+    )
+    code = cmd_baslat(ns)
+    if show_report or as_json:
+        if as_json:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=True))
+        elif code == 0:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+        sys.exit(int(code or 0))
+
+
+def cmd_arastir(args: argparse.Namespace) -> None:
+    """Web araması ve isteğe bağlı yerel kod bağlamıyla kaynaklı salt-okunur araştırma yapar."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    try:
+        ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        prepared = arastir.prepare_arastir_config(
+            konu=str(getattr(args, "mesaj", "") or ""),
+            oku_dirs=list(getattr(args, "oku", None) or []),
+            alanlar=list(getattr(args, "alan", None) or []),
+            odak=getattr(args, "odak", None),
+            derinlik=str(getattr(args, "derinlik", "standart") or "standart"),
+            serbest_cikti=not bool(getattr(args, "yapilandirilmis", False)),
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    show_report = bool(getattr(args, "rapor", False))
+    want_wait = bool(getattr(args, "bekle", False)) or show_report or as_json
+    ns = argparse.Namespace(
+        etiket=etiket,
+        gorev_dosyalari=None,
+        mesaj=prepared["brief"],
+        sablon=None,
+        model=getattr(args, "model", None),
+        orkestra=False,
+        effort=getattr(args, "effort", None),
+        yaz=[],
+        oku=list(prepared["oku_dirs"]),
+        komut=[],
+        sure=getattr(args, "sure", None),
+        sandbox=True,
+        izin_ekle=False,
+        gecici_izin=False,
+        serbest_cikti=bool(prepared["serbest_cikti"]),
+        kopru=False,
+        kopru_yok=bool(getattr(args, "kopru_yok", False)),
+        worktree=None,
+        worktree_yok=True,
+        sonra=[],
+        hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
+        maks_token=getattr(args, "maks_token", None),
+        sunucu=bool(getattr(args, "sunucu", False)),
+        canli_girdi=False,
+        bekle=want_wait,
+        _force_readonly=True,
+        _meta_extra={
+            "gorev_tipi": "arastir",
+            "arastir_ayarlar": prepared["arastir_ayarlar"],
+        },
+        _bekle_zaman_asimi=getattr(args, "zaman_asimi", None),
+        _bekle_return=show_report or as_json,
+        _bekle_sessiz=as_json and (show_report or as_json),
+    )
+    code = cmd_baslat(ns)
+    if show_report or as_json:
+        if as_json:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=True))
+        elif code == 0:
+            cmd_rapor(argparse.Namespace(etiket=etiket, ham=False, json=False))
+        sys.exit(int(code or 0))
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Stdio JSON-RPC 2.0 MCP sunucusunu başlatır."""
     state_root = ortam.get_state_root()
@@ -4551,6 +4794,402 @@ def main() -> None:
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
+    # 26. gorsel / image (Nano Banana image generation & editing)
+    p_gorsel = subparsers.add_parser(
+        "gorsel",
+        aliases=["image", "img"],
+        help=mesajlar.tr("help_cmd_gorsel"),
+        description=mesajlar.tr("help_cmd_gorsel"),
+    )
+    p_gorsel.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_gorsel.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        dest="mesaj",
+        required=True,
+        help=mesajlar.tr("help_arg_mesaj"),
+    )
+    p_gorsel.add_argument(
+        "-o",
+        "--cikti",
+        "--output",
+        dest="cikti",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_cikti"),
+    )
+    p_gorsel.add_argument(
+        "--referans",
+        "--ref",
+        "--reference",
+        dest="referans",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_gorsel_referans"),
+    )
+    p_gorsel.add_argument(
+        "--oran",
+        "--ratio",
+        "--aspect-ratio",
+        dest="oran",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_oran"),
+    )
+    p_gorsel.add_argument(
+        "--seffaf",
+        "--transparent",
+        dest="seffaf",
+        action="store_true",
+        help=mesajlar.tr("help_arg_gorsel_seffaf"),
+    )
+    p_gorsel.add_argument(
+        "--stil",
+        "--style",
+        dest="stil",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_stil"),
+    )
+    p_gorsel.add_argument(
+        "--adet",
+        "--count",
+        dest="adet",
+        type=int,
+        default=1,
+        help=mesajlar.tr("help_arg_gorsel_adet"),
+    )
+    p_gorsel.add_argument(
+        "--format",
+        dest="format",
+        choices=["otomatik", "auto", "png", "jpeg", "jpg", "webp"],
+        default="otomatik",
+        help=mesajlar.tr("help_arg_gorsel_format"),
+    )
+    p_gorsel.add_argument(
+        "--model", default=None, help=mesajlar.tr("help_arg_model")
+    )
+    p_gorsel.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_gorsel.add_argument(
+        "--sure", "--max-time", dest="sure", help=mesajlar.tr("help_arg_sure")
+    )
+    p_gorsel.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_gorsel.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_gorsel.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_gorsel.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_gorsel.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_gorsel.add_argument(
+        "--rapor",
+        "--report",
+        dest="rapor",
+        action="store_true",
+        help=mesajlar.tr("help_cmd_rapor"),
+    )
+    p_gorsel.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_gorsel.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
+    # 27. medya / media (native multimodal analysis)
+    p_medya = subparsers.add_parser(
+        "medya",
+        aliases=["media"],
+        help=mesajlar.tr("help_cmd_medya"),
+        description=mesajlar.tr("help_cmd_medya"),
+    )
+    p_medya.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_medya.add_argument(
+        "-f",
+        "--dosya",
+        "--file",
+        dest="dosyalar",
+        action="append",
+        required=True,
+        help=mesajlar.tr("help_arg_medya_dosya"),
+    )
+    p_medya.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        dest="mesaj",
+        default=None,
+        help=mesajlar.tr("help_arg_mesaj"),
+    )
+    p_medya.add_argument(
+        "--zaman",
+        "--range",
+        dest="zaman",
+        default=None,
+        help=mesajlar.tr("help_arg_medya_zaman"),
+    )
+    p_medya.add_argument(
+        "--sayfa",
+        "--pages",
+        dest="sayfa",
+        default=None,
+        help=mesajlar.tr("help_arg_medya_sayfa"),
+    )
+    p_medya.add_argument(
+        "--fps",
+        dest="fps",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_medya_fps"),
+    )
+    p_medya.add_argument(
+        "--cozunurluk",
+        "--resolution",
+        dest="cozunurluk",
+        default=None,
+        help=mesajlar.tr("help_arg_medya_cozunurluk"),
+    )
+    p_medya.add_argument(
+        "--transkript",
+        "--transcript",
+        dest="transkript",
+        action="store_true",
+        help=mesajlar.tr("help_arg_medya_transkript"),
+    )
+    p_medya.add_argument(
+        "--formuller",
+        "--formulas",
+        dest="formuller",
+        action="store_true",
+        help=mesajlar.tr("help_arg_medya_formuller"),
+    )
+    p_medya.add_argument(
+        "--sayfa-adi",
+        "--sheet",
+        dest="sayfa_adi",
+        default=None,
+        help=mesajlar.tr("help_arg_medya_sayfa_adi"),
+    )
+    p_medya.add_argument(
+        "--yapilandirilmis",
+        "--structured",
+        dest="yapilandirilmis",
+        action="store_true",
+        help=mesajlar.tr("help_arg_yapilandirilmis"),
+    )
+    p_medya.add_argument(
+        "--model", default=None, help=mesajlar.tr("help_arg_model")
+    )
+    p_medya.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_medya.add_argument(
+        "--sure", "--max-time", dest="sure", help=mesajlar.tr("help_arg_sure")
+    )
+    p_medya.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_medya.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_medya.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_medya.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_medya.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_medya.add_argument(
+        "--rapor",
+        "--report",
+        dest="rapor",
+        action="store_true",
+        help=mesajlar.tr("help_cmd_rapor"),
+    )
+    p_medya.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_medya.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
+    # 28. arastir / research (grounded web + codebase deep research)
+    p_arastir = subparsers.add_parser(
+        "arastir",
+        aliases=["research"],
+        help=mesajlar.tr("help_cmd_arastir"),
+        description=mesajlar.tr("help_cmd_arastir"),
+    )
+    p_arastir.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_arastir.add_argument(
+        "-m",
+        "--mesaj",
+        "--message",
+        dest="mesaj",
+        required=True,
+        help=mesajlar.tr("help_arg_mesaj"),
+    )
+    p_arastir.add_argument(
+        "--oku",
+        "--read",
+        dest="oku",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_oku"),
+    )
+    p_arastir.add_argument(
+        "--alan",
+        "--domain",
+        dest="alan",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_arastir_alan"),
+    )
+    p_arastir.add_argument(
+        "--odak",
+        "--focus",
+        dest="odak",
+        default=None,
+        help=mesajlar.tr("help_arg_arastir_odak"),
+    )
+    p_arastir.add_argument(
+        "--derinlik",
+        "--depth",
+        dest="derinlik",
+        default="standart",
+        help=mesajlar.tr("help_arg_arastir_derinlik"),
+    )
+    p_arastir.add_argument(
+        "--yapilandirilmis",
+        "--structured",
+        dest="yapilandirilmis",
+        action="store_true",
+        help=mesajlar.tr("help_arg_yapilandirilmis"),
+    )
+    p_arastir.add_argument(
+        "--model", default=None, help=mesajlar.tr("help_arg_model")
+    )
+    p_arastir.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_arastir.add_argument(
+        "--sure", "--max-time", dest="sure", help=mesajlar.tr("help_arg_sure")
+    )
+    p_arastir.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_arastir.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_arastir.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_arastir.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_arastir.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_arastir.add_argument(
+        "--rapor",
+        "--report",
+        dest="rapor",
+        action="store_true",
+        help=mesajlar.tr("help_cmd_rapor"),
+    )
+    p_arastir.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_arastir.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
     # Dahili bekçi ve kanca işleyicisi
     p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
     p_bekci.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
@@ -4635,6 +5274,13 @@ def main() -> None:
         "sablon": sablon.cmd_sablon,
         "templates": sablon.cmd_sablon,
         "template": sablon.cmd_sablon,
+        "gorsel": cmd_gorsel,
+        "image": cmd_gorsel,
+        "img": cmd_gorsel,
+        "medya": cmd_medya,
+        "media": cmd_medya,
+        "arastir": cmd_arastir,
+        "research": cmd_arastir,
     }
     if args.command in command_handlers:
         command_handlers[args.command](args)

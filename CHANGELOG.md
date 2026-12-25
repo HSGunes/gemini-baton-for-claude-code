@@ -4,6 +4,18 @@ All notable changes to Baton Relay (`baton` / `ajan` CLI and `baton-relay` Claud
 
 ## Unreleased
 
+## 0.13.0 (2026-12-26)
+
+### Added
+- **Nano Banana Image Generation & Editing (`baton gorsel` / `baton image` + `/baton-relay:gorsel`):** Generate and edit visual assets via Antigravity's built-in `image-generator` subagent (Nano Banana) in zero-permission sandboxed mode, with automatic artifact delivery to `--cikti`, pure-stdlib PNG/JPEG/WebP magic-byte and dimension/alpha inspection, optional format conversion, per-round history archival, reference image editing (`--referans`), aspect ratio (`--oran`), transparency (`--seffaf`), style (`--stil`), multi-variant generation (`--adet`), and iterative revisions via `baton devam`.
+- **Native Multimodal Media Analysis (`baton medya` / `baton media` + `/baton-relay:medya`):** Read-only sandboxed analysis of video (`.mp4`/`.webm`/`.mov`), audio (`.mp3`/`.wav`/`.m4a`/`.aac`/`.ogg`/`.opus`/`.flac`), documents (`.pdf`/`.docx`/`.pptx`/`.odt`/`.odp`), spreadsheets (`.xlsx`/`.xls`/`.ods`), and high-resolution images using Gemini's native multimodal `read_file` layers (`--zaman`, `--sayfa`, `--fps`, `--cozunurluk`, `--transkript`, `--formuller`).
+- **Grounded Web & Codebase Deep Research (`baton arastir` / `baton research` + `/baton-relay:arastir`):** Read-only synthesis combining Antigravity's web search / URL reading and optional `--oku` codebase context (`--alan`, `--odak`, `--derinlik`).
+- **Expanded Task Templates & Plugin Slash Commands:** Added 4 new built-in bilingual templates (`gorsel`/`image`, `medya`/`media`, `arastir`/`research`, `web-qa`/`browser`; 8 built-in total) and 3 new plugin commands (`/baton-relay:gorsel`, `/baton-relay:medya`, `/baton-relay:arastir`; 7 plugin commands total).
+
+### Changed
+- Expanded isolated wheel import verification in `.github/workflows/tests.yml` and `.github/workflows/release.yml` to cover all 25 modules (adding `baton.arastir`, `baton.gorsel`, and `baton.medya`).
+- Registered `./commands/gorsel.md`, `./commands/medya.md`, and `./commands/arastir.md` in `plugins/baton-relay/.claude-plugin/plugin.json` and documented all v0.13.0 commands and templates in `README.md` and `README.tr.md`.
+
 ## 0.12.0 (2026-12-25)
 
 ### Added

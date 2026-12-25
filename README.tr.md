@@ -30,6 +30,7 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
 - **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Kapsamlı test paketi (Linux, macOS ve Windows üzerinde 180+ test) sahte `agy`/`claude` ile çalışır.
 - **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`), kapsam-kilitli sandbox dosya listelemesi (`dizin_listele`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
+- **Çok modlu üretim, analiz ve derin araştırma.** Sıfır yazma izinli sandbox modunda Nano Banana görsel üretimi ve düzenlemesi (`baton gorsel` / `image`; otomatik `--cikti` teslimi, referans görsel düzenleme, saf stdlib PNG/JPEG/WebP denetimi ve `baton devam` yinelemeleri), yerel salt-okunur video/ses/PDF/Ofis/tablo/görsel analizi (`baton medya` / `media`) ve kaynaklı web + kod tabanı derin araştırması (`baton arastir` / `research`).
 
 ## Ölçülmüş maliyet
 
@@ -70,7 +71,7 @@ pipx install git+https://github.com/HSGunes/gemini-baton-for-claude-code
 baton --help
 ```
 
-Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, dört komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın. Tek adımlı çapraz platform kurulumu (ortam denetimi, isteğe bağlı MCP köprü kaydı, `--hooks user|project` ve `--config`; yazma veya komut izinlerini hiçbir zaman değiştirmez) için `baton kur` (`baton setup`, önizleme: `--onizle`) çalıştırın.
+Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, alt ajan ve yedi slash komutu: devretme/inceleme/durum için dört komut ile görsel/medya/araştırma için `/baton-relay:gorsel`, `/baton-relay:medya`, `/baton-relay:arastir`); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın. Tek adımlı çapraz platform kurulumu (ortam denetimi, isteğe bağlı MCP köprü kaydı, `--hooks user|project` ve `--config`; yazma veya komut izinlerini hiçbir zaman değiştirmez) için `baton kur` (`baton setup`, önizleme: `--onizle`) çalıştırın.
 
 Sonra Gemini'nin projene yazmasına izin ver; bu her proje için bir kez yapılır ve önce agy'nin `settings.json` dosyasının yedeği alınır:
 
@@ -97,6 +98,9 @@ Claude işi `baton-relay:ajan-yonetici` alt ajanına verir. Alt ajan görev dosy
 | `/baton-relay:incele <konu>` | Salt-okunur ikinci göz inceleme, mimari değerlendirme veya kök neden teşhisi (`--yaz` yok, gerekirse `--serbest-cikti`). |
 | `/baton-relay:karsit-incele [ref\|etiket]` | `baton incele --rapor` ile şüpheci, kanıt odaklı salt-okunur karşıt diff incelemesi. |
 | `/baton-relay:durum` | Son görevlerin, takılma bayraklarının, bekleyen soruların ve ortak panonun kısa özeti. |
+| `/baton-relay:gorsel <istem>` | `baton gorsel` ile sıfır yazma izinli sandbox modunda Nano Banana görsel üretimi ve düzenlemesi (`--cikti` teslimi, `--referans`, `--oran`, `--seffaf`, `--stil`, `--adet`, `baton devam` yinelemeleri). |
+| `/baton-relay:medya <dosya> <soru>` | `baton medya` ile video, ses, PDF/Ofis belgesi, tablo veya yüksek çözünürlüklü görsellerin salt-okunur çok modlu analizi. |
+| `/baton-relay:arastir <konu>` | `baton arastir` ile kaynaklı salt-okunur web ve isteğe bağlı kod tabanı derin araştırması. |
 | Claude'a "bunu Gemini'ye ver" dersin | `ajan` skill'i devreye girer ve Claude döngüyü kendisi yürütür. |
 | Birbirinden bağımsız birkaç iş verirsin | Claude bunları paralel başlatır. Skill, aynı dosyalara dokunan işleri aynı anda çalıştırmamasını söyler. |
 
@@ -146,6 +150,9 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `diff <etiket>` | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
 | `geri-al <etiket>` (`rollback`) | `--tur N` (`--round N`), `--json` (worktree'yi tur checkpoint'ine geri al) |
 | `incele` (`review`) | `--base REF`, `--gorev ETIKET`, `--odak METİN`, `--etiket ETIKET`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (salt-okunur karşıt diff incelemesi) |
+| `gorsel <etiket>` (`image`) | Nano Banana görsel üretimi ve düzenlemesi (`-m İSTEM`, `--cikti YOL`, `--referans DOSYA...`, `--oran`, `--seffaf`, `--stil`, `--adet N`, `--bekle`; sıfır yazma izinli sandbox, stdlib PNG/JPEG/WebP denetimi, isteğe bağlı format dönüşümü, tur arşivi, `devam` yinelemeleri) |
+| `medya <etiket>` (`media`) | yerel çok modlu medya analizi (`-f DOSYA...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--sayfa`, `--fps`, `--cozunurluk`, `--transkript`, `--formuller`, `--bekle`; salt-okunur sandbox: video, ses, PDF/Ofis, tablo, görsel) |
+| `arastir <etiket>` (`research`) | kaynaklı web ve kod tabanı derin araştırması (`-m SORGU`, `--oku DİZİN...`, `--alan ALAN...`, `--odak`, `--derinlik hizli\|standart\|derin`, `--bekle`; salt-okunur) |
 | `denetle <etiket>` (`audit`) | `--siki` (`--strict`), `--json` (test gevşetme, kapsam, silme, maskeli gizli anahtar) |
 | `uygula <etiket>` (`apply`) | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (thinking/cache isabet oranı ve hata dökümü dahil) |
@@ -160,7 +167,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `hooks install\|status\|remove` | dizin politikasına uyumlu Claude Code kanca yöneticisi (`--scope project\|user`, `--dizin`, `--json`) |
 | `toplu <plan>` (`batch`) | bildirimsel paralel DAG yürütücü ve çakışma matrisi (`--es-zamanli N`, `--sunucu`, `--onizle`, `--json`) |
 | `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | paylaşımlı yerel `agy server` yaşam döngüsü (`--json`) |
-| `sablon` (`templates`) | yerleşik (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`) ve `.baton/templates/*.md` görev özeti şablonları (`baslat --sablon`) |
+| `sablon` (`templates`) | 8 yerleşik (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`, `gorsel`/`image`, `medya`/`media`, `arastir`/`research`, `web-qa`/`browser`) ve `.baton/templates/*.md` görev özeti şablonları (`baslat --sablon`) |
 | `kur` (`setup`) | tek adımlı çapraz platform kurulumu (`--onizle`, `--hooks user|project`, `--config`, `--json`; yazma/komut izinlerini değiştirmez) |
 | `izin kontrol` | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | `--yenile` (`--refresh`), `--json` |

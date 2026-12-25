@@ -13,14 +13,23 @@ from baton import sablon
 
 
 def test_list_templates_builtin_tr_and_en(tmp_path: Any) -> None:
-    """Built-in catalog exposes all 4 templates with bilingual descriptions and metadata."""
+    """Built-in catalog exposes all 8 templates with bilingual descriptions and metadata."""
     empty_proj = tmp_path / "empty_proj"
     empty_proj.mkdir()
 
     items_tr = sablon.list_templates(project_root=str(empty_proj), lang="tr")
     items_en = sablon.list_templates(project_root=str(empty_proj), lang="en")
 
-    expected_names = ["incele", "hata-avla", "test-yaz", "belge"]
+    expected_names = [
+        "incele",
+        "hata-avla",
+        "test-yaz",
+        "belge",
+        "gorsel",
+        "medya",
+        "arastir",
+        "web-qa",
+    ]
     assert [t["ad"] for t in items_tr] == expected_names
     assert [t["ad"] for t in items_en] == expected_names
 
@@ -31,9 +40,18 @@ def test_list_templates_builtin_tr_and_en(tmp_path: Any) -> None:
     assert by_tr["hata-avla"]["takma_ad"] == ["bugfix"]
     assert by_tr["test-yaz"]["takma_ad"] == ["tests"]
     assert by_tr["belge"]["takma_ad"] == ["docs"]
+    assert by_tr["gorsel"]["takma_ad"] == ["image"]
+    assert by_tr["medya"]["takma_ad"] == ["media"]
+    assert by_tr["arastir"]["takma_ad"] == ["research"]
+    assert by_tr["web-qa"]["takma_ad"] == ["browser"]
 
     assert by_tr["incele"]["default_readonly"] is True
     assert by_tr["incele"]["default_freeform"] is True
+    assert by_tr["gorsel"]["default_readonly"] is True
+    assert by_tr["gorsel"]["default_freeform"] is False
+    for name in ("medya", "arastir", "web-qa"):
+        assert by_tr[name]["default_readonly"] is True
+        assert by_tr[name]["default_freeform"] is True
     for name in ("hata-avla", "test-yaz", "belge"):
         assert by_tr[name]["default_readonly"] is False
         assert by_tr[name]["default_freeform"] is False
@@ -69,7 +87,7 @@ def test_list_templates_project_discovery_override_and_boundaries(
 
     items = sablon.list_templates(project_root=str(proj), lang="tr")
     by_name = {t["ad"]: t for t in items}
-    assert len(items) == 5
+    assert len(items) == 9
     assert "custom" in by_name
     assert by_name["custom"]["kaynak"] == "proje"
     assert by_name["custom"]["aciklama"] == "Custom Security Check"
@@ -342,6 +360,10 @@ def test_cmd_sablon_liste_goster_json_and_errors(
         "hata-avla",
         "test-yaz",
         "belge",
+        "gorsel",
+        "medya",
+        "arastir",
+        "web-qa",
         "custom",
     }
 

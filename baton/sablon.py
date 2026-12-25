@@ -25,7 +25,16 @@ _FRONTMATTER_KEYS = frozenset(
     }
 )
 
-_BUILTIN_ORDER: tuple[str, ...] = ("incele", "hata-avla", "test-yaz", "belge")
+_BUILTIN_ORDER: tuple[str, ...] = (
+    "incele",
+    "hata-avla",
+    "test-yaz",
+    "belge",
+    "gorsel",
+    "medya",
+    "arastir",
+    "web-qa",
+)
 
 _BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
     "incele": {
@@ -206,6 +215,229 @@ _BUILTIN_TEMPLATES: dict[str, dict[str, Any]] = {
                 "in `acik_konular`.\n"
                 "- Preserve the existing language, structure, and concise tone of the docs without "
                 "unnecessary rewrites."
+            ),
+        },
+    },
+    "gorsel": {
+        "takma_ad": ["image"],
+        "default_readonly": True,
+        "default_freeform": False,
+        "aciklama": {
+            "tr": "Nano Banana ile görsel üretimi ve referans tabanlı düzenleme",
+            "en": "Nano Banana image generation and reference-based visual editing",
+        },
+        "icerik": {
+            "tr": (
+                "# Görev Şablonu: Nano Banana Görsel Üretimi ve Düzenleme\n"
+                "\n"
+                "## Amaç\n"
+                "İstenen görsel varlığı sıfırdan üret veya verilen referans görselleri temel alarak "
+                "düzenle; çıktıyı görsel olarak kendin doğrula ve kesin dosya yollarını raporla.\n"
+                "\n"
+                "## Kapsam ve Sınırlar\n"
+                "- Görsel üretimi ve düzenleme için yalnızca Nano Banana (`image-generator` alt ajanı) "
+                "kullan; **hiçbir kabuk (shell) komutu çalıştırma**.\n"
+                "- Referans görsel verildiyse önce `read_file` ile incele; istenen stil, renk paleti, "
+                "kompozisyon ve koruma kurallarını üretim brifine eksiksiz aktar.\n"
+                "- Proje kaynak kodlarını veya ilgisiz dosyaları kesinlikle değiştirme.\n"
+                "\n"
+                "## Kalite ve Çıktı Standartları\n"
+                "- Üretilen veya düzenlenen her görseli teslim etmeden önce `read_file` ile görsel "
+                "olarak kendin doğrula (kompozisyon, okunaklılık/metin doğruluğu, kadraj, şeffaflık/"
+                "arka plan, bozulma ve brife sadakat); kusur varsa `image-generator` ile yinele.\n"
+                "- Kaydedilen tüm görsellerin **kesin dosya yollarını** raporun `degisen_dosyalar` "
+                "alanında eksiksiz döndür; kalan görsel sınırlamaları veya pürüzleri `acik_konular` "
+                "içinde belirt."
+            ),
+            "en": (
+                "# Task Template: Nano Banana Image Generation & Editing\n"
+                "\n"
+                "## Goal\n"
+                "Generate the requested visual asset or perform reference-based image editing using "
+                "Nano Banana, visually self-verify the output, and return exact saved file paths.\n"
+                "\n"
+                "## Scope & Boundaries\n"
+                "- Use the Nano Banana `image-generator` subagent for all image creation and editing; "
+                "run **zero shell commands**.\n"
+                "- When reference images are provided, inspect them first with `read_file` and carry "
+                "their style, palette, composition, and preservation constraints faithfully into the brief.\n"
+                "- Do not modify project source files or unrelated workspace files.\n"
+                "\n"
+                "## Quality & Output Standards\n"
+                "- Visually self-verify every generated or edited image with `read_file` before "
+                "finishing (composition, legibility/text accuracy, framing, transparency/background, "
+                "artifacts, and fidelity to the brief); iterate via `image-generator` if defects remain.\n"
+                "- Return the **exact saved file paths** of all produced images in `degisen_dosyalar`, "
+                "and note any remaining visual caveats or constraints in `acik_konular`."
+            ),
+        },
+    },
+    "medya": {
+        "takma_ad": ["media"],
+        "default_readonly": True,
+        "default_freeform": True,
+        "aciklama": {
+            "tr": "Video, ses, PDF/Office belgeleri, tablo ve görseller için yerel çok-kipli analiz",
+            "en": "Native multimodal analysis of video, audio, documents, spreadsheets, and images",
+        },
+        "icerik": {
+            "tr": (
+                "# Görev Şablonu: Yerel Çok-Kipli Medya Analizi\n"
+                "\n"
+                "## Amaç\n"
+                "Hedef video (`.mp4`/`.webm`), ses (`.mp3`/`.wav`/`.m4a`/`.ogg`/`.flac`), belge "
+                "(`.pdf`/`.docx`/`.pptx`), hesap tablosu (`.xlsx`/`.ods`) ve görsel dosyalarını "
+                "yerel çok-kipli okuma yetenekleriyle inceleyerek sorulan sorulara kanıta dayalı yanıt ver.\n"
+                "\n"
+                "## Kapsam ve Sınırlar\n"
+                "- Bu görev **salt-okunurdur**: hiçbir kaynak veya medya dosyasını değiştirme.\n"
+                "- Dosyaları doğrudan `read_file` aracının yerel çok-kipli seçenekleriyle (`VideoOptions`, "
+                "`AudioOptions`, `DocumentOptions`, `SpreadsheetOptions`, `ImageOptions`) incele.\n"
+                "- Uzun video/ses kayıtlarında veya çok sayfalı belgelerde önce genel/transkript ya da "
+                "düşük FPS geçişi yap, ardından kritik zaman aralıklarına, sayfalara veya hücre "
+                "aralıklarına odaklan; görmediğin bölümleri tahmin etme.\n"
+                "\n"
+                "## Çıktı ve Kanıt Standartları\n"
+                "- Her bulguyu kesin referanslara bağla: video/ses için **zaman damgası** (`MM:SS`), "
+                "PDF/DOCX/PPTX için **sayfa/slayt numarası**, hesap tabloları için **sayfa adı ve "
+                "hücre/aralık** (`Sayfa1!B4:D12`), görseller için somut görsel bölge.\n"
+                "- Doğrudan gözlemlenen olguları çıkarımlardan ayır; incelenen aralıkları şeffaf biçimde "
+                "belirt ve okunaksız, kesik veya doğrulanamayan kısımları açıkça işaretle."
+            ),
+            "en": (
+                "# Task Template: Native Multimodal Media Analysis\n"
+                "\n"
+                "## Goal\n"
+                "Analyze the target video (`.mp4`/`.webm`), audio (`.mp3`/`.wav`/`.m4a`/`.ogg`/`.flac`), "
+                "documents (`.pdf`/`.docx`/`.pptx`), spreadsheets (`.xlsx`/`.ods`), and images natively "
+                "to deliver accurate, evidence-backed answers.\n"
+                "\n"
+                "## Scope & Boundaries\n"
+                "- This task is **read-only**: do not modify any repository or media files.\n"
+                "- Inspect target files directly using `read_file`'s native multimodal options "
+                "(`VideoOptions`, `AudioOptions`, `DocumentOptions`, `SpreadsheetOptions`, `ImageOptions`).\n"
+                "- For long video/audio or large documents, inspect systematically in windows (e.g., "
+                "transcript/low-FPS overview first, then focused segments, page ranges, or sheet cells); "
+                "never guess unseen sections.\n"
+                "\n"
+                "## Output & Evidence Standards\n"
+                "- Anchor every observation concretely: **timestamps** (`MM:SS`) for video/audio, "
+                "**page/slide numbers** for PDF/DOCX/PPTX, **sheet and cell/range references** "
+                "(e.g., `Sheet1!B4:D12`) for spreadsheets, and specific visual regions for images.\n"
+                "- Separate directly observed facts from inferences, state which ranges/pages/sheets "
+                "were inspected, and explicitly flag illegible, occluded, or unverified parts."
+            ),
+        },
+    },
+    "arastir": {
+        "takma_ad": ["research"],
+        "default_readonly": True,
+        "default_freeform": True,
+        "aciklama": {
+            "tr": "Web ve kod tabanı kaynaklı, atıflı salt-okunur araştırma",
+            "en": "Grounded web and codebase read-only research with citations",
+        },
+        "icerik": {
+            "tr": (
+                "# Görev Şablonu: Web ve Kod Tabanı Araştırması\n"
+                "\n"
+                "## Amaç\n"
+                "Güncel web kaynaklarını ve yerel kod tabanını birlikte tarayarak teknik soruları "
+                "yanıtla, seçenekleri ve sürümler arası farkları karşılaştır, doğrulanmış bir sentez sun.\n"
+                "\n"
+                "## Kapsam ve Sınırlar\n"
+                "- Bu görev **salt-okunurdur**: hiçbir dosyayı düzenleme, oluşturma veya silme.\n"
+                "- Dış kaynaklar için `search_web` ve `read_url_content`, geniş kod tabanı veya "
+                "belge taramaları için yerel okuma araçlarıyla birlikte `research` alt ajanını kullan.\n"
+                "- Hafızaya veya güncel olmayan varsayımlara değil; resmi belgelere, sürüm notlarına "
+                "ve doğrudan okunan kaynak koda dayan.\n"
+                "\n"
+                "## Çıktı ve Kanıt Standartları\n"
+                "- Her dış kaynak iddiasını doğrudan **URL** ile, her kod tabanı gözlemini kesin "
+                "`dosya:satır` (`file:line`) atfıyla destekle.\n"
+                "- Bulguları, ödünleşimleri ve sürüm/uyumluluk ayrıntılarını yapılandırılmış biçimde "
+                "sun; çelişen kaynakları, belirsizlikleri ve doğrulanamayan noktaları ayrı bir bölümde belirt."
+            ),
+            "en": (
+                "# Task Template: Grounded Web & Codebase Research\n"
+                "\n"
+                "## Goal\n"
+                "Investigate the topic across authoritative web sources and the local codebase to "
+                "answer technical questions, compare trade-offs, verify current behavior, and synthesize "
+                "clear, actionable findings.\n"
+                "\n"
+                "## Scope & Boundaries\n"
+                "- This task is **read-only**: do not edit, create, or delete any files.\n"
+                "- Use `search_web` and `read_url_content` for live web verification, and combine "
+                "local code inspection with the `research` subagent for broad codebase or docs surveys.\n"
+                "- Ground every claim in primary sources (official docs, release notes, actual source "
+                "code) rather than stale memory or unverified assumptions.\n"
+                "\n"
+                "## Output & Evidence Standards\n"
+                "- Back every external claim with a direct **URL** citation and every codebase finding "
+                "with exact `file:line` references.\n"
+                "- Present structured findings, trade-offs, and version/compatibility details clearly; "
+                "isolate conflicting sources, unknowns, or unverified claims in a dedicated section."
+            ),
+        },
+    },
+    "web-qa": {
+        "takma_ad": ["browser"],
+        "default_readonly": True,
+        "default_freeform": True,
+        "aciklama": {
+            "tr": "Tarayıcı tabanlı etkileşimli UI testi, görsel denetim, konsol ve ağ hatası incelemesi",
+            "en": "Interactive browser UI playtest, visual inspection, console & network audit",
+        },
+        "icerik": {
+            "tr": (
+                "# Görev Şablonu: Etkileşimli Tarayıcı UI ve Ağ Denetimi (Web QA)\n"
+                "\n"
+                "## Amaç\n"
+                "Hedef web uygulamasında etkileşimli kullanıcı akışlarını test et, arayüzü görsel "
+                "olarak denetle, tarayıcı konsol günlüklerini ve ağ isteklerini inceleyerek işlevsel, "
+                "görsel veya çalışma zamanı hatalarını ortaya çıkar.\n"
+                "\n"
+                "## Kapsam ve Sınırlar\n"
+                "- Kod tabanı açısından bu görev **salt-okunurdur**: hiçbir kaynak kodu veya "
+                "yapılandırma dosyasını düzenleme.\n"
+                "- Antigravity'nin yerleşik tarayıcı araçlarını (`open_browser_url`, "
+                "`capture_browser_screenshot`, `capture_browser_console_logs`, "
+                "`browser_list_network_requests`, `browser_subagent`) kullanarak sayfalarda gezin, "
+                "etkileşim kur, ekran görüntüsü al ve konsol/ağ telemetrisini topla.\n"
+                "- Kapsam içi akışları, düzen/duyarlılık durumlarını ve hata senaryolarını test et.\n"
+                "\n"
+                "## Çıktı ve Kanıt Standartları\n"
+                "- Bulguları önem düzeyine göre sırala (**KRİTİK / YÜKSEK / ORTA / DÜŞÜK**).\n"
+                "- Her bulguyu somut kanıtla destekle: tam URL/rota, yeniden üretim adımları, "
+                "beklenen ve gözlemlenen davranış, ekran görüntüsü/görsel ayrıntılar, konsol hata "
+                "metni ve başarısız ağ isteği durum/URL bilgisi (`4xx`/`5xx`, CORS, yüklenmeyen varlıklar).\n"
+                "- Sorunsuz geçen sayfaları/akışları kısaca özetle; erişilemeyen veya doğrulanamayan "
+                "alanları ayrı bölümde bildir."
+            ),
+            "en": (
+                "# Task Template: Interactive Browser UI & Network QA\n"
+                "\n"
+                "## Goal\n"
+                "Run an interactive browser UI playtest on the target web app—exercising user flows, "
+                "performing visual inspection, and auditing browser console logs and network requests "
+                "to uncover functional, layout, or runtime defects.\n"
+                "\n"
+                "## Scope & Boundaries\n"
+                "- This task is **read-only** for source code: do not edit any code or config files.\n"
+                "- Use Antigravity's built-in browser tools (`open_browser_url`, "
+                "`capture_browser_screenshot`, `capture_browser_console_logs`, "
+                "`browser_list_network_requests`, `browser_subagent`) to navigate, interact, capture "
+                "screenshots, and inspect console and network activity.\n"
+                "- Test core flows, layout/visual states, and error handling within the requested scope.\n"
+                "\n"
+                "## Output & Evidence Standards\n"
+                "- Rank findings by severity (**CRITICAL / HIGH / MEDIUM / LOW**).\n"
+                "- Anchor every finding with concrete evidence: exact URL/route, reproduction steps, "
+                "expected vs. observed behavior, screenshot/visual details, console error output, and "
+                "failing network request status/URL (`4xx`/`5xx`, CORS, failed assets).\n"
+                "- Briefly note tested pages/flows that passed cleanly and separate any blocked or "
+                "unverified areas."
             ),
         },
     },

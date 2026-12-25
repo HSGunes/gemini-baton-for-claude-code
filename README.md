@@ -30,6 +30,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
 - **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with a comprehensive test suite (180+ tests across Linux, macOS, and Windows) running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), scoped sandbox file listing (`dizin_listele`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
+- **Multimodal & deep research workflows.** Zero-permission sandboxed Nano Banana image generation & editing (`baton gorsel` / `image` with automatic `--cikti` delivery, reference edits, pure-stdlib PNG/JPEG/WebP inspection, and `baton devam` revisions), native read-only multimodal analysis of video, audio, PDF/Office docs, spreadsheets, and images (`baton medya` / `media`), and grounded web + codebase research (`baton arastir` / `research`).
 
 ## Measured cost
 
@@ -71,7 +72,7 @@ export AJAN_DIL=en        # English messages (default: Turkish)
 baton --help
 ```
 
-The plugin itself is Markdown only (skill, four commands, subagent in `plugins/baton-relay/`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`. For one-shot cross-platform onboarding (environment checks, optional MCP bridge registration, `--hooks user|project`, and `--config`; never mutates write or command permissions), run `baton kur` (`baton setup`; preview with `--onizle`).
+The plugin itself is Markdown only (skill, subagent, and seven slash commands in `plugins/baton-relay/`: four commands for delegation/review/status plus `/baton-relay:gorsel`, `/baton-relay:medya`, and `/baton-relay:arastir`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`. For one-shot cross-platform onboarding (environment checks, optional MCP bridge registration, `--hooks user|project`, and `--config`; never mutates write or command permissions), run `baton kur` (`baton setup`; preview with `--onizle`).
 
 Then allow Gemini to write inside your project, once per project (it backs up agy's `settings.json` first):
 
@@ -98,6 +99,9 @@ Claude hands the task to the `baton-relay:ajan-yonetici` subagent. The subagent 
 | `/baton-relay:incele <topic>` | Read-only second-opinion review, architecture evaluation or root-cause diagnosis by Gemini (no `--yaz`, optional `--freeform`). |
 | `/baton-relay:karsit-incele [ref\|tag]` | Skeptical, evidence-first read-only adversarial diff review via `baton incele --rapor`. |
 | `/baton-relay:durum` | Compact status snapshot of recent tasks, stalled flags, pending questions, and shared board. |
+| `/baton-relay:gorsel <prompt>` | Zero-permission sandboxed Nano Banana image generation & editing via `baton gorsel` (auto-delivers artifacts to `--cikti`, supports `--referans`, `--oran`, `--seffaf`, `--stil`, `--adet`, and `baton devam` revisions). |
+| `/baton-relay:medya <file> <question>` | Read-only multimodal analysis of video, audio, PDF/Office docs, spreadsheets, or high-res images via `baton medya`. |
+| `/baton-relay:arastir <topic>` | Grounded read-only web & optional codebase deep research via `baton arastir`. |
 | Ask Claude to "give this to Gemini" | The `ajan` skill triggers and Claude drives the loop itself. |
 | Ask for several independent tasks | Claude starts them in parallel. The skill tells Claude not to run tasks that touch the same files at the same time. |
 
@@ -156,6 +160,9 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
 | `geri-al <tag>` (`rollback`) | roll back worktree round | `--tur N` (`--round N`), `--json` |
 | `incele` (`review`) | adversarial git-diff review | `--base REF`, `--gorev TAG`, `--odak TEXT`, `--etiket TAG`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (always read-only) |
+| `gorsel <tag>` (`image`) | Nano Banana image generation & editing | `-m PROMPT`, `--cikti PATH`, `--referans FILE...`, `--oran RATIO`, `--seffaf`, `--stil STYLE`, `--adet N`, `--bekle` (zero-permission sandbox, stdlib PNG/JPEG/WebP inspection, optional format conversion, per-round archival, `devam` revisions) |
+| `medya <tag>` (`media`) | native multimodal media analysis | `-f FILE...`, `-m QUESTION`, `--zaman MM:SS-MM:SS`, `--sayfa RANGE`, `--fps N`, `--cozunurluk low\|medium\|high`, `--transkript`, `--formuller`, `--bekle` (read-only sandbox: video, audio, PDF/Office, spreadsheets, images) |
+| `arastir <tag>` (`research`) | grounded web & codebase research | `-m QUERY`, `--oku DIR...`, `--alan DOMAIN...`, `--odak TEXT`, `--derinlik hizli\|standart\|derin`, `--bekle` (read-only web search/URL synthesis + optional codebase context) |
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (includes thinking/cache hit rates & error breakdown) |
@@ -170,7 +177,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `hooks install\|status\|remove` | manage directory-safe Claude Code hooks | `--scope project\|user`, `--dizin DIR`, `--json` |
 | `toplu <plan>` (`batch`) | declarative parallel DAG runner & conflict matrix | `--es-zamanli N` (`--concurrency`), `--sunucu` (`--server`), `--onizle` (`--dry-run`), `--json` |
 | `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | manage shared local `agy server` | `--json` |
-| `sablon` (`templates`) | built-in & local brief templates | built-in (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`) & `.baton/templates/*.md` (used with `baslat --sablon`) |
+| `sablon` (`templates`) | built-in & local brief templates | 8 built-in (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`, `gorsel`/`image`, `medya`/`media`, `arastir`/`research`, `web-qa`/`browser`) & `.baton/templates/*.md` (used with `baslat --sablon`) |
 | `kur` (`setup`) | one-shot cross-platform onboarding | `--onizle`, `--hooks user|project`, `--config`, `--json` (never mutates write/command permissions) |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |

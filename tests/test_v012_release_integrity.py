@@ -1,4 +1,4 @@
-"""Release integrity tests for Baton Relay v0.12.0 metadata, workflows, and docs."""
+"""Release integrity tests for Baton Relay v0.13.0 metadata, workflows, and docs."""
 
 from __future__ import annotations
 
@@ -12,24 +12,27 @@ import ajan
 import baton
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.12.0"
+EXPECTED_VERSION = "0.13.0"
 
 EXPECTED_WHEEL_MODULES = [
     "ajan",
     "baton",
     "baton_kopru",
     "baton._platform",
+    "baton.arastir",
     "baton.bekci",
     "baton.cli",
     "baton.denetle",
     "baton.doktor",
     "baton.gecmis",
+    "baton.gorsel",
     "baton.hooks",
     "baton.istatistik",
     "baton.izinler",
     "baton.katalog",
     "baton.kota",
     "baton.kur",
+    "baton.medya",
     "baton.mesajlar",
     "baton.ortam",
     "baton.rapor",
@@ -97,14 +100,16 @@ def test_v012_version_consistency_and_changelog() -> None:
     changelog = _read_text("CHANGELOG.md")
     unreleased_match = re.search(r"^##\s+Unreleased\b", changelog, re.MULTILINE)
     release_match = re.search(
-        rf"^##\s+{re.escape(EXPECTED_VERSION)}\b.*$",
+        rf"^##\s+\[?v?{re.escape(EXPECTED_VERSION)}\]?(?:\s|\(|$).*$",
         changelog,
         re.MULTILINE,
     )
+    prev_release_match = re.search(r"^##\s+0\.12\.0\b.*$", changelog, re.MULTILINE)
     assert unreleased_match, "CHANGELOG.md must keep an `## Unreleased` header"
     assert release_match, f"CHANGELOG.md must contain `## {EXPECTED_VERSION}`"
-    assert unreleased_match.start() < release_match.start(), (
-        "`## Unreleased` must appear above `## 0.12.0`"
+    assert prev_release_match, "CHANGELOG.md must preserve `## 0.12.0`"
+    assert unreleased_match.start() < release_match.start() < prev_release_match.start(), (
+        f"`## Unreleased` must appear above `## {EXPECTED_VERSION}`, which must appear above `## 0.12.0`"
     )
 
     section_start = release_match.end()
@@ -116,16 +121,18 @@ def test_v012_version_consistency_and_changelog() -> None:
     assert section_body
     for expected in (
         "### Added",
-        "### Fixed & Hardened",
-        "### Changed",
-        "baton kur",
-        "baton doktor --duzelt",
-        "baton gecmis",
-        "baton disari-aktar",
-        "baton sablon",
-        ".github/workflows/release.yml",
+        "baton gorsel",
+        "baton medya",
+        "baton arastir",
+        "/baton-relay:gorsel",
+        "/baton-relay:medya",
+        "/baton-relay:arastir",
+        "web-qa",
+        "Nano Banana",
     ):
-        assert expected in section_body, f"Missing {expected!r} in 0.12.0 CHANGELOG"
+        assert expected in section_body, (
+            f"Missing {expected!r} in {EXPECTED_VERSION} CHANGELOG"
+        )
 
 
 def test_release_workflow_triggers_build_and_publish() -> None:
@@ -176,7 +183,7 @@ def test_release_workflow_triggers_build_and_publish() -> None:
     assert modules == EXPECTED_WHEEL_MODULES
 
 
-def test_tests_workflow_covers_all_22_modules() -> None:
+def test_tests_workflow_covers_all_25_modules() -> None:
     raw = _read_text(".github/workflows/tests.yml")
 
     parsed = _try_load_yaml(raw)
@@ -185,9 +192,16 @@ def test_tests_workflow_covers_all_22_modules() -> None:
         assert "package" in jobs, "tests.yml must define a `package` job"
 
     modules = _extract_modules_list(raw)
-    assert len(modules) == 22, f"Expected 22 verified modules, got {len(modules)}"
+    assert len(modules) == 25, f"Expected 25 verified modules, got {len(modules)}"
     assert len(modules) == len(set(modules)), "Duplicate modules in tests.yml"
-    for required in ("baton.gecmis", "baton.kur", "baton.sablon"):
+    for required in (
+        "baton.arastir",
+        "baton.gecmis",
+        "baton.gorsel",
+        "baton.kur",
+        "baton.medya",
+        "baton.sablon",
+    ):
         assert required in modules, f"Missing {required} in tests.yml package job"
     assert modules == EXPECTED_WHEEL_MODULES
 
@@ -220,5 +234,30 @@ def test_docs_and_plugin_mention_v012_commands() -> None:
             assert token in text, f"{name} missing v0.12.0 reference {token!r}"
 
     for name, text in (("README.md", readme_en), ("README.tr.md", readme_tr)):
-        for token in ("180+", "--anonim", "setup", "history", "export", "templates"):
+        for token in (
+            "180+",
+            "--anonim",
+            "setup",
+            "history",
+            "export",
+            "templates",
+            "baton gorsel",
+            "baton medya",
+            "baton arastir",
+            "/baton-relay:gorsel",
+            "/baton-relay:medya",
+            "/baton-relay:arastir",
+            "web-qa",
+        ):
             assert token in text, f"{name} missing {token!r}"
+
+    plugin = json.loads(
+        _read_text("plugins/baton-relay/.claude-plugin/plugin.json")
+    )
+    for cmd_path in (
+        "./commands/gorsel.md",
+        "./commands/medya.md",
+        "./commands/arastir.md",
+    ):
+        assert cmd_path in plugin["commands"], f"plugin.json missing {cmd_path!r}"
+    assert len(plugin["commands"]) == 7

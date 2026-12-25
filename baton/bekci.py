@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from baton import _platform, katalog, mesajlar, ortam, rapor, worktree
+from baton import _platform, gorsel, katalog, mesajlar, ortam, rapor, worktree
 import baton_kopru
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -1203,6 +1203,50 @@ def run_bekci(etiket: str) -> None:
 
             ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
 
+        gorsel_sonuc: dict[str, Any] | None = None
+        if (
+            not preserve_prior_output
+            and final_durum == "bitti"
+            and meta.get("gorev_tipi") == "gorsel"
+        ):
+            delivery_meta = ortam.load_meta(task_dir) or meta
+            try:
+                gorsel_sonuc = gorsel.deliver_generated_images(
+                    task_dir,
+                    delivery_meta,
+                    parsed_rapor,
+                    final_response,
+                )
+            except Exception as exc:
+                gorsel_sonuc = {
+                    "tur": int(meta.get("tur", 1)),
+                    "teslim_edilen": [],
+                    "uyarilar": [],
+                    "hata": str(exc),
+                }
+            delivered_paths = [
+                str(item["yol"])
+                for item in (gorsel_sonuc.get("teslim_edilen") or [])
+                if isinstance(item, dict) and item.get("yol")
+            ]
+            if delivered_paths:
+                parsed_rapor["degisen_dosyalar"] = delivered_paths
+                yazilan_dosyalar = list(delivered_paths)
+            acik_list = parsed_rapor.setdefault("acik_konular", [])
+            if not isinstance(acik_list, list):
+                acik_list = []
+                parsed_rapor["acik_konular"] = acik_list
+            for warn_msg in gorsel_sonuc.get("uyarilar") or []:
+                if warn_msg and str(warn_msg) not in acik_list:
+                    acik_list.append(str(warn_msg))
+            if not delivered_paths and gorsel_sonuc.get("hata"):
+                err_txt = str(gorsel_sonuc["hata"])
+                if err_txt not in acik_list:
+                    acik_list.append(err_txt)
+                if parsed_rapor.get("basarili") is True:
+                    parsed_rapor["basarili"] = False
+            ortam._atomic_write_json(task_dir, "rapor.json", parsed_rapor)
+
         new_cp: dict[str, Any] | None = None
         wt_cp_path = str(meta.get("worktree_path") or "")
         if wt_cp_path and os.path.isdir(wt_cp_path) and final_durum != "iptal":
@@ -1238,6 +1282,9 @@ def run_bekci(etiket: str) -> None:
             if new_cp is not None and m.get("durum") != "iptal":
                 m.setdefault("checkpoints", []).append(new_cp)
                 m["aktif_checkpoint_sha"] = new_cp["sha"]
+            if gorsel_sonuc is not None:
+                m["gorsel_sonuc"] = gorsel_sonuc
+                m.setdefault("gorsel_gecmisi", []).append(gorsel_sonuc)
 
         _sync_meta(_finalize_meta)
         terminal_persisted = True
