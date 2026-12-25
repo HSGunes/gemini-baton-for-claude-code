@@ -10,7 +10,7 @@ import subprocess
 import sys
 from typing import Any
 
-from baton import bekci, denetle, ortam, worktree
+from baton import _platform, bekci, denetle, ortam, worktree
 import baton_kopru
 
 try:
@@ -387,9 +387,10 @@ def _build_baslat_cmd(
 def _ensure_agy_server_started() -> bool:
     """Best-effort warm start of `agy server` before multi-wave batch execution."""
     agy_bin = ortam.get_agy_binary()
+    agy_cmd = _platform.resolve_exec_cmd(agy_bin)
     try:
         st = subprocess.run(
-            [agy_bin, "server", "status"],
+            [*agy_cmd, "server", "status"],
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -398,7 +399,7 @@ def _ensure_agy_server_started() -> bool:
         if st.returncode == 0 and "inactive" not in out_low and "not running" not in out_low:
             return True
         sr = subprocess.run(
-            [agy_bin, "server", "start"],
+            [*agy_cmd, "server", "start"],
             capture_output=True,
             text=True,
             timeout=10.0,

@@ -20,11 +20,8 @@ import hashlib
 import io
 import json
 import os
+import queue
 import re
-import select
-import shlex
-import shutil
-import signal
 import sqlite3
 import subprocess
 import sys
@@ -34,6 +31,8 @@ import time
 from typing import Any, Iterator
 from urllib.parse import unquote
 import uuid
+
+from baton import _platform
 
 DEFAULT_MAX_SORU = 8
 DEFAULT_SORU_TIMEOUT = 180.0
@@ -106,7 +105,9 @@ def get_kopru_db_path(state_root: str | None = None) -> str:
         if xdg:
             root = os.path.abspath(os.path.join(os.path.expanduser(xdg), "ajan"))
         else:
-            root = os.path.abspath(os.path.expanduser("~/.local/state/ajan"))
+            root = os.path.abspath(
+                os.path.join(_platform.get_home_dir(), ".local", "state", "ajan")
+            )
     return os.path.join(root, "kopru.db")
 
 
@@ -329,11 +330,13 @@ def _is_safe_child_dir(state_root: str, tag: str) -> str | None:
         real_root = os.path.realpath(os.path.abspath(state_root))
         candidate = os.path.join(real_root, tag)
         real_cand = os.path.realpath(candidate)
-        if os.path.commonpath([real_root, real_cand]) != real_root:
+        if os.path.normcase(
+            os.path.commonpath([real_root, real_cand])
+        ) != os.path.normcase(real_root):
             return None
     except (ValueError, OSError):
         return None
-    if real_cand == real_root:
+    if os.path.normcase(real_cand) == os.path.normcase(real_root):
         return None
     return real_cand
 
@@ -1217,29 +1220,34 @@ def _infer_cwd_and_add_dirs(cleaned_files: list[str]) -> tuple[str | None, list[
         )
         if p_dir and os.path.isdir(p_dir):
             real_p = os.path.realpath(p_dir)
-            if real_p not in seen:
-                seen.add(real_p)
+            key_p = os.path.normcase(real_p)
+            if key_p not in seen:
+                seen.add(key_p)
                 parents.append(real_p)
-    home_real = os.path.realpath(os.path.expanduser("~"))
+    home_real = os.path.realpath(_platform.get_home_dir())
     tmp_real = os.path.realpath(tempfile.gettempdir())
+    home_nc = os.path.normcase(home_real)
+    tmp_nc = os.path.normcase(tmp_real)
     if parents:
         try:
             common = os.path.commonpath(parents)
         except ValueError:
             common = ""
+        common_nc = os.path.normcase(common) if common else ""
+        common_tail = os.path.splitdrive(common)[1] if common else ""
         if (
             common
             and os.path.isdir(common)
-            and common != os.path.sep
-            and common != home_real
-            and common != tmp_real
+            and os.path.dirname(common) != common
+            and common_nc != home_nc
+            and common_nc != tmp_nc
             and common not in ("/private/tmp", "/private/var")
-            and len([p for p in common.split(os.sep) if p]) > 1
+            and len([p for p in common_tail.split(os.sep) if p]) > 1
         ):
             return common, []
         return parents[0], parents[1:]
     cur = os.getcwd()
-    return (cur if cur != os.path.sep else None), []
+    return (cur if os.path.dirname(cur) != cur else None), []
 
 
 def _parse_claude_json_output(raw_out: str) -> dict[str, Any] | None:
@@ -1296,7 +1304,7 @@ def claude_danis_calistir(
         return {"basarili": False, "yanit": "", "hata": err, "oturum_id": None}
 
     claude_bin = get_claude_binary()
-    if not claude_bin or shutil.which(claude_bin) is None:
+    if not claude_bin or _platform.find_executable(claude_bin) is None:
         err = (
             f"claude binary not found: {claude_bin} (override with AJAN_CLAUDE)."
             if get_lang() == "en"
@@ -1394,7 +1402,7 @@ def claude_danis_calistir(
     full_prompt = "\n\n".join(prompt_parts)
 
     cmd = [
-        claude_bin,
+        *_platform.resolve_exec_cmd(claude_bin),
         "-p",
         full_prompt,
         "--model",
@@ -1437,12 +1445,14 @@ def claude_danis_calistir(
 
     def _kill_pg(p: subprocess.Popen[str]) -> None:
         try:
-            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-        except OSError:
-            try:
+            _platform.terminate_pid_tree(p.pid, force=True, include_group=True)
+        except Exception:
+            pass
+        try:
+            if p.poll() is None:
                 p.kill()
-            except OSError:
-                pass
+        except OSError:
+            pass
 
     try:
         if callable(progress_cb):
@@ -1456,7 +1466,7 @@ def claude_danis_calistir(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                start_new_session=True,
+                **_platform.popen_detached_kwargs(),
             )
             comm_result: dict[str, str] = {"out": "", "err": ""}
             done_evt = threading.Event()
@@ -1516,7 +1526,7 @@ def claude_danis_calistir(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                start_new_session=True,
+                **_platform.popen_detached_kwargs(),
             )
             try:
                 out, err = proc.communicate(timeout=eff_timeout)
@@ -1687,9 +1697,29 @@ def write_agy_bridge_plugin(
         "false",
         "no",
     ):
-        py_q = shlex.quote(sys.executable)
-        script_q = shlex.quote(os.path.abspath(script_path))
-        tag_q = shlex.quote(etiket)
+        abs_script = os.path.abspath(script_path)
+        pre_write_cmd = _platform.format_shell_cmd(
+            [
+                sys.executable,
+                abs_script,
+                "_hook",
+                "gemini-pre-write",
+                "--etiket",
+                etiket,
+                "--baton-managed",
+            ]
+        )
+        stop_cmd = _platform.format_shell_cmd(
+            [
+                sys.executable,
+                abs_script,
+                "_hook",
+                "gemini-stop",
+                "--etiket",
+                etiket,
+                "--baton-managed",
+            ]
+        )
         hooks_cfg = {
             "baton-guard": {
                 "PreToolUse": [
@@ -1697,20 +1727,14 @@ def write_agy_bridge_plugin(
                         "matcher": "write_file|edit_file",
                         "hooks": [
                             {
-                                "command": (
-                                    f"{py_q} {script_q} _hook gemini-pre-write "
-                                    f"--etiket {tag_q} --baton-managed"
-                                )
+                                "command": pre_write_cmd
                             }
                         ],
                     }
                 ],
                 "Stop": [
                     {
-                        "command": (
-                            f"{py_q} {script_q} _hook gemini-stop "
-                            f"--etiket {tag_q} --baton-managed"
-                        )
+                        "command": stop_cmd
                     }
                 ],
             }
@@ -1857,8 +1881,9 @@ def dizin_listele_oku(
                 real_p = os.path.realpath(abs_p)
             except (ValueError, OSError):
                 continue
-            if real_p not in seen_a and os.path.isdir(real_p):
-                seen_a.add(real_p)
+            key_p = os.path.normcase(real_p)
+            if key_p not in seen_a and os.path.isdir(real_p):
+                seen_a.add(key_p)
                 allowed_roots.append(real_p)
         if not allowed_roots:
             return {
@@ -1969,10 +1994,13 @@ def dizin_listele_oku(
                     ):
                         continue
                 rel_p = fn if rel_dir == "." else os.path.join(rel_dir, fn)
+                rel_p_posix = rel_p.replace("\\", "/")
                 if pat and not (
                     fnmatch.fnmatch(fn, pat)
                     or fnmatch.fnmatch(rel_p, pat)
+                    or fnmatch.fnmatch(rel_p_posix, pat)
                     or pat.lower() in rel_p.lower()
+                    or pat.lower() in rel_p_posix.lower()
                 ):
                     continue
                 if len(dosyalar) >= file_cap:
@@ -3434,24 +3462,15 @@ def _mcp_tasks_cancel(
         pid = meta.get("pid")
         bekci_pid = meta.get("bekci_pid")
 
-        def _sig_target(target_pid: Any, sig: int, use_pg: bool) -> None:
+        def _sig_target(target_pid: Any, *, force: bool, use_pg: bool) -> None:
             if not target_pid or not _ortam.is_pid_alive(target_pid):
                 return
-            try:
-                if use_pg:
-                    pgid = os.getpgid(target_pid)
-                    if pgid != os.getpgrp():
-                        os.killpg(pgid, sig)
-                        return
-                os.kill(target_pid, sig)
-            except Exception:
-                try:
-                    os.kill(target_pid, sig)
-                except Exception:
-                    pass
+            _platform.terminate_pid_tree(
+                target_pid, force=force, include_group=use_pg
+            )
 
-        _sig_target(pid, signal.SIGTERM, True)
-        _sig_target(bekci_pid, signal.SIGTERM, False)
+        _sig_target(pid, force=False, use_pg=True)
+        _sig_target(bekci_pid, force=False, use_pg=False)
         deadline = time.monotonic() + 2.0
         while time.monotonic() < deadline:
             p_alive = bool(pid and _ortam.is_pid_alive(pid))
@@ -3460,8 +3479,8 @@ def _mcp_tasks_cancel(
                 break
             time.sleep(0.05)
         else:
-            _sig_target(pid, signal.SIGKILL, True)
-            _sig_target(bekci_pid, signal.SIGKILL, False)
+            _sig_target(pid, force=True, use_pg=True)
+            _sig_target(bekci_pid, force=True, use_pg=False)
         final_meta = _ortam.load_meta(tdir) or meta
         if final_meta.get("durum") != "iptal":
             final_meta["durum"] = "iptal"
@@ -3889,62 +3908,8 @@ def handle_mcp_request(
     }
 
 
-class _FdBufferedStream:
-    """Explicit-buffer binary reader over a raw POSIX fd so select() never misses buffered bytes."""
-
-    mode = "rb"
-
-    def __init__(self, fd: int) -> None:
-        self._fd = fd
-        self._buf = bytearray()
-        self._eof = False
-
-    def fileno(self) -> int:
-        return self._fd
-
-    def has_buffered(self) -> bool:
-        return bool(self._buf)
-
-    def _fill(self) -> bool:
-        if self._eof:
-            return False
-        chunk = os.read(self._fd, 4096)
-        if not chunk:
-            self._eof = True
-            return False
-        self._buf.extend(chunk)
-        return True
-
-    def readline(self) -> bytes:
-        while True:
-            idx = self._buf.find(b"\n")
-            if idx != -1:
-                out = bytes(self._buf[: idx + 1])
-                del self._buf[: idx + 1]
-                return out
-            if not self._fill():
-                out = bytes(self._buf)
-                self._buf.clear()
-                return out
-
-    def read(self, n: int = -1) -> bytes:
-        if n == 0:
-            return b""
-        if n < 0:
-            while self._fill():
-                pass
-            out = bytes(self._buf)
-            self._buf.clear()
-            return out
-        while len(self._buf) < n and self._fill():
-            pass
-        out = bytes(self._buf[:n])
-        del self._buf[:n]
-        return out
-
-
 def _is_binary_stream(stream: Any) -> bool:
-    return isinstance(stream, (io.RawIOBase, io.BufferedIOBase, _FdBufferedStream)) or (
+    return isinstance(stream, (io.RawIOBase, io.BufferedIOBase)) or (
         "b" in str(getattr(stream, "mode", ""))
     )
 
@@ -4068,22 +4033,33 @@ def run_mcp_server(
     resource_poll_interval: float = 0.5,
 ) -> None:
     """Stdio üzerinden JSON-RPC 2.0 MCP sunucusunu çalıştırır."""
-    raw_in_stream = stdin if stdin is not None else sys.stdin
-    fd_stream: _FdBufferedStream | None = None
-    try:
-        cand_fd = raw_in_stream.fileno()
-        if isinstance(cand_fd, int) and cand_fd >= 0:
-            fd_stream = _FdBufferedStream(cand_fd)
-    except Exception:
-        fd_stream = None
-    in_stream: Any = fd_stream if fd_stream is not None else raw_in_stream
+    in_stream: Any = stdin if stdin is not None else sys.stdin
     out_stream = stdout if stdout is not None else sys.stdout
     eff_root = state_root or os.path.dirname(os.path.abspath(db_path))
     write_lock = threading.Lock()
     pending_reqs: deque[tuple[dict[str, Any], str]] = deque()
+    msg_queue: queue.Queue[tuple[dict[str, Any], str] | None] = queue.Queue()
+    reader_done = threading.Event()
     client_supports_elicitation = False
     elicit_counter = 0
     current_mode = "ndjson"
+
+    def _reader_loop() -> None:
+        try:
+            while True:
+                try:
+                    msg, m_mode = _read_mcp_message_ex(in_stream)
+                except (OSError, ValueError):
+                    break
+                if msg is None:
+                    break
+                msg_queue.put((msg, m_mode))
+        finally:
+            msg_queue.put(None)
+            reader_done.set()
+
+    reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+    reader_thread.start()
 
     def _emit_raw(msg: dict[str, Any], _mode: str) -> None:
         with write_lock:
@@ -4195,9 +4171,10 @@ def run_mcp_server(
             if pending_reqs:
                 req, mode = pending_reqs.popleft()
             else:
-                req, mode = _read_mcp_message_ex(in_stream)
-            if req is None:
-                break
+                item = msg_queue.get()
+                if item is None:
+                    break
+                req, mode = item
             current_mode = mode
 
             if req.get("method") == "initialize":
@@ -4242,30 +4219,18 @@ def run_mcp_server(
                         build_elicitation_request(el_id, msg, schema), _mode
                     )
                     deadline = time.monotonic() + max(0.1, float(timeout_s))
-                    raw_fd: int | None = None
-                    try:
-                        raw_fd = in_stream.fileno()
-                    except Exception:
-                        raw_fd = None
                     while True:
                         remaining = deadline - time.monotonic()
                         if remaining <= 0:
                             return {"action": "timeout", "yanit": ""}
-                        if raw_fd is not None and not (
-                            isinstance(in_stream, _FdBufferedStream)
-                            and in_stream.has_buffered()
-                        ):
-                            try:
-                                rlist, _, _ = select.select(
-                                    [raw_fd], [], [], min(0.5, remaining)
-                                )
-                                if not rlist:
-                                    continue
-                            except (OSError, ValueError):
-                                pass
-                        nxt, nxt_mode = _read_mcp_message_ex(in_stream)
-                        if nxt is None:
+                        try:
+                            el_item = msg_queue.get(timeout=min(0.5, remaining))
+                        except queue.Empty:
+                            continue
+                        if el_item is None:
+                            msg_queue.put(None)
                             return {"action": "cancel", "yanit": ""}
+                        nxt, nxt_mode = el_item
                         if (
                             nxt.get("method") == "notifications/cancelled"
                             and isinstance(nxt.get("params"), dict)
@@ -4317,3 +4282,5 @@ def run_mcp_server(
             channel_thread.join(timeout=2.0)
         if res_thread is not None:
             res_thread.join(timeout=2.0)
+        if reader_done.wait(timeout=0.1):
+            reader_thread.join(timeout=1.0)

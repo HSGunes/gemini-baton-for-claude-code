@@ -6,13 +6,12 @@ import argparse
 import json
 import os
 import re
-import shutil
 import sqlite3
 import sys
 import time
 from typing import Any
 
-from baton import katalog, kota, mesajlar, ortam, yapilandirma
+from baton import _platform, katalog, kota, mesajlar, ortam, yapilandirma
 import baton_kopru
 
 _LEGACY_UNSANDBOXED_RE = re.compile(r"^\s*unsandboxed\s*\(", re.IGNORECASE)
@@ -81,13 +80,17 @@ def _inspect_mcp_server(
             cmd = entry.get("command")
             if isinstance(cmd, str) and cmd.strip():
                 cmd_s = cmd.strip()
-                if os.path.sep in cmd_s or cmd_s.startswith("~"):
+                if (
+                    os.path.sep in cmd_s
+                    or "/" in cmd_s
+                    or cmd_s.startswith("~")
+                ):
                     exp_cmd = os.path.expanduser(cmd_s)
                     if not os.path.exists(exp_cmd):
                         stale_paths.append(exp_cmd)
                 elif (
                     cmd_s not in ("baton", "ajan")
-                    and shutil.which(cmd_s) is None
+                    and _platform.find_executable(cmd_s) is None
                 ):
                     stale_paths.append(cmd_s)
             args = entry.get("args")
@@ -98,11 +101,14 @@ def _inspect_mcp_server(
                     a = raw_arg.strip()
                     if not a or a.startswith("-"):
                         continue
-                    looks_like_script = a.endswith((".py", ".sh")) and (
-                        os.path.sep in a or a.startswith("~")
+                    looks_like_script = a.endswith(
+                        (".py", ".sh", ".cmd", ".bat", ".ps1")
+                    ) and (
+                        os.path.sep in a or "/" in a or a.startswith("~")
                     )
                     first_explicit_path = idx == 0 and (
-                        os.path.isabs(a) or a.startswith(("~/", "./", "../"))
+                        os.path.isabs(a)
+                        or a.startswith(("~/", "~\\", "./", ".\\", "../", "..\\"))
                     )
                     if looks_like_script or first_explicit_path:
                         exp_a = os.path.expanduser(a)
@@ -130,7 +136,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     )
 
     agy_bin = ortam.get_agy_binary()
-    agy_path = shutil.which(agy_bin) if agy_bin else None
+    agy_path = _platform.find_executable(agy_bin) if agy_bin else None
     cache_path = os.path.join(state_root, katalog.MODELS_CACHE_FILENAME)
     cache_data = katalog._read_models_cache(cache_path)
     model_count = len(cache_data["models"]) if cache_data else 0
@@ -144,9 +150,9 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     )
 
     claude_bin = baton_kopru.get_claude_binary()
-    claude_path = shutil.which(claude_bin) if claude_bin else None
+    claude_path = _platform.find_executable(claude_bin) if claude_bin else None
 
-    home = os.path.expanduser("~")
+    home = _platform.get_home_dir()
     legacy_unsandboxed_rules: list[dict[str, Any]] = []
     seen_cfg_files: set[str] = set()
 

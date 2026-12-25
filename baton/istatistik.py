@@ -6,16 +6,15 @@ from collections import Counter
 from datetime import datetime
 import json
 import os
+from pathlib import Path
 import re
-import shutil
 import sqlite3
 import subprocess
 import sys
 import time
 from typing import Any
-import urllib.parse
 
-from baton import kota, mesajlar, ortam
+from baton import _platform, kota, mesajlar, ortam
 import baton_kopru
 
 _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
@@ -80,8 +79,8 @@ def _read_bridge_stats_readonly(db_path: str) -> dict[str, int]:
     if not os.path.isfile(db_path):
         return stats
     try:
-        quoted_db = urllib.parse.quote(os.path.abspath(db_path))
-        conn = sqlite3.connect(f"file:{quoted_db}?mode=ro", uri=True, timeout=2.0)
+        db_uri = Path(os.path.abspath(db_path)).as_uri()
+        conn = sqlite3.connect(f"{db_uri}?mode=ro", uri=True, timeout=2.0)
         try:
             cur = conn.execute(
                 "SELECT durum, COUNT(*) FROM sorular GROUP BY durum"
@@ -494,12 +493,12 @@ def collect_claude_agents(
         last_fail = _CLAUDE_AGENTS_FAIL_TS.get(fail_key)
         if last_fail is not None and (now - last_fail) < _CLAUDE_AGENTS_FAIL_COOLDOWN:
             return []
-    if not cl_bin or shutil.which(cl_bin) is None:
+    if not cl_bin or _platform.find_executable(cl_bin) is None:
         _CLAUDE_AGENTS_FAIL_TS[fail_key] = now
         return []
     try:
         proc = subprocess.run(
-            [cl_bin, "agents", "--json"],
+            [*_platform.resolve_exec_cmd(cl_bin), "agents", "--json"],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -731,7 +730,7 @@ def render_dashboard_frame(
                 nm = ag.get("name") or ag.get("sessionId") or "-"
                 kind = ag.get("kind") or "-"
                 st = ag.get("status") or "-"
-                cwd_b = os.path.basename(str(ag.get("cwd") or "").rstrip("/")) or "-"
+                cwd_b = os.path.basename(str(ag.get("cwd") or "").rstrip("/\\")) or "-"
                 lines.append(f"  - [{kind}/{st}] {nm[:48]} ({cwd_b})")
 
     return "\n".join(lines)

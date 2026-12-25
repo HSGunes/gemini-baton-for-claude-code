@@ -133,30 +133,29 @@ def test_sunucu_server_flag_and_live_ndjson_stream_steering(tmp_path: Any) -> No
     fake_agy = tmp_path / "fake_agy.py"
     fake_agy.write_text(
         f"""#!/usr/bin/env python3
-import json, os, select, sys, time
+import json, os, queue, sys, threading
 
-def _read_line_timeout(fd: int, buf: bytearray, timeout_s: float) -> str:
-    deadline = time.monotonic() + timeout_s
-    while True:
-        nl = buf.find(b"\\n")
-        if nl != -1:
-            line = bytes(buf[:nl + 1])
-            del buf[:nl + 1]
-            return line.decode("utf-8", errors="replace")
-        rem = deadline - time.monotonic()
-        if rem <= 0:
-            return ""
-        rlist, _, _ = select.select([fd], [], [], min(0.25, rem))
-        if not rlist:
-            continue
-        chunk = os.read(fd, 4096)
-        if not chunk:
-            if buf:
-                line = bytes(buf)
-                buf.clear()
-                return line.decode("utf-8", errors="replace")
-            return ""
-        buf.extend(chunk)
+def _start_stdin_reader():
+    q = queue.Queue()
+    def _reader():
+        try:
+            while True:
+                raw = sys.stdin.buffer.readline()
+                if not raw:
+                    break
+                q.put(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            pass
+        q.put(None)
+    threading.Thread(target=_reader, daemon=True).start()
+    return q
+
+def _read_line_timeout(q, timeout_s: float) -> str:
+    try:
+        item = q.get(timeout=timeout_s)
+    except queue.Empty:
+        return ""
+    return item or ""
 
 with open({repr(str(calls_log))}, "a", encoding="utf-8") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
@@ -168,15 +167,14 @@ if len(sys.argv) >= 2 and sys.argv[1] == "server":
     print(f"server {{sub}}: inactive" if sub == "status" else f"server {{sub}}: ok")
     sys.exit(0)
 if "--input-format" in sys.argv:
-    fd = sys.stdin.fileno()
-    buf = bytearray()
-    first = _read_line_timeout(fd, buf, 5.0)
+    q = _start_stdin_reader()
+    first = _read_line_timeout(q, 5.0)
     if first:
         with open({repr(str(stdin_log))}, "a", encoding="utf-8") as sf:
             sf.write(first)
             sf.flush()
     print(json.dumps({{"event": "init", "conversation_id": "conv-stream-1", "init": {{"model": "test"}}}}), flush=True)
-    second = _read_line_timeout(fd, buf, 10.0)
+    second = _read_line_timeout(q, 10.0)
     if second:
         with open({repr(str(stdin_log))}, "a", encoding="utf-8") as sf:
             sf.write(second)

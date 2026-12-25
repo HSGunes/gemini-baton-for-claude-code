@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 from pathlib import Path
@@ -157,8 +158,42 @@ def test_ajan_facade_reexports_and_delattr() -> None:
         delattr(ajan, "_wave5_nonexistent_attr")
 
 
+def test_platform_module_importable() -> None:
+    """`baton._platform` must be importable and expose cross-platform primitives."""
+    mod = importlib.import_module("baton._platform")
+    for name in (
+        "get_home_dir",
+        "find_executable",
+        "resolve_exec_cmd",
+        "popen_detached_kwargs",
+        "format_shell_cmd",
+        "atomic_replace",
+        "is_pid_alive",
+        "terminate_pid_tree",
+        "terminate_pgid",
+        "is_pgid_alive",
+        "file_lock",
+    ):
+        assert hasattr(mod, name), f"Missing baton._platform.{name}"
+
+
 def test_bin_launchers_work_via_symlinks_and_readlink_fallback(tmp_path: Path) -> None:
-    """Both `bin/baton` and `bin/ajan` must work through symlinks from a temp dir."""
+    """POSIX `bin/baton` & `bin/ajan` work via symlinks; Windows `bin/*.cmd` run cleanly."""
+    if os.name == "nt":
+        for name in ("baton.cmd", "ajan.cmd"):
+            target = REPO_ROOT / "bin" / name
+            assert target.is_file(), f"Missing {target}"
+            proc = subprocess.run(
+                ["cmd.exe", "/c", str(target), "--help"],
+                cwd=str(tmp_path),
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+            )
+            assert proc.returncode == 0, f"{name} failed: {proc.stderr}"
+            assert "baslat" in proc.stdout
+        return
+
     link_dir = tmp_path / "links dir"
     link_dir.mkdir()
 

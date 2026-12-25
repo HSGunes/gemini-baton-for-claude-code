@@ -5,13 +5,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import shlex
 import sys
 import tempfile
 import time
 from typing import Any
 
-from baton import denetle, izinler, kota, ortam, worktree
+from baton import _platform, denetle, izinler, kota, ortam, worktree
 import baton_kopru
 
 MANAGED_FLAG = "--baton-managed"
@@ -20,6 +19,14 @@ _ARCHIVE_SUFFIX_RE = re.compile(r"\.\d{8}-\d{6}(?:-\d+)?$")
 _SUBAGENT_RECENT_WINDOW_S = 180.0
 _DEFAULT_STDIN_MAX_BYTES = 65536
 _PRE_WRITE_STDIN_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _expand_user(path: str) -> str:
+    if path == "~":
+        return _platform.get_home_dir()
+    if path.startswith("~/") or (os.sep != "/" and path.startswith(f"~{os.sep}")):
+        return os.path.join(_platform.get_home_dir(), path[2:])
+    return os.path.expanduser(path)
 
 
 def resolve_settings_path(
@@ -32,14 +39,14 @@ def resolve_settings_path(
     norm_scope = (scope or "project").strip().lower()
     if norm_scope == "user":
         base = (
-            os.path.abspath(os.path.expanduser(user_home))
+            os.path.abspath(_expand_user(user_home))
             if user_home
-            else os.path.expanduser("~")
+            else os.path.abspath(_platform.get_home_dir())
         )
         return os.path.join(base, ".claude", "settings.json")
     if norm_scope == "project":
         base = (
-            os.path.abspath(os.path.expanduser(project_dir))
+            os.path.abspath(_expand_user(project_dir))
             if project_dir
             else os.getcwd()
         )
@@ -48,9 +55,15 @@ def resolve_settings_path(
 
 
 def _build_hook_command(script_path: str, event_slug: str) -> str:
-    py_q = shlex.quote(sys.executable)
-    script_q = shlex.quote(os.path.abspath(script_path))
-    return f"{py_q} {script_q} _hook {event_slug} {MANAGED_FLAG}"
+    return _platform.format_shell_cmd(
+        [
+            sys.executable,
+            os.path.abspath(script_path),
+            "_hook",
+            event_slug,
+            MANAGED_FLAG,
+        ]
+    )
 
 
 def _build_managed_entries(script_path: str) -> dict[str, dict[str, Any]]:
@@ -149,7 +162,7 @@ def _atomic_write_settings(settings_path: str, data: dict[str, Any]) -> None:
             f.write("\n")
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, settings_path)
+        _platform.atomic_replace(tmp_path, settings_path)
     except Exception:
         try:
             os.unlink(tmp_path)
@@ -519,8 +532,10 @@ def _handle_gemini_pre_write(
                             f"[baton-guard:{tag}] Invalid NUL byte in --yaz metadata; write blocked.\n",
                         )
                     allowed_dirs.append(
-                        os.path.realpath(
-                            os.path.abspath(os.path.expanduser(d.strip()))
+                        os.path.normcase(
+                            os.path.realpath(
+                                os.path.abspath(_expand_user(d.strip()))
+                            )
                         )
                     )
             if not allowed_dirs:
@@ -529,8 +544,8 @@ def _handle_gemini_pre_write(
                     "",
                     f"[baton-guard:{tag}] Read-only task blocked write: {target_path}\n",
                 )
-            cand_real = os.path.realpath(
-                os.path.abspath(os.path.expanduser(target_path))
+            cand_real = os.path.normcase(
+                os.path.realpath(os.path.abspath(_expand_user(target_path)))
             )
             if not any(izinler.path_covers(ad, cand_real) for ad in allowed_dirs):
                 return (

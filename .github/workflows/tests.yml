@@ -31,11 +31,11 @@ jobs:
   test:
     name: Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
@@ -45,74 +45,143 @@ jobs:
           cache: pip
           cache-dependency-path: pyproject.toml
       - run: python -m pip install --quiet pytest pytest-xdist
-      - run: python -m pytest -n auto -q
+      - name: Run test suite
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -n auto -q
 
   package:
     name: Package and launchers (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 5
+    timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
-      - name: Install wheel and verify installed imports & entrypoints
+      - name: Install wheel
+        run: python -m pip install --quiet .
+      - name: Verify installed imports, entrypoints, and doktor smoke check
+        shell: python
+        env:
+          PYTHONUTF8: "1"
         run: |
-          REPO_DIR="$PWD"
-          python -m pip install --quiet .
-          SMOKE_DIR="$(mktemp -d)"
-          trap 'rm -rf "$SMOKE_DIR"' EXIT
-          mkdir -p "$SMOKE_DIR/state"
-          printf '{"permissions": {"allow": []}}\n' > "$SMOKE_DIR/settings.json"
-          printf '#!/bin/sh\nexit 0\n' > "$SMOKE_DIR/fake-agy"
-          chmod +x "$SMOKE_DIR/fake-agy"
-          cd /tmp
-          python -I - "$REPO_DIR" <<'EOF'
-          import importlib, os, sys
+          import json
+          import os
+          import shutil
+          import stat
+          import subprocess
+          import sys
+          import tempfile
+          import textwrap
 
-          repo_real = os.path.realpath(sys.argv[1])
-          modules = [
-              "ajan",
-              "baton",
-              "baton_kopru",
-              "baton.bekci",
-              "baton.cli",
-              "baton.denetle",
-              "baton.doktor",
-              "baton.hooks",
-              "baton.istatistik",
-              "baton.izinler",
-              "baton.katalog",
-              "baton.kota",
-              "baton.mesajlar",
-              "baton.ortam",
-              "baton.rapor",
-              "baton.toplu",
-              "baton.worktree",
-              "baton.yapilandirma",
-          ]
-          for mod_name in modules:
-              mod = importlib.import_module(mod_name)
-              mod_file = os.path.realpath(getattr(mod, "__file__", ""))
-              assert mod_file and not mod_file.startswith(repo_real + os.sep), (
-                  f"{mod_name} imported from repo instead of installed wheel: {mod_file}"
+          repo_real = os.path.realpath(os.getcwd())
+          tmp_root = tempfile.gettempdir()
+
+          verify_code = textwrap.dedent("""
+              import importlib, os, sys
+
+              repo_real = os.path.normcase(os.path.realpath(sys.argv[1]))
+              modules = [
+                  "ajan",
+                  "baton",
+                  "baton_kopru",
+                  "baton._platform",
+                  "baton.bekci",
+                  "baton.cli",
+                  "baton.denetle",
+                  "baton.doktor",
+                  "baton.hooks",
+                  "baton.istatistik",
+                  "baton.izinler",
+                  "baton.katalog",
+                  "baton.kota",
+                  "baton.mesajlar",
+                  "baton.ortam",
+                  "baton.rapor",
+                  "baton.toplu",
+                  "baton.worktree",
+                  "baton.yapilandirma",
+              ]
+              for mod_name in modules:
+                  mod = importlib.import_module(mod_name)
+                  mod_file = os.path.normcase(os.path.realpath(getattr(mod, "__file__", "")))
+                  assert mod_file and not mod_file.startswith(repo_real + os.sep), (
+                      f"{mod_name} imported from repo instead of installed wheel: {mod_file}"
+                  )
+              print(f"Verified {len(modules)} installed modules OK")
+          """)
+          subprocess.run(
+              [sys.executable, "-I", "-c", verify_code, repo_real],
+              cwd=tmp_root,
+              check=True,
+          )
+
+          baton_exe = shutil.which("baton")
+          ajan_exe = shutil.which("ajan")
+          assert baton_exe, "baton console script not found on PATH"
+          assert ajan_exe, "ajan console script not found on PATH"
+
+          subprocess.run(
+              [sys.executable, "-I", "-m", "baton", "--help"],
+              cwd=tmp_root,
+              stdout=subprocess.DEVNULL,
+              check=True,
+          )
+          subprocess.run(
+              [baton_exe, "--help"],
+              cwd=tmp_root,
+              stdout=subprocess.DEVNULL,
+              check=True,
+          )
+          subprocess.run(
+              [ajan_exe, "--help"],
+              cwd=tmp_root,
+              stdout=subprocess.DEVNULL,
+              check=True,
+          )
+
+          with tempfile.TemporaryDirectory() as smoke_dir:
+              state_dir = os.path.join(smoke_dir, "state")
+              os.makedirs(state_dir, exist_ok=True)
+              settings_path = os.path.join(smoke_dir, "settings.json")
+              with open(settings_path, "w", encoding="utf-8") as f:
+                  f.write('{"permissions": {"allow": []}}\n')
+              if os.name == "nt":
+                  fake_agy = os.path.join(smoke_dir, "fake-agy.py")
+                  with open(fake_agy, "w", encoding="utf-8") as f:
+                      f.write("import sys\nsys.exit(0)\n")
+              else:
+                  fake_agy = os.path.join(smoke_dir, "fake-agy")
+                  with open(fake_agy, "w", encoding="utf-8") as f:
+                      f.write("#!/bin/sh\nexit 0\n")
+                  os.chmod(fake_agy, os.stat(fake_agy).st_mode | stat.S_IEXEC)
+
+              env = dict(os.environ)
+              env["AJAN_DIZIN"] = state_dir
+              env["AJAN_AYAR"] = settings_path
+              env["AJAN_AGY"] = fake_agy
+              env["AJAN_KOTA_KAPALI"] = "1"
+              env["AJAN_YAPILANDIRMA"] = "0"
+              proc = subprocess.run(
+                  [baton_exe, "doktor", "--json"],
+                  cwd=tmp_root,
+                  env=env,
+                  capture_output=True,
+                  text=True,
+                  encoding="utf-8",
+                  check=True,
               )
-          print(f"Verified {len(modules)} installed modules OK")
-          EOF
-          python -I -m baton --help > /dev/null
-          baton --help > /dev/null
-          ajan --help > /dev/null
-          AJAN_DIZIN="$SMOKE_DIR/state" \
-          AJAN_AYAR="$SMOKE_DIR/settings.json" \
-          AJAN_AGY="$SMOKE_DIR/fake-agy" \
-          AJAN_KOTA_KAPALI=1 \
-          AJAN_YAPILANDIRMA=0 \
-          baton doktor --json | python -I -c 'import json, sys; data = json.load(sys.stdin); assert data["ok"] is True and data["python"]["ok"] is True, data'
-      - name: Plugin launchers work through symlinks
+              data = json.loads(proc.stdout)
+              assert data["ok"] is True and data["python"]["ok"] is True, data
+              print("baton doktor --json smoke check OK")
+      - name: Plugin launchers work through symlinks (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
         run: |
           LINK_DIR="$(mktemp -d)"
           trap 'rm -rf "$LINK_DIR"' EXIT
@@ -120,34 +189,58 @@ jobs:
           ln -sfn "$PWD/bin/ajan" "$LINK_DIR/ajan-link"
           (cd /tmp && "$LINK_DIR/baton-link" --help > /dev/null)
           (cd /tmp && "$LINK_DIR/ajan-link" --help > /dev/null)
-      - name: Plugin manifests are valid JSON and versions match
+      - name: Plugin launchers work on Windows
+        if: runner.os == 'Windows'
+        shell: cmd
+        env:
+          PYTHONUTF8: "1"
         run: |
-          REPO_DIR="$PWD"
-          cd /tmp
-          python -I - "$REPO_DIR" <<'EOF'
-          import json, os, sys, tomllib
-          import ajan, baton
+          set "REPO_DIR=%CD%"
+          pushd "%TEMP%"
+          call "%REPO_DIR%\bin\baton.cmd" --help >nul
+          if errorlevel 1 exit /b 1
+          call "%REPO_DIR%\bin\ajan.cmd" --help >nul
+          if errorlevel 1 exit /b 1
+          popd
+      - name: Plugin manifests are valid JSON and versions match
+        shell: python
+        run: |
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import textwrap
 
-          repo = sys.argv[1]
-          with open(os.path.join(repo, "plugins/baton-relay/.claude-plugin/plugin.json"), encoding="utf-8") as f:
-              plugin = json.load(f)
-          with open(os.path.join(repo, ".claude-plugin/marketplace.json"), encoding="utf-8") as f:
-              marketplace = json.load(f)
-          with open(os.path.join(repo, "pyproject.toml"), "rb") as f:
-              project = tomllib.load(f)["project"]
+          repo_dir = os.getcwd()
+          check_code = textwrap.dedent("""
+              import json, os, sys, tomllib
+              import ajan, baton
 
-          assert baton.__version__ == project["version"] == plugin["version"], (
-              baton.__version__,
-              project["version"],
-              plugin["version"],
+              repo = sys.argv[1]
+              with open(os.path.join(repo, "plugins", "baton-relay", ".claude-plugin", "plugin.json"), encoding="utf-8") as f:
+                  plugin = json.load(f)
+              with open(os.path.join(repo, ".claude-plugin", "marketplace.json"), encoding="utf-8") as f:
+                  marketplace = json.load(f)
+              with open(os.path.join(repo, "pyproject.toml"), "rb") as f:
+                  project = tomllib.load(f)["project"]
+
+              assert baton.__version__ == project["version"] == plugin["version"], (
+                  baton.__version__,
+                  project["version"],
+                  plugin["version"],
+              )
+              assert ajan.__version__ == baton.__version__, (ajan.__version__, baton.__version__)
+              assert marketplace["plugins"][0]["name"] == plugin["name"], (
+                  marketplace["plugins"][0]["name"],
+                  plugin["name"],
+              )
+              print("plugin", plugin["name"], baton.__version__, "OK")
+          """)
+          subprocess.run(
+              [sys.executable, "-I", "-c", check_code, repo_dir],
+              cwd=tempfile.gettempdir(),
+              check=True,
           )
-          assert ajan.__version__ == baton.__version__, (ajan.__version__, baton.__version__)
-          assert marketplace["plugins"][0]["name"] == plugin["name"], (
-              marketplace["plugins"][0]["name"],
-              plugin["name"],
-          )
-          print("plugin", plugin["name"], baton.__version__, "OK")
-          EOF
 
   plugin:
     name: Claude Code plugin validate

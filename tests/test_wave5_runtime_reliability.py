@@ -132,22 +132,38 @@ def test_steer_loop_forwards_yonlendir_and_leaves_regular_messages_unread(
     fake_agy = tmp_path / "fake_steer_agy.py"
     fake_agy.write_text(
         f"""#!/usr/bin/env python3
-import json, select, sys, time
+import json, queue, sys, threading, time
 if len(sys.argv) >= 2 and sys.argv[1] == "models":
     print("gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)")
     sys.exit(0)
 print(json.dumps({{"event": "init", "conversation_id": "conv-steer-1", "init": {{"model": "test"}}}}), flush=True)
-first = sys.stdin.readline()
+q = queue.Queue()
+def _reader():
+    try:
+        while True:
+            raw = sys.stdin.buffer.readline()
+            if not raw:
+                break
+            q.put(raw.decode("utf-8", errors="replace"))
+    except Exception:
+        pass
+    q.put(None)
+threading.Thread(target=_reader, daemon=True).start()
+try:
+    first = q.get(timeout=8.0) or ""
+except queue.Empty:
+    first = ""
 with open({repr(str(stdin_log))}, "a", encoding="utf-8") as sf:
     sf.write(first)
 with open({repr(str(ready_flag))}, "w", encoding="utf-8") as rf:
     rf.write("ready")
 deadline = time.time() + 8.0
 while time.time() < deadline:
-    rlist, _, _ = select.select([sys.stdin], [], [], 0.1)
-    if not rlist:
+    rem = max(0.05, deadline - time.time())
+    try:
+        line = q.get(timeout=min(0.25, rem))
+    except queue.Empty:
         continue
-    line = sys.stdin.readline()
     if not line:
         break
     with open({repr(str(stdin_log))}, "a", encoding="utf-8") as sf:
@@ -696,7 +712,12 @@ def test_worktree_reliability_identity_cleanup_conflicts_detached_and_strict_dir
     br_sym = worktree.make_worktree_branch_name(repo_sym, "sym_rel", worktree.WORKTREE_AUTO)
     worktree.create_worktree(repo_sym, wt_sym, br_sym)
     (tmp_path / "wt_sym" / "app.py").write_text("VALUE = 888\n", encoding="utf-8")
-    os.symlink(os.path.join(wt_sym, "app.py"), os.path.join(wt_sym, "abs_link.py"))
+    symlink_created = False
+    try:
+        os.symlink(os.path.join(wt_sym, "app.py"), os.path.join(wt_sym, "abs_link.py"))
+        symlink_created = True
+    except OSError:
+        pass
 
     res_sym = worktree.apply_worktree(
         {
@@ -712,11 +733,12 @@ def test_worktree_reliability_identity_cleanup_conflicts_detached_and_strict_dir
     )
     assert res_sym["ok"] is True, res_sym
     assert not os.path.exists(wt_sym)
-    dst_link = os.path.join(repo_sym, "abs_link.py")
-    assert os.path.islink(dst_link)
-    assert not os.path.isabs(os.readlink(dst_link))
-    assert os.path.isfile(dst_link)
-    assert open(dst_link, encoding="utf-8").read() == "VALUE = 888\n"
+    if symlink_created:
+        dst_link = os.path.join(repo_sym, "abs_link.py")
+        assert os.path.islink(dst_link)
+        assert not os.path.isabs(os.readlink(dst_link))
+        assert os.path.isfile(dst_link)
+        assert open(dst_link, encoding="utf-8").read() == "VALUE = 888\n"
 
     # Untracked destination whose parent is an existing file fails BEFORE git apply
     repo_anc = _init_repo(tmp_path / "repo_anc")

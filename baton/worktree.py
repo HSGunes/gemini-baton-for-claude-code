@@ -13,10 +13,7 @@ import subprocess
 import tempfile
 from typing import Any, Iterator
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover - non-POSIX fallback
-    fcntl = None  # type: ignore[assignment]
+from baton import _platform
 
 WORKTREE_BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 WORKTREE_AUTO = "__AUTO__"
@@ -25,7 +22,7 @@ WORKTREE_AUTO = "__AUTO__"
 @contextmanager
 def _repo_git_lock(repo_or_wt: str) -> Iterator[None]:
     """Serialize mutating git worktree/ref operations on the same repo across parallel workers."""
-    if fcntl is None or not repo_or_wt:
+    if not repo_or_wt:
         yield
         return
     common_dir = ""
@@ -46,32 +43,13 @@ def _repo_git_lock(repo_or_wt: str) -> Iterator[None]:
         common_dir = ""
     lock_target = common_dir or repo_or_wt
     key = hashlib.sha256(
-        os.path.realpath(lock_target).encode("utf-8", errors="replace")
+        os.path.normcase(os.path.realpath(lock_target)).encode(
+            "utf-8", errors="replace"
+        )
     ).hexdigest()[:16]
     lock_path = os.path.join(tempfile.gettempdir(), f"baton_wt_{key}.lock")
-    fd = None
-    try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX)
-    except OSError:
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            fd = None
-    try:
+    with _platform.file_lock(lock_path):
         yield
-    finally:
-        if fd is not None:
-            try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def _run_git(
@@ -338,17 +316,19 @@ def remap_paths_to_worktree(
 ) -> list[str]:
     """Remap paths located inside repo_root to their equivalent paths inside worktree_dir."""
     real_root = os.path.realpath(repo_root)
+    norm_root = os.path.normcase(real_root)
     abs_wt = os.path.abspath(worktree_dir)
     remapped: list[str] = []
     for p in paths:
         abs_p = os.path.abspath(os.path.expanduser(p))
         real_p = os.path.realpath(abs_p)
+        norm_p = os.path.normcase(real_p)
         try:
-            common = os.path.commonpath([real_root, real_p])
+            common = os.path.commonpath([norm_root, norm_p])
         except ValueError:
             remapped.append(abs_p)
             continue
-        if common == real_root:
+        if common == norm_root:
             rel = os.path.relpath(real_p, real_root)
             remapped.append(abs_wt if rel == "." else os.path.join(abs_wt, rel))
         else:
@@ -374,8 +354,14 @@ def _load_rapor_changed_files(task_dir: str) -> list[str]:
     return []
 
 
+def _to_git_rel(rel: str) -> str:
+    """Normalize a repo-relative path to forward slashes for git commands."""
+    return rel.replace("\\", "/") if os.sep == "\\" else rel
+
+
 def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
     """Return unified diff for an untracked file using `git diff --no-index`."""
+    git_rel = _to_git_rel(rel_path)
     try:
         proc = _run_git(
             git_dir,
@@ -386,7 +372,7 @@ def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
                 "--no-index",
                 "--",
                 "/dev/null",
-                rel_path,
+                git_rel,
             ],
             timeout=15.0,
         )
@@ -399,7 +385,9 @@ def _untracked_no_index_diff(git_dir: str, rel_path: str) -> str:
 
 def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
     real_root = os.path.realpath(git_dir)
+    norm_real_root = os.path.normcase(real_root)
     abs_root = os.path.abspath(git_dir)
+    norm_abs_root = os.path.normcase(abs_root)
     rels: list[str] = []
     seen: set[str] = set()
     for raw in raw_paths:
@@ -414,20 +402,33 @@ def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
         # Keep in-repo symlinks even if their target points outside the repo.
         if os.path.islink(abs_p):
             parent_real = os.path.realpath(os.path.dirname(abs_p))
+            norm_parent_real = os.path.normcase(parent_real)
             try:
-                if os.path.commonpath([real_root, parent_real]) == real_root:
+                if (
+                    os.path.commonpath([norm_real_root, norm_parent_real])
+                    == norm_real_root
+                ):
                     rel_parent = os.path.relpath(parent_real, real_root)
                     base = os.path.basename(abs_p)
-                    rel = base if rel_parent == "." else os.path.join(rel_parent, base)
+                    rel = _to_git_rel(
+                        base
+                        if rel_parent == "."
+                        else os.path.join(rel_parent, base)
+                    )
                     if rel not in seen:
                         seen.add(rel)
                         rels.append(rel)
                     continue
             except ValueError:
                 pass
+            norm_abs_p = os.path.normcase(abs_p)
             try:
-                if os.path.commonpath([abs_root, abs_p]) == abs_root and abs_p != abs_root:
-                    rel = os.path.relpath(abs_p, abs_root)
+                if (
+                    os.path.commonpath([norm_abs_root, norm_abs_p])
+                    == norm_abs_root
+                    and norm_abs_p != norm_abs_root
+                ):
+                    rel = _to_git_rel(os.path.relpath(abs_p, abs_root))
                     if rel not in seen:
                         seen.add(rel)
                         rels.append(rel)
@@ -435,13 +436,14 @@ def _to_repo_rel_paths(git_dir: str, raw_paths: list[str]) -> list[str]:
             except ValueError:
                 pass
         real_p = os.path.realpath(abs_p)
+        norm_real_p = os.path.normcase(real_p)
         try:
-            common = os.path.commonpath([real_root, real_p])
+            common = os.path.commonpath([norm_real_root, norm_real_p])
         except ValueError:
             continue
-        if common != real_root or real_p == real_root:
+        if common != norm_real_root or norm_real_p == norm_real_root:
             continue
-        rel = os.path.relpath(real_p, real_root)
+        rel = _to_git_rel(os.path.relpath(real_p, real_root))
         if rel not in seen:
             seen.add(rel)
             rels.append(rel)
@@ -1054,10 +1056,12 @@ def apply_worktree(
                 "detail": f"existing untracked target(s): {', '.join(collisions)}",
             }
         real_wt = os.path.realpath(wt_path)
+        norm_wt = os.path.normcase(real_wt)
         real_repo = os.path.realpath(repo_root)
+        norm_repo = os.path.normcase(real_repo)
         untracked_plan: list[tuple[str, str, str | None]] = []
         for rel in untracked:
-            if not rel or os.path.isabs(rel):
+            if not rel or os.path.isabs(rel) or os.path.splitdrive(rel)[0]:
                 return {
                     "ok": False,
                     "error_key": "err_apply_conflict",
@@ -1096,10 +1100,11 @@ def apply_worktree(
                 cur = os.path.join(cur, part)
                 if os.path.islink(cur):
                     real_cur = os.path.realpath(cur)
+                    norm_cur = os.path.normcase(real_cur)
                     try:
                         in_repo = (
-                            os.path.commonpath([real_repo, real_cur])
-                            == real_repo
+                            os.path.commonpath([norm_repo, norm_cur])
+                            == norm_repo
                         )
                     except ValueError:
                         in_repo = False
@@ -1121,8 +1126,11 @@ def apply_worktree(
                 resolved_target = os.path.realpath(
                     os.path.join(os.path.dirname(src), link_target)
                 )
+                norm_target = os.path.normcase(resolved_target)
                 try:
-                    escaped = os.path.commonpath([real_wt, resolved_target]) != real_wt
+                    escaped = (
+                        os.path.commonpath([norm_wt, norm_target]) != norm_wt
+                    )
                 except ValueError:
                     escaped = True
                 if escaped:
@@ -1184,7 +1192,24 @@ def apply_worktree(
         for src, dst, symlink_target in untracked_plan:
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             if symlink_target is not None:
-                os.symlink(symlink_target, dst)
+                try:
+                    if _platform._is_windows() and os.path.isdir(src):
+                        os.symlink(
+                            symlink_target, dst, target_is_directory=True
+                        )
+                    else:
+                        os.symlink(symlink_target, dst)
+                except OSError as e:
+                    if _platform._is_windows():
+                        return {
+                            "ok": False,
+                            "error_key": "err_apply_conflict",
+                            "detail": (
+                                f"failed to create symlink '{dst}' -> '{symlink_target}' "
+                                f"(Windows symlink privilege may be required): {e}"
+                            ),
+                        }
+                    raise
             else:
                 shutil.copy2(src, dst, follow_symlinks=False)
     else:

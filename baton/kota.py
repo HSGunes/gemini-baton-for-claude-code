@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import time
 from typing import Any
 
-from baton import ortam
+from baton import _platform, ortam
 
 QUOTA_CACHE_FILENAME = ".kota_onbellek.json"
 QUOTA_CACHE_TTL = 60.0
@@ -173,12 +172,12 @@ def fetch_agy_quota(
         last_fail = _FAILED_QUOTA_TS.get(fail_key)
         if last_fail is not None and (time.time() - last_fail) < QUOTA_FAIL_COOLDOWN:
             return None
-    if not agy_bin or shutil.which(agy_bin) is None:
+    if not agy_bin or _platform.find_executable(agy_bin) is None:
         _FAILED_QUOTA_TS[fail_key] = time.time()
         return None
     try:
         proc = subprocess.run(
-            [agy_bin, "usage", "--json"],
+            [*_platform.resolve_exec_cmd(agy_bin), "usage", "--json"],
             capture_output=True,
             text=True,
             encoding="utf-8",

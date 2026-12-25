@@ -51,7 +51,7 @@ Individual measurements from development sessions on this repository:
 - Claude Code (for the plugin)
 - Google Antigravity CLI `agy` on `PATH`, signed in
 - Python 3.10+
-- Linux or macOS (CI runs the test suite on both, Python 3.10–3.13). Windows is not supported.
+- Linux, macOS, or Windows (CI runs the test suite on all three, Python 3.10–3.13).
 
 ## Quick start
 
@@ -237,10 +237,10 @@ cd gemini-baton-for-claude-code
 python3 -m pytest                    # fake agy; never calls the real CLI
 claude plugin validate .
 claude plugin validate plugins/baton-relay
-ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # use your clone directly
+ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # Linux/macOS: use your clone directly
 ```
 
-Without the plugin, `python3 ajan.py --help` works with no install, and `pip install .` registers the `baton` and `ajan` commands.
+Without the plugin, `python3 ajan.py --help` (or `bin\baton.cmd --help` on Windows) works with no install, and `pip install .` registers the `baton` and `ajan` commands on Linux, macOS, and Windows.
 
 The social preview image (uploaded in GitHub repository settings, not used in the README) is regenerated with `python3 scripts/make_social_preview.py` (requires Pillow); for the demo, run `python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg`.
 

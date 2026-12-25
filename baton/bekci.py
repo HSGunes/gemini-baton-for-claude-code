@@ -13,7 +13,7 @@ import threading
 import time
 from typing import Any, Callable
 
-from baton import katalog, mesajlar, ortam, rapor, worktree
+from baton import _platform, katalog, mesajlar, ortam, rapor, worktree
 import baton_kopru
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
@@ -30,38 +30,50 @@ def _safe_nonneg_int(val: Any) -> int | None:
     return iv if iv >= 0 else None
 
 
+def _get_child_pgid(pid: int) -> int:
+    if hasattr(os, "getpgid"):
+        try:
+            return os.getpgid(pid)
+        except OSError:
+            return pid
+    return pid
+
+
+def _get_own_pgrp() -> int | None:
+    if hasattr(os, "getpgrp"):
+        try:
+            return os.getpgrp()
+        except OSError:
+            return None
+    return None
+
+
 def _kill_process_group(proc: subprocess.Popen[Any]) -> None:
-    """Terminate a child started with start_new_session=True and its entire process group."""
-    try:
-        pgid = os.getpgid(proc.pid)
-    except OSError:
-        pgid = proc.pid
-    if pgid <= 0 or pgid == os.getpgrp():
+    """Terminate a detached child and its entire process group/tree."""
+    if _platform._is_windows() or not hasattr(os, "killpg"):
+        _platform.terminate_pid_tree(proc.pid, force=True, include_group=True)
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+    pgid = _get_child_pgid(proc.pid)
+    own_pgrp = _get_own_pgrp()
+    if pgid <= 0 or (own_pgrp is not None and pgid == own_pgrp):
         try:
             proc.kill()
         except OSError:
             pass
         return
-    try:
-        os.killpg(pgid, signal.SIGTERM)
-    except ProcessLookupError:
-        return
-    except OSError:
-        pass
+    _platform.terminate_pgid(pgid, force=False)
     deadline = time.time() + 0.5
     while time.time() < deadline:
         proc.poll()
-        try:
-            os.killpg(pgid, 0)
-        except ProcessLookupError:
-            return
-        except OSError:
+        if not _platform.is_pgid_alive(pgid):
             return
         time.sleep(0.03)
-    try:
-        os.killpg(pgid, signal.SIGKILL)
-    except OSError:
-        pass
+    _platform.terminate_pgid(pgid, force=True)
 
 
 def _mark_steer_message_read(
@@ -107,7 +119,7 @@ def run_dogrulama_komut(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                start_new_session=True,
+                **_platform.popen_detached_kwargs(),
             )
             return proc.returncode, proc.stdout or ""
 
@@ -120,7 +132,7 @@ def run_dogrulama_komut(
             text=True,
             encoding="utf-8",
             errors="replace",
-            start_new_session=True,
+            **_platform.popen_detached_kwargs(),
         )
         try:
             out_str, _ = popen_proc.communicate(timeout=zaman_asimi)
@@ -358,10 +370,11 @@ def run_bekci(etiket: str) -> None:
         followup = meta.get("takip_mesaji", "")
         pointer_prompt = followup or mesajlar.tr("pointer_prompt_followup")
 
+    agy_exec = _platform.resolve_exec_cmd(agy_bin)
     use_stream_input = bool(meta.get("canli_girdi"))
     if use_stream_input:
         cmd = [
-            agy_bin,
+            *agy_exec,
             "--input-format",
             "stream-json",
             "--output-format",
@@ -370,7 +383,7 @@ def run_bekci(etiket: str) -> None:
         ]
     else:
         cmd = [
-            agy_bin,
+            *agy_exec,
             "-p",
             pointer_prompt,
             "--output-format",
@@ -438,19 +451,18 @@ def run_bekci(etiket: str) -> None:
     def _on_sigterm(_signum: int, _frame: Any) -> None:
         sigterm_received[0] = True
         pg = agy_pgid[0]
-        if pg is not None and pg > 0 and pg != os.getpgrp():
+        own_pgrp = _get_own_pgrp()
+        if pg is not None and pg > 0 and (own_pgrp is None or pg != own_pgrp):
             try:
-                os.killpg(pg, signal.SIGTERM)
+                _platform.terminate_pgid(pg, force=False)
                 return
             except Exception:
                 pass
         if agy_proc is not None and agy_proc.poll() is None:
             try:
-                pgid = os.getpgid(agy_proc.pid)
-                if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGTERM)
-                else:
-                    agy_proc.terminate()
+                _platform.terminate_pid_tree(
+                    agy_proc.pid, force=False, include_group=True
+                )
             except Exception:
                 try:
                     agy_proc.terminate()
@@ -494,8 +506,10 @@ def run_bekci(etiket: str) -> None:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             bufsize=1,
-            start_new_session=True,
+            **_platform.popen_detached_kwargs(),
         )
     except Exception as e:
         if prev_sigterm is not None:
@@ -535,10 +549,7 @@ def run_bekci(etiket: str) -> None:
             pass
         sys.exit(1)
 
-    try:
-        agy_pgid[0] = os.getpgid(agy_proc.pid)
-    except OSError:
-        agy_pgid[0] = agy_proc.pid
+    agy_pgid[0] = _get_child_pgid(agy_proc.pid)
     agy_starttime = ortam._read_proc_starttime(agy_proc.pid)
 
     def _record_agy_pid(m: dict[str, Any]) -> None:
@@ -578,38 +589,22 @@ def run_bekci(etiket: str) -> None:
             except OSError:
                 pass
 
-    def _pgid_alive(pgid: int) -> bool:
-        try:
-            os.killpg(pgid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return False
-        except OSError:
-            return False
-
     def _terminate_agy_group() -> None:
         _close_stream_stdin()
         if agy_proc is None:
             return
         pg = agy_pgid[0]
         if pg is None:
-            try:
-                pg = os.getpgid(agy_proc.pid)
-            except OSError:
-                pg = agy_proc.pid
-        own_pgrp = os.getpgrp()
-        can_pg = pg is not None and pg > 0 and pg != own_pgrp
+            pg = _get_child_pgid(agy_proc.pid)
+        own_pgrp = _get_own_pgrp()
+        can_pg = pg is not None and pg > 0 and (own_pgrp is None or pg != own_pgrp)
 
         # Always signal agy_pgid even if agy_proc already exited so grandchildren
         # holding stdout/stderr open are also cleaned up.
         if can_pg:
             assert pg is not None
             try:
-                os.killpg(pg, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+                _platform.terminate_pgid(pg, force=False)
             except Exception:
                 if agy_proc.poll() is None:
                     try:
@@ -625,26 +620,31 @@ def run_bekci(etiket: str) -> None:
         kill_deadline = time.time() + 1.5
         while time.time() < kill_deadline:
             proc_done = agy_proc.poll() is not None
-            grp_done = (not can_pg) or (pg is not None and not _pgid_alive(pg))
+            grp_done = (not can_pg) or (
+                pg is not None and not _platform.is_pgid_alive(pg)
+            )
             if proc_done and grp_done:
                 break
             time.sleep(0.05)
 
         proc_alive = agy_proc.poll() is None
-        grp_alive = can_pg and pg is not None and _pgid_alive(pg)
+        grp_alive = can_pg and pg is not None and _platform.is_pgid_alive(pg)
         if proc_alive or grp_alive:
             if can_pg:
                 assert pg is not None
                 try:
-                    os.killpg(pg, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                    _platform.terminate_pgid(pg, force=True)
                 except Exception:
                     if agy_proc.poll() is None:
                         try:
                             agy_proc.kill()
                         except Exception:
                             pass
+                if agy_proc.poll() is None:
+                    try:
+                        agy_proc.kill()
+                    except Exception:
+                        pass
             elif agy_proc.poll() is None:
                 try:
                     agy_proc.kill()
@@ -1178,7 +1178,7 @@ def run_bekci(etiket: str) -> None:
                     yf.write(final_response)
                     yf.flush()
                     os.fsync(yf.fileno())
-                os.replace(tmp_y, yanit_path)
+                _platform.atomic_replace(tmp_y, yanit_path)
             except Exception:
                 if os.path.exists(tmp_y):
                     try:
@@ -1254,11 +1254,12 @@ def run_bekci(etiket: str) -> None:
         steer_stop.set()
         _close_stream_stdin()
         pg_cur = agy_pgid[0]
+        own_pgrp = _get_own_pgrp()
         grp_still_live = (
             pg_cur is not None
             and pg_cur > 0
-            and pg_cur != os.getpgrp()
-            and _pgid_alive(pg_cur)
+            and (own_pgrp is None or pg_cur != own_pgrp)
+            and _platform.is_pgid_alive(pg_cur)
         )
         if (
             unexpected_err is not None

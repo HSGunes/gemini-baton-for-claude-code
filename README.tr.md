@@ -51,7 +51,7 @@ Bu deponun geliştirme oturumlarından tekil ölçümler:
 - Claude Code (eklenti için)
 - `PATH` üzerinde, oturumu açık `agy` (Google Antigravity CLI)
 - Python 3.10+
-- Linux ya da macOS (CI test paketini ikisinde de Python 3.10–3.13 ile çalıştırıyor). Windows desteklenmiyor.
+- Linux, macOS ya da Windows (CI test paketini üçünde de Python 3.10–3.13 ile çalıştırıyor).
 
 ## Hızlı başlangıç
 
@@ -227,10 +227,10 @@ cd gemini-baton-for-claude-code
 python3 -m pytest                    # sahte agy; gerçek CLI hiç çağrılmaz
 claude plugin validate .
 claude plugin validate plugins/baton-relay
-ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # klonu doğrudan kullan
+ln -sfn "$PWD/bin/baton" ~/.local/bin/baton   # Linux/macOS: klonu doğrudan kullan
 ```
 
-Eklenti olmadan da kullanılabilir: `python3 ajan.py --help` kurulum gerektirmez; `pip install .` ise `baton` ve `ajan` komutlarını kaydeder.
+Eklenti olmadan da kullanılabilir: `python3 ajan.py --help` (Windows'ta `bin\baton.cmd --help`) kurulum gerektirmez; `pip install .` ise Linux, macOS ve Windows'ta `baton` ve `ajan` komutlarını kaydeder.
 
 Sosyal önizleme görseli (GitHub depo ayarlarına yüklenir, README içinde kullanılmaz) `python3 scripts/make_social_preview.py` ile yeniden üretilir (Pillow gerektirir); demo için `python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg` çalıştırılır.
 

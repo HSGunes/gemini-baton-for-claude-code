@@ -362,11 +362,14 @@ def run_ajan(
     """ajan komutunu yalıtılmış ortamda çalıştırır."""
     assert "AJAN_AYAR" in env, "AJAN_AYAR ortam değişkeni tanımlı olmalı!"
     assert "AJAN_DIZIN" in env, "AJAN_DIZIN ortam değişkeni tanımlı olmalı!"
-    assert not env["AJAN_AYAR"].startswith(
-        os.path.expanduser("~/.gemini")
+    from baton import _platform
+
+    home_dir = _platform.get_home_dir()
+    assert not os.path.abspath(env["AJAN_AYAR"]).startswith(
+        os.path.abspath(os.path.join(home_dir, ".gemini"))
     ), "Gerçek ~/.gemini dizinine dokunulamaz!"
-    assert not env["AJAN_DIZIN"].startswith(
-        os.path.expanduser("~/.local/state/ajan")
+    assert not os.path.abspath(env["AJAN_DIZIN"]).startswith(
+        os.path.abspath(os.path.join(home_dir, ".local", "state", "ajan"))
     ), "Gerçek ~/.local/state/ajan dizinine dokunulamaz!"
 
     return subprocess.run(
@@ -1107,10 +1110,14 @@ def test_xdg_ve_ortam_degiskeni_onceligi(
     monkeypatch.delenv("AJAN_DIZIN", raising=False)
     assert get_state_root() == str((xdg_state / "ajan").resolve())
 
+    from baton import _platform
+
+    expected_home = _platform.get_home_dir()
+
     # 3. Varsayılan ~/.local/state/ajan
     monkeypatch.delenv("XDG_STATE_HOME", raising=False)
     assert get_state_root() == os.path.abspath(
-        os.path.expanduser("~/.local/state/ajan")
+        os.path.join(expected_home, ".local", "state", "ajan")
     )
 
     # 4. AJAN_AYAR önceliği
@@ -1120,7 +1127,7 @@ def test_xdg_ve_ortam_degiskeni_onceligi(
     # 5. Varsayılan settings.json
     monkeypatch.delenv("AJAN_AYAR", raising=False)
     assert get_settings_path() == os.path.abspath(
-        os.path.expanduser("~/.gemini/antigravity-cli/settings.json")
+        os.path.join(expected_home, ".gemini", "antigravity-cli", "settings.json")
     )
 
 

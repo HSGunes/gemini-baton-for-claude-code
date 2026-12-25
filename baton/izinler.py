@@ -9,7 +9,15 @@ import shutil
 import tempfile
 from typing import Any
 
-from baton import mesajlar
+from baton import _platform, mesajlar
+
+
+def _expand_user(path: str) -> str:
+    if path == "~":
+        return _platform.get_home_dir()
+    if path.startswith("~/") or (os.sep != "/" and path.startswith(f"~{os.sep}")):
+        return os.path.join(_platform.get_home_dir(), path[2:])
+    return os.path.expanduser(path)
 
 
 def path_covers(parent: str, child: str) -> bool:
@@ -24,11 +32,11 @@ def path_covers(parent: str, child: str) -> bool:
     ):
         return False
     try:
-        parent_real = os.path.realpath(
-            os.path.abspath(os.path.expanduser(parent.strip()))
+        parent_real = os.path.normcase(
+            os.path.realpath(os.path.abspath(_expand_user(parent.strip())))
         )
-        child_real = os.path.realpath(
-            os.path.abspath(os.path.expanduser(child.strip()))
+        child_real = os.path.normcase(
+            os.path.realpath(os.path.abspath(_expand_user(child.strip())))
         )
         return os.path.commonpath([parent_real, child_real]) == parent_real
     except (ValueError, OSError):
@@ -43,6 +51,11 @@ def _extract_path_rule_inner(rule: str, prefix: str) -> str | None:
     if not (rule.startswith(full_prefix) and rule.endswith(")")):
         return None
     inner = rule[len(full_prefix) : -1].strip()
+    if prefix == "unsandboxed":
+        if inner.startswith("write_file(") and inner.endswith(")"):
+            inner = inner[len("write_file(") : -1].strip()
+        elif inner.startswith("command(") and inner.endswith(")"):
+            return None
     if not inner or "\x00" in inner:
         return None
     return inner
@@ -59,13 +72,13 @@ def _find_missing_rules(
     for d in yaz_dirs:
         if not isinstance(d, str) or not d.strip() or "\x00" in d:
             continue
-        abs_d = os.path.abspath(os.path.expanduser(d.strip()))
+        abs_d = os.path.abspath(_expand_user(d.strip()))
         covered = False
         for rule in str_rules:
             inner = _extract_path_rule_inner(rule, "write_file")
             if inner is None:
                 continue
-            rule_p = os.path.abspath(os.path.expanduser(inner))
+            rule_p = os.path.abspath(_expand_user(inner))
             if path_covers(rule_p, abs_d):
                 covered = True
                 break
@@ -181,7 +194,7 @@ def add_permissions(missing_rules: list[str], settings_path: str) -> str:
                 f.write("\n")
                 f.flush()
                 os.fsync(f.fileno())
-            os.replace(tmp_path, settings_path)
+            _platform.atomic_replace(tmp_path, settings_path)
         except OSError as e:
             if tmp_path:
                 try:
@@ -241,7 +254,7 @@ def build_session_settings(
                 allow_rules = [r for r in raw_allow if isinstance(r, str)]
 
     excl_norm = [
-        os.path.realpath(os.path.abspath(os.path.expanduser(d.strip())))
+        os.path.realpath(os.path.abspath(_expand_user(d.strip())))
         for d in (exclude_write_dirs or [])
         if isinstance(d, str) and d.strip() and "\x00" not in d
     ]

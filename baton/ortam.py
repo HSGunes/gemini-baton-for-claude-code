@@ -7,41 +7,46 @@ from datetime import datetime
 import json
 import os
 import re
-import shutil
-import subprocess
 import sys
 import tempfile
 import time
 from typing import Any, Callable, Iterator
 
-try:
-    import fcntl
-except ImportError:  # pragma: no cover
-    fcntl = None  # type: ignore[assignment]
-
-from baton import izinler, mesajlar
+from baton import _platform, izinler, mesajlar
 
 ETIKET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def _expand_user(path: str) -> str:
+    if path == "~":
+        return _platform.get_home_dir()
+    if path.startswith("~/") or (os.sep != "/" and path.startswith(f"~{os.sep}")):
+        return os.path.join(_platform.get_home_dir(), path[2:])
+    return os.path.expanduser(path)
 
 
 def get_state_root() -> str:
     """Durum dizini kökünü döner ($AJAN_DIZIN, $XDG_STATE_HOME/ajan veya ~/.local/state/ajan)."""
     if "AJAN_DIZIN" in os.environ:
-        return os.path.abspath(os.path.expanduser(os.environ["AJAN_DIZIN"]))
+        return os.path.abspath(_expand_user(os.environ["AJAN_DIZIN"]))
     xdg_state = os.environ.get("XDG_STATE_HOME")
     if xdg_state:
-        return os.path.abspath(os.path.join(os.path.expanduser(xdg_state), "ajan"))
-    return os.path.abspath(os.path.expanduser("~/.local/state/ajan"))
+        return os.path.abspath(os.path.join(_expand_user(xdg_state), "ajan"))
+    return os.path.abspath(
+        os.path.join(_platform.get_home_dir(), ".local", "state", "ajan")
+    )
 
 
 def get_settings_path() -> str:
     """Gemini settings.json yolunu döner ($AJAN_AYAR veya varsayılan ~/.gemini/antigravity-cli/settings.json)."""
+    if "AJAN_AYAR" in os.environ:
+        return os.path.abspath(_expand_user(os.environ["AJAN_AYAR"]))
     return os.path.abspath(
-        os.path.expanduser(
-            os.environ.get(
-                "AJAN_AYAR",
-                os.path.expanduser("~/.gemini/antigravity-cli/settings.json"),
-            )
+        os.path.join(
+            _platform.get_home_dir(),
+            ".gemini",
+            "antigravity-cli",
+            "settings.json",
         )
     )
 
@@ -146,19 +151,9 @@ def get_cli_entrypoint() -> str:
 
 @contextmanager
 def file_lock(lock_path: str) -> Iterator[None]:
-    """Linux/macOS uyumlu advisory fcntl.flock bağlam yöneticisi."""
-    parent = os.path.dirname(os.path.abspath(lock_path))
-    if parent:
-        os.makedirs(parent, exist_ok=True)
-    if fcntl is None:
+    """Süreçler arası advisory dosya kilidi (POSIX fcntl.flock / Windows msvcrt)."""
+    with _platform.file_lock(lock_path):
         yield
-        return
-    with open(lock_path, "a+", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            yield
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
@@ -173,7 +168,7 @@ def _atomic_write_json(target_dir: str, filename: str, data: Any) -> None:
             json.dump(data, f, indent=2, ensure_ascii=False)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp_path, target_path)
+        _platform.atomic_replace(tmp_path, target_path)
     except Exception:
         try:
             if os.path.exists(tmp_path):
@@ -211,52 +206,7 @@ def _read_proc_starttime(pid: int) -> int | None:
 
 def is_pid_alive(pid: int | None) -> bool:
     """Verilen PID'nin canlı olup olmadığını kontrol eder."""
-    if not pid or pid <= 0:
-        return False
-    try:
-        wpid, _ = os.waitpid(pid, os.WNOHANG)
-        if wpid == pid:
-            return False
-    except ChildProcessError:
-        pass
-    except OSError:
-        pass
-
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return False
-    except OSError:
-        return False
-
-    stat_path = f"/proc/{pid}/stat"
-    if os.path.isdir("/proc"):
-        try:
-            with open(stat_path, "r", encoding="utf-8", errors="replace") as f:
-                stat_data = f.read()
-            rparen = stat_data.rfind(")")
-            if rparen != -1:
-                after = stat_data[rparen + 1 :].lstrip()
-                if after and after[0] in ("Z", "X"):
-                    return False
-        except OSError:
-            pass
-    else:
-        try:
-            proc = subprocess.run(
-                ["ps", "-o", "stat=", "-p", str(pid)],
-                capture_output=True,
-                text=True,
-                timeout=2.0,
-            )
-            state = proc.stdout.strip()
-            if state and state[0] == "Z":
-                return False
-        except Exception:
-            pass
-    return True
+    return _platform.is_pid_alive(pid)
 
 
 def _is_recorded_pid_alive(
@@ -308,9 +258,9 @@ def validate_etiket(etiket: str, state_root: str | None = None) -> str:
     ):
         raise ValueError(mesajlar.tr("err_invalid_etiket", etiket=etiket))
     root = state_root if state_root is not None else get_state_root()
-    real_root = os.path.realpath(root)
+    real_root = os.path.normcase(os.path.realpath(root))
     task_dir = os.path.join(root, etiket)
-    real_task = os.path.realpath(task_dir)
+    real_task = os.path.normcase(os.path.realpath(task_dir))
     try:
         common = os.path.commonpath([real_root, real_task])
     except ValueError as e:
@@ -459,7 +409,7 @@ def load_meta(task_dir: str) -> dict[str, Any] | None:
 def _require_agy_binary() -> bool:
     """agy ikilisinin erişilebilir ve çalıştırılabilir olduğunu doğrular."""
     agy_bin = get_agy_binary()
-    if not agy_bin or shutil.which(agy_bin) is None:
+    if not agy_bin or _platform.find_executable(agy_bin) is None:
         print(mesajlar.tr("err_agy_not_found", agy=agy_bin), file=sys.stderr)
         return False
     return True

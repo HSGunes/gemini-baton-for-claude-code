@@ -10,7 +10,7 @@ import sys
 import time
 from typing import Any
 
-from baton import mesajlar, ortam
+from baton import _platform, mesajlar, ortam
 
 # Kalite sırası elle belirlenir, isimden tahmin edilmez.
 PREFERRED_FAMILIES: list[str] = [
@@ -108,7 +108,7 @@ def fetch_models_from_agy(timeout: float = 20) -> list[dict[str, str]] | None:
     """`agy models` komutunu çalıştırıp model listesini döner; herhangi bir hatada None."""
     try:
         proc = subprocess.run(
-            [ortam.get_agy_binary(), "models"],
+            [*_platform.resolve_exec_cmd(ortam.get_agy_binary()), "models"],
             capture_output=True,
             text=True,
             encoding="utf-8",

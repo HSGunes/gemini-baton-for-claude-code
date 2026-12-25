@@ -9,13 +9,13 @@ import math
 import os
 import re
 import shutil
-import signal
 import subprocess
 import sys
 import time
 from typing import Any
 
 from baton import (
+    _platform,
     bekci,
     denetle,
     doktor,
@@ -599,7 +599,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     try:
         if os.path.islink(calisma_gemini) or os.path.exists(calisma_gemini):
             os.remove(calisma_gemini)
-        os.symlink("../GEMINI.md", calisma_gemini)
+        os.symlink(os.path.join("..", "GEMINI.md"), calisma_gemini)
     except Exception:
         shutil.copy2(gemini_path, calisma_gemini)
 
@@ -703,11 +703,11 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     # 6. Bekçi sürecini başlat
     bekci_proc = subprocess.Popen(
         [sys.executable, script_path, "_bekci", etiket],
-        start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
+        **_platform.popen_detached_kwargs(),
     )
     # bekçi kendi meta yazımından önce okunursa da canlı görünsün; bekçinin yazdığı pid/baslangic_zamani korunur
     ortam._record_bekci_pid(task_dir, initial_meta, bekci_proc.pid)
@@ -821,11 +821,11 @@ def calistir_devam(
     script_path = ortam.get_cli_entrypoint()
     bekci_proc = subprocess.Popen(
         [sys.executable, script_path, "_bekci", etiket],
-        start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
+        **_platform.popen_detached_kwargs(),
     )
     ortam._record_bekci_pid(task_dir, meta, bekci_proc.pid)
 
@@ -1713,13 +1713,13 @@ def _run_claude_ultrareview(
 ) -> tuple[int, str, str]:
     """Run read-only `claude ultrareview --no-post` in repo_root."""
     cl_bin = baton_kopru.get_claude_binary()
-    if not cl_bin or shutil.which(cl_bin) is None:
+    if not cl_bin or _platform.find_executable(cl_bin) is None:
         return (
             1,
             "",
             f"Error: claude binary not found: {cl_bin} (override with AJAN_CLAUDE).\n",
         )
-    cmd = [cl_bin, "ultrareview", "--no-post"]
+    cmd = [*_platform.resolve_exec_cmd(cl_bin), "ultrareview", "--no-post"]
     if as_json:
         cmd.append("--json")
     if base_ref:
@@ -2297,23 +2297,12 @@ def cmd_iptal(args: argparse.Namespace) -> None:
 
     # SIGTERM gönder (önce agy süreç grubu, sonra bekçi)
     if pid and ortam.is_pid_alive(pid):
-        try:
-            pgid = os.getpgid(pid)
-            if pgid != os.getpgrp():
-                os.killpg(pgid, signal.SIGTERM)
-            else:
-                os.kill(pid, signal.SIGTERM)
-        except Exception:
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except Exception:
-                pass
+        _platform.terminate_pid_tree(pid, force=False, include_group=True)
 
     if bekci_pid and ortam.is_pid_alive(bekci_pid):
-        try:
-            os.kill(bekci_pid, signal.SIGTERM)
-        except Exception:
-            pass
+        _platform.terminate_pid_tree(
+            bekci_pid, force=False, include_group=False
+        )
 
     # 5 saniye boyunca sonlanmayı bekle (bekçi yeni pid yazdıysa onu da yakala)
     start_t = time.time()
@@ -2322,17 +2311,9 @@ def cmd_iptal(args: argparse.Namespace) -> None:
         if cur_m and cur_m.get("pid") and cur_m.get("pid") != pid:
             pid = cur_m.get("pid")
             if pid and ortam.is_pid_alive(pid):
-                try:
-                    pgid = os.getpgid(pid)
-                    if pgid != os.getpgrp():
-                        os.killpg(pgid, signal.SIGTERM)
-                    else:
-                        os.kill(pid, signal.SIGTERM)
-                except Exception:
-                    try:
-                        os.kill(pid, signal.SIGTERM)
-                    except Exception:
-                        pass
+                _platform.terminate_pid_tree(
+                    pid, force=False, include_group=True
+                )
         pid_alive = bool(pid and ortam.is_pid_alive(pid))
         bekci_alive = bool(bekci_pid and ortam.is_pid_alive(bekci_pid))
         if not pid_alive and not bekci_alive:
@@ -2342,24 +2323,13 @@ def cmd_iptal(args: argparse.Namespace) -> None:
         cur_m = ortam.load_meta(task_dir)
         if cur_m and cur_m.get("pid"):
             pid = cur_m.get("pid")
-        # Hala canlıysa SIGKILL
+        # Hala canlıysa zorla sonlandır (SIGKILL / taskkill /F)
         if pid and ortam.is_pid_alive(pid):
-            try:
-                pgid = os.getpgid(pid)
-                if pgid != os.getpgrp():
-                    os.killpg(pgid, signal.SIGKILL)
-                else:
-                    os.kill(pid, signal.SIGKILL)
-            except Exception:
-                try:
-                    os.kill(pid, signal.SIGKILL)
-                except Exception:
-                    pass
+            _platform.terminate_pid_tree(pid, force=True, include_group=True)
         if bekci_pid and ortam.is_pid_alive(bekci_pid):
-            try:
-                os.kill(bekci_pid, signal.SIGKILL)
-            except Exception:
-                pass
+            _platform.terminate_pid_tree(
+                bekci_pid, force=True, include_group=False
+            )
 
     # Bekçi, ölmeden önce kendi sözlüğüyle "calisiyor" yazmış olabilir; iptali kalıcı yap.
     final_meta = ortam.load_meta(task_dir) or meta
@@ -2413,12 +2383,15 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                         if not ometa:
                             continue
                         owt = str(ometa.get("worktree_path") or "").strip()
-                        if owt and os.path.abspath(owt) == wt_abs:
+                        if owt and os.path.normcase(os.path.abspath(owt)) == os.path.normcase(wt_abs):
                             wt_referenced_elsewhere = True
                             break
                 wt_inside_tdir = bool(
                     wt_abs
-                    and wt_abs == os.path.join(os.path.abspath(tdir), "worktree")
+                    and os.path.normcase(wt_abs)
+                    == os.path.normcase(
+                        os.path.join(os.path.abspath(tdir), "worktree")
+                    )
                 )
                 if meta.get("durum") == "devredildi" and wt_referenced_elsewhere:
                     continue
@@ -2438,7 +2411,13 @@ def cmd_temizle(args: argparse.Namespace) -> None:
                 if cid and not keep_agy:
                     try:
                         subprocess.run(
-                            [ortam.get_agy_binary(), "conversations", "clean", cid, "-y"],
+                            [
+                                *_platform.resolve_exec_cmd(ortam.get_agy_binary()),
+                                "conversations",
+                                "clean",
+                                cid,
+                                "-y",
+                            ],
                             capture_output=True,
                             timeout=5.0,
                         )
@@ -2515,7 +2494,13 @@ def cmd_sikistir(args: argparse.Namespace) -> None:
         sys.exit(1)
     try:
         proc = subprocess.run(
-            [ortam.get_agy_binary(), "conversations", "compact", cid, "-y"],
+            [
+                *_platform.resolve_exec_cmd(ortam.get_agy_binary()),
+                "conversations",
+                "compact",
+                cid,
+                "-y",
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -2939,7 +2924,11 @@ def cmd_sunucu(args: argparse.Namespace) -> None:
     as_json = bool(getattr(args, "json", False))
     try:
         proc = subprocess.run(
-            [ortam.get_agy_binary(), "server", agy_sub],
+            [
+                *_platform.resolve_exec_cmd(ortam.get_agy_binary()),
+                "server",
+                agy_sub,
+            ],
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -3281,9 +3270,9 @@ def cmd_aktar(args: argparse.Namespace) -> None:
             real_p = os.path.realpath(abs_p)
             if not os.path.exists(abs_p):
                 try:
-                    in_state = (
-                        os.path.commonpath([real_state, real_p]) == real_state
-                    )
+                    in_state = os.path.normcase(
+                        os.path.commonpath([real_state, real_p])
+                    ) == os.path.normcase(real_state)
                 except ValueError:
                     in_state = False
                 if in_state:
