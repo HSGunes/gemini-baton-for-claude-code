@@ -28,7 +28,7 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`). Sandbox görevleri izinli `--yaz`/`--oku` dizinlerindeki dosyaları `GEMINI.md` içine otomatik olarak listeler ve kabuk erişimi olmadan derin dizin keşfi için kapsam-kilitli, salt-okunur `dizin_listele` MCP aracını sunar.
 - **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Kapsamlı test paketi (134+ test) sahte `agy`/`claude` ile çalışır.
+- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Kapsamlı test paketi (Linux, macOS ve Windows üzerinde 180+ test) sahte `agy`/`claude` ile çalışır.
 - **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`), kapsam-kilitli sandbox dosya listelemesi (`dizin_listele`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
 
 ## Ölçülmüş maliyet
@@ -70,7 +70,7 @@ pipx install git+https://github.com/HSGunes/gemini-baton-for-claude-code
 baton --help
 ```
 
-Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, dört komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın.
+Eklentinin kendisi yalnız Markdown'dır (`plugins/baton-relay/` içinde skill, dört komut, alt ajan); `baton` CLI'si ayrıca [pipx](https://pipx.pypa.io/stable/installation/) ile kurulur. `~/.local/bin` `PATH`'te değilse `pipx ensurepath` çalıştırın. Tek adımlı çapraz platform kurulumu (ortam denetimi, isteğe bağlı MCP köprü kaydı, `--hooks user|project` ve `--config`; yazma veya komut izinlerini hiçbir zaman değiştirmez) için `baton kur` (`baton setup`, önizleme: `--onizle`) çalıştırın.
 
 Sonra Gemini'nin projene yazmasına izin ver; bu her proje için bir kez yapılır ve önce agy'nin `settings.json` dosyasının yedeği alınır:
 
@@ -132,7 +132,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--sablon AD` (`--template`), `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
 | `bekle [<etiket>...]` | `--zaman-asimi SANİYE` (çıkış `4`: çalışan görevden canlı soru geldi) |
 | `yanitla <etiket>` (`answer`, `reply`) | `-m METİN` (zorunlu), `--soru-id ID` |
 | `yonlendir <etiket>` (`steer`) | `-m METİN` (çalışan göreve tur-içi yönlendirme mesajı; `--canli-girdi` ile NDJSON stdin'e veya MCP'ye iletilir) |
@@ -149,6 +149,8 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `denetle <etiket>` (`audit`) | `--siki` (`--strict`), `--json` (test gevşetme, kapsam, silme, maskeli gizli anahtar) |
 | `uygula <etiket>` (`apply`) | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (thinking/cache isabet oranı ve hata dökümü dahil) |
+| `gecmis` (`history`) | filtrelenebilir görev geçmişi (`--gun N`, `--durum`, `--model`, `--ara`, `--cok-turlu`, `--tumu`, `--son N`, `--json`) |
+| `disari-aktar` (`export`) | JSON/CSV/Markdown görev telemetrisi dışa aktarımı (`--anonim` / `--anonymize`, `--gun N`, `--tumu`) |
 | `devam <etiket>` | `-m METİN` (zorunlu), `--bekle` |
 | `dogrula <etiket>` | `--test KOMUT` (`.baton.json` içinde varsa isteğe bağlı), `--tur N` (varsayılan 3), `--cwd DİZİN` (varsayılan görev worktree'si), `--zaman-asimi SANİYE` |
 | `izle [<etiket>]` | canlı olay akışı veya kontrol kulesi (`--tumu`/`--all`, `--aralik`, `--tek-kare`/`--once`, `--claude-ajanlari`/`--with-claude`) |
@@ -158,9 +160,11 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `hooks install\|status\|remove` | dizin politikasına uyumlu Claude Code kanca yöneticisi (`--scope project\|user`, `--dizin`, `--json`) |
 | `toplu <plan>` (`batch`) | bildirimsel paralel DAG yürütücü ve çakışma matrisi (`--es-zamanli N`, `--sunucu`, `--onizle`, `--json`) |
 | `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | paylaşımlı yerel `agy server` yaşam döngüsü (`--json`) |
+| `sablon` (`templates`) | yerleşik (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`) ve `.baton/templates/*.md` görev özeti şablonları (`baslat --sablon`) |
+| `kur` (`setup`) | tek adımlı çapraz platform kurulumu (`--onizle`, `--hooks user|project`, `--config`, `--json`; yazma/komut izinlerini değiştirmez) |
 | `izin kontrol` | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB ve MCP kayıt sağlığı (`--json`) |
+| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB ve MCP kayıt sağlığı ile güvenli bakım (`--duzelt` / `--fix`, `--eski-kurallari-temizle`, `--json`) |
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
 
@@ -187,7 +191,7 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 
 ### İki yönlü MCP köprüsü (isteğe bağlı kurulum)
 
-Görev-kapsamlı canlı soru-cevap varsayılan açıktır ve global ayar gerektirmez: `baton baslat` yalnız o görevin `calisma/.agents/plugins/baton/` dizinine geçici MCP bağlantısı kurar (`--kopru-yok` / `--no-bridge` ile kapatılır). Araçlar rol ve bağlam duyarlıdır (`annotations`, `outputSchema`/`structuredContent` ve istendiğinde `notifications/progress` destekli); sandbox görevleri için otomatik çalışma alanı dosya listelemesine ek olarak kapsam-kilitli salt-okunur `dizin_listele` aracı, `gorev_diff`, `gorev_denetle` ve `pano_sil` ile salt-okunur MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) ve Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`) sunulur. Etkileşimli Claude Code ve `agy` oturumlarının ortak pano/mesaj kutusunu, görev durumunu ve ters yön danışmanlığı doğrudan kullanması için bir kez kaydedin (`baton doktor` ile doğrulayın):
+Görev-kapsamlı canlı soru-cevap varsayılan açıktır ve global ayar gerektirmez: `baton baslat` yalnız o görevin `calisma/.agents/plugins/baton/` dizinine geçici MCP bağlantısı kurar (`--kopru-yok` / `--no-bridge` ile kapatılır). Araçlar rol ve bağlam duyarlıdır (`annotations`, `outputSchema`/`structuredContent` ve istendiğinde `notifications/progress` destekli); sandbox görevleri için otomatik çalışma alanı dosya listelemesine ek olarak kapsam-kilitli salt-okunur `dizin_listele` aracı, `gorev_diff`, `gorev_denetle` ve `pano_sil` ile salt-okunur MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) ve Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`) sunulur. Etkileşimli Claude Code ve `agy` oturumlarının ortak pano/mesaj kutusunu, görev durumunu ve ters yön danışmanlığı doğrudan kullanması için `baton kur` çalıştırın ya da bir kez elle kaydedin (`baton doktor` ile doğrulayın):
 
 ```bash
 agy mcp add baton -- baton mcp --rol gemini

@@ -28,7 +28,7 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`). Sandbox tasks automatically inject a workspace file listing for allowed `--yaz`/`--oku` directories into `GEMINI.md` and expose the scope-locked, read-only `dizin_listele` MCP tool so Gemini can discover deeper files without shell access.
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with a comprehensive test suite (134+ tests) running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with a comprehensive test suite (180+ tests across Linux, macOS, and Windows) running against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), scoped sandbox file listing (`dizin_listele`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 
 ## Measured cost
@@ -71,7 +71,7 @@ export AJAN_DIL=en        # English messages (default: Turkish)
 baton --help
 ```
 
-The plugin itself is Markdown only (skill, four commands, subagent in `plugins/baton-relay/`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`.
+The plugin itself is Markdown only (skill, four commands, subagent in `plugins/baton-relay/`); the `baton` CLI is installed separately with [pipx](https://pipx.pypa.io/stable/installation/). If `~/.local/bin` is not on your `PATH`, run `pipx ensurepath`. For one-shot cross-platform onboarding (environment checks, optional MCP bridge registration, `--hooks user|project`, and `--config`; never mutates write or command permissions), run `baton kur` (`baton setup`; preview with `--onizle`).
 
 Then allow Gemini to write inside your project, once per project (it backs up agy's `settings.json` first):
 
@@ -142,7 +142,7 @@ Subcommands are Turkish. The English meaning is in the second column.
 
 | Command | Meaning | Key options |
 |---|---|---|
-| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
+| `baslat <tag>` | start | `-g FILE...` or `-m TEXT`, `--sablon NAME` (`--template`), `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DIR`, `--oku DIR`, `--komut PREFIX`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [BRANCH]`, `--worktree-yok`, `--sonra DEP`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
 | `bekle [<tag>...]` | wait | `--zaman-asimi SECONDS` (exit `4`: running task asked a live question) |
 | `yanitla <tag>` | answer/reply | `-m TEXT` (required), `--soru-id ID` |
 | `yonlendir <tag>` (`steer`) | mid-turn steering | `-m TEXT` (sends live steering note to `gemini:<tag>`, delivered over NDJSON with `--canli-girdi` or MCP) |
@@ -159,6 +159,8 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
 | `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (includes thinking/cache hit rates & error breakdown) |
+| `gecmis` (`history`) | filterable task history | `--gun N`, `--durum STATUS`, `--model`, `--ara TEXT`, `--cok-turlu`, `--tumu`, `--son N`, `--json` |
+| `disari-aktar` (`export`) | export task telemetry (JSON/CSV/Markdown) | `--anonim` (`--anonymize`), `--gun N`, `--tumu` |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
 | `dogrula <tag>` | verify loop | `--test CMD` (optional when set in `.baton.json`), `--tur N` (default 3), `--cwd DIR` (defaults to task worktree), `--zaman-asimi SECONDS` |
 | `izle [<tag>]` | live event stream or dashboard | `--tumu` (`--all`), `--aralik` (`--interval`), `--tek-kare` (`--once`), `--claude-ajanlari` (`--with-claude`) |
@@ -168,9 +170,11 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `hooks install\|status\|remove` | manage directory-safe Claude Code hooks | `--scope project\|user`, `--dizin DIR`, `--json` |
 | `toplu <plan>` (`batch`) | declarative parallel DAG runner & conflict matrix | `--es-zamanli N` (`--concurrency`), `--sunucu` (`--server`), `--onizle` (`--dry-run`), `--json` |
 | `sunucu baslat\|durum\|durdur\|yeniden-baslat` (`server`) | manage shared local `agy server` | `--json` |
+| `sablon` (`templates`) | built-in & local brief templates | built-in (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`) & `.baton/templates/*.md` (used with `baslat --sablon`) |
+| `kur` (`setup`) | one-shot cross-platform onboarding | `--onizle`, `--hooks user|project`, `--config`, `--json` (never mutates write/command permissions) |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | check Python, `agy` + quota, `claude`, `settings.json`, bridge DB, and MCP registrations | `--json` |
+| `doktor` (`doctor`) | check & safely repair Python, `agy` + quota, `claude`, `settings.json`, bridge DB, and MCP registrations | `--duzelt` (`--fix`), `--eski-kurallari-temizle`, `--json` |
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
@@ -197,7 +201,7 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 
 ### Two-way MCP bridge (optional setup)
 
-Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). Tools are role- and context-aware (with `annotations`, `outputSchema`/`structuredContent`, and `notifications/progress` when requested), including `dizin_listele` (scoped read-only file listing for sandbox tasks alongside the auto-injected workspace listing), `gorev_diff`, `gorev_denetle`, and `pano_sil`, plus read-only MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) and Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`). To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, register once (verify with `baton doktor`):
+Task-scoped live Q&A is enabled by default and requires no global config: `baton baslat` injects a task-local MCP plugin under `calisma/.agents/plugins/baton/` (disable with `--no-bridge` / `--kopru-yok`). Tools are role- and context-aware (with `annotations`, `outputSchema`/`structuredContent`, and `notifications/progress` when requested), including `dizin_listele` (scoped read-only file listing for sandbox tasks alongside the auto-injected workspace listing), `gorev_diff`, `gorev_denetle`, and `pano_sil`, plus read-only MCP Resources (`baton://tasks`, `baton://board`, `baton://questions/pending`, `baton://tasks/{etiket}/report`, `baton://tasks/{etiket}/diff`) and Prompts (`adversarial-diff-review`, `task-brief`, `handoff-summary`). To let interactive Claude Code and `agy` sessions share the board/mailbox, task status, and reverse advisory directly, run `baton kur` or register manually once (verify with `baton doktor`):
 
 ```bash
 agy mcp add baton -- baton mcp --rol gemini

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime
 import json
 import os
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from typing import Any
 
@@ -40,6 +43,102 @@ def _find_legacy_unsandboxed_rules(data: dict[str, Any]) -> list[str]:
                     seen.add(rule)
                     found.append(rule)
     return found
+
+
+def _strip_legacy_unsandboxed_rules(data: dict[str, Any]) -> list[str]:
+    """Remove only legacy unsandboxed(...) rules from allow/deny/ask lists in-place."""
+    removed: list[str] = []
+    seen: set[str] = set()
+    containers: list[dict[str, Any]] = []
+    raw_perms = data.get("permissions")
+    if isinstance(raw_perms, dict):
+        containers.append(raw_perms)
+    containers.append(data)
+    for container in containers:
+        for sec in ("allow", "deny", "ask"):
+            rules = container.get(sec)
+            if not isinstance(rules, list):
+                continue
+            kept: list[Any] = []
+            changed = False
+            for rule in rules:
+                if isinstance(rule, str) and _LEGACY_UNSANDBOXED_RE.match(rule):
+                    changed = True
+                    if rule not in seen:
+                        seen.add(rule)
+                        removed.append(rule)
+                else:
+                    kept.append(rule)
+            if changed:
+                container[sec] = kept
+    return removed
+
+
+def _atomic_write_json_file(target_path: str, data: dict[str, Any]) -> None:
+    """Atomically replace a JSON config file via tempfile + fsync + _platform.atomic_replace."""
+    abs_path = os.path.abspath(target_path)
+    parent = os.path.dirname(abs_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        dir=parent,
+        prefix=f".{os.path.basename(abs_path)}.{os.getpid()}.",
+        suffix=".tmp",
+    )
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        _platform.atomic_replace(tmp_path, abs_path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
+def _clean_legacy_rules_file(
+    cfg_path: str, expected_rules: list[str], *, dry_run: bool
+) -> dict[str, Any]:
+    """Clean legacy unsandboxed(...) rules from a single JSON config file with backup."""
+    if dry_run:
+        return {
+            "path": cfg_path,
+            "removed_rules": list(expected_rules),
+            "backup": None,
+            "status": "would_clean",
+        }
+    with ortam.file_lock(cfg_path + ".lock"):
+        with open(cfg_path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if not isinstance(loaded, dict):
+            raise ValueError(f"root is not an object: {cfg_path}")
+        removed = _strip_legacy_unsandboxed_rules(loaded)
+        if not removed:
+            return {
+                "path": cfg_path,
+                "removed_rules": [],
+                "backup": None,
+                "status": "already_clean",
+            }
+        ts = datetime.now().strftime("%Y%m%d-%H%M%S")
+        backup_path = f"{cfg_path}.bak-{ts}"
+        idx = 1
+        while os.path.exists(backup_path):
+            backup_path = f"{cfg_path}.bak-{ts}-{idx}"
+            idx += 1
+        shutil.copy2(cfg_path, backup_path)
+        _atomic_write_json_file(cfg_path, loaded)
+        return {
+            "path": cfg_path,
+            "removed_rules": removed,
+            "backup": backup_path,
+            "status": "cleaned",
+        }
 
 
 def _has_mcp_server(config_path: str, server_name: str = "baton") -> bool:
@@ -366,10 +465,290 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     }
 
 
+def _load_catalog_for_state_root(state_root: str) -> dict[str, Any]:
+    """Invoke katalog.load_catalog(refresh=True) scoped to state_root."""
+    abs_root = os.path.abspath(state_root)
+    if abs_root == ortam.get_state_root():
+        return katalog.load_catalog(refresh=True)
+    had_env = "AJAN_DIZIN" in os.environ
+    prev_env = os.environ.get("AJAN_DIZIN")
+    os.environ["AJAN_DIZIN"] = abs_root
+    try:
+        return katalog.load_catalog(refresh=True)
+    finally:
+        if had_env and prev_env is not None:
+            os.environ["AJAN_DIZIN"] = prev_env
+        else:
+            os.environ.pop("AJAN_DIZIN", None)
+
+
+def run_doktor_fix(
+    state_root: str,
+    settings_path: str,
+    *,
+    dry_run: bool = False,
+    clean_legacy_rules: bool = False,
+) -> dict[str, Any]:
+    """Perform safe non-privilege maintenance (never adds allow/write/command rules)."""
+    pre_report = run_doktor_checks(state_root, settings_path)
+
+    closed_mirrors_marked = 0
+    orphaned_questions_cancelled = 0
+    db_info = pre_report.get("kopru_db") or {}
+    kopru_db = str(db_info.get("path") or baton_kopru.get_kopru_db_path(state_root))
+    if db_info.get("exists") and db_info.get("ok"):
+        closed_sql = """
+            SELECT m.id
+            FROM mesajlar m
+            WHERE m.okundu = 0
+              AND (m.konu LIKE 'soru:%' OR m.konu LIKE 'yanit:%')
+              AND EXISTS (
+                  SELECT 1 FROM sorular s
+                  WHERE s.durum != 'bekliyor'
+                    AND s.id = CASE
+                        WHEN m.konu LIKE 'soru:%' THEN SUBSTR(m.konu, 6)
+                        ELSE SUBSTR(m.konu, 7)
+                    END
+              )
+        """
+        orphans = db_info.get("orphaned_questions") or []
+        orphan_ids = [
+            str(o["id"])
+            for o in orphans
+            if isinstance(o, dict) and o.get("id")
+        ]
+        try:
+            if dry_run:
+                with baton_kopru._db_conn(kopru_db, write=False) as conn:
+                    rows = conn.execute(closed_sql).fetchall()
+                closed_mirrors_marked = len(rows)
+                orphaned_questions_cancelled = len(orphan_ids)
+            else:
+                with baton_kopru._db_conn(kopru_db, write=True) as conn:
+                    rows = conn.execute(closed_sql).fetchall()
+                    closed_ids = [int(r["id"]) for r in rows]
+                    for idx in range(0, len(closed_ids), 500):
+                        chunk = closed_ids[idx : idx + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"UPDATE mesajlar SET okundu = 1 WHERE id IN ({ph}) AND okundu = 0",
+                            chunk,
+                        )
+                        closed_mirrors_marked += int(cur.rowcount or 0)
+
+                    for sid in orphan_ids:
+                        cur = conn.execute(
+                            "UPDATE sorular SET durum = 'iptal' WHERE id = ? AND durum = 'bekliyor'",
+                            (sid,),
+                        )
+                        orphaned_questions_cancelled += int(cur.rowcount or 0)
+                        conn.execute(
+                            "UPDATE mesajlar SET okundu = 1 WHERE konu IN (?, ?) AND okundu = 0",
+                            (f"soru:{sid}", f"yanit:{sid}"),
+                        )
+        except sqlite3.Error:
+            pass
+
+    agy_info = pre_report.get("agy") or {}
+    agy_exists = bool(agy_info.get("ok"))
+    needs_cache_refresh = bool(
+        agy_info.get("cache_stale") or int(agy_info.get("cached_models") or 0) == 0
+    )
+    models_cache_refreshed = False
+    models_cache_status = "fresh"
+    models_cache_count = int(agy_info.get("cached_models") or 0)
+    if needs_cache_refresh:
+        if not agy_exists:
+            models_cache_status = "skipped_missing_binary"
+        elif dry_run:
+            models_cache_status = "would_refresh"
+        else:
+            cat = _load_catalog_for_state_root(state_root)
+            if cat.get("kaynak") == "agy":
+                models_cache_refreshed = True
+                models_cache_status = "refreshed"
+                models_cache_count = len(cat.get("models") or [])
+            else:
+                models_cache_status = "failed"
+
+    legacy_rules_cleaned: list[dict[str, Any]] = []
+    fix_ok = True
+    if clean_legacy_rules:
+        for item in pre_report.get("legacy_unsandboxed_rules") or []:
+            cfg_path = str(item.get("path") or "")
+            rules = [
+                str(r) for r in (item.get("rules") or []) if isinstance(r, str)
+            ]
+            if not cfg_path or not rules:
+                continue
+            try:
+                legacy_rules_cleaned.append(
+                    _clean_legacy_rules_file(cfg_path, rules, dry_run=dry_run)
+                )
+            except (OSError, ValueError) as e:
+                fix_ok = False
+                legacy_rules_cleaned.append(
+                    {
+                        "path": cfg_path,
+                        "removed_rules": [],
+                        "backup": None,
+                        "status": "failed",
+                        "error": str(e),
+                    }
+                )
+
+    post_report = run_doktor_checks(state_root, settings_path)
+    return {
+        "ok": fix_ok,
+        "dry_run": bool(dry_run),
+        "closed_mirrors_marked": closed_mirrors_marked,
+        "orphaned_questions_cancelled": orphaned_questions_cancelled,
+        "models_cache_refreshed": models_cache_refreshed,
+        "models_cache_status": models_cache_status,
+        "models_cache_count": models_cache_count,
+        "legacy_rules_cleaned": legacy_rules_cleaned,
+        "doktor": post_report,
+    }
+
+
+def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
+    """Format a concise TR/EN summary for doktor --duzelt / --fix."""
+    is_en = mesajlar.get_lang() == "en"
+    dry_run = bool(fix_res.get("dry_run"))
+    lines: list[str] = []
+    if dry_run:
+        lines.append(
+            "=== Baton Doktor Fix (dry-run) ==="
+            if is_en
+            else "=== Baton Doktor Düzeltme (önizleme) ==="
+        )
+    else:
+        lines.append(
+            "=== Baton Doktor Fix ==="
+            if is_en
+            else "=== Baton Doktor Düzeltme ==="
+        )
+
+    closed_cnt = int(fix_res.get("closed_mirrors_marked") or 0)
+    orphan_cnt = int(fix_res.get("orphaned_questions_cancelled") or 0)
+    if dry_run:
+        lines.append(
+            f"[{'PLAN' if closed_cnt else 'OK'}] closed Q&A mirrors to mark read: {closed_cnt}"
+            if is_en
+            else f"[{'PLAN' if closed_cnt else 'OK'}] okundu işaretlenecek kapalı soru/yanıt aynası: {closed_cnt}"
+        )
+        lines.append(
+            f"[{'PLAN' if orphan_cnt else 'OK'}] orphaned pending questions to cancel: {orphan_cnt}"
+            if is_en
+            else f"[{'PLAN' if orphan_cnt else 'OK'}] iptal edilecek yetim bekleyen soru: {orphan_cnt}"
+        )
+    else:
+        lines.append(
+            f"[OK] closed Q&A mirrors marked read: {closed_cnt}"
+            if is_en
+            else f"[OK] okundu işaretlenen kapalı soru/yanıt aynası: {closed_cnt}"
+        )
+        lines.append(
+            f"[OK] orphaned pending questions cancelled: {orphan_cnt}"
+            if is_en
+            else f"[OK] iptal edilen yetim bekleyen soru: {orphan_cnt}"
+        )
+
+    mc_st = str(fix_res.get("models_cache_status") or "fresh")
+    mc_cnt = int(fix_res.get("models_cache_count") or 0)
+    if mc_st == "would_refresh":
+        lines.append(
+            "[PLAN] models_cache: would refresh from agy"
+            if is_en
+            else "[PLAN] models_cache: agy üzerinden yenilenecek"
+        )
+    elif mc_st == "refreshed":
+        lines.append(
+            f"[OK] models_cache: refreshed ({mc_cnt} models)"
+            if is_en
+            else f"[OK] models_cache: yenilendi ({mc_cnt} model)"
+        )
+    elif mc_st == "fresh":
+        lines.append(
+            f"[OK] models_cache: already fresh ({mc_cnt} models)"
+            if is_en
+            else f"[OK] models_cache: zaten güncel ({mc_cnt} model)"
+        )
+    elif mc_st == "skipped_missing_binary":
+        lines.append(
+            "[SKIP] models_cache: agy binary not found"
+            if is_en
+            else "[ATLA] models_cache: agy ikilisi bulunamadı"
+        )
+    else:
+        lines.append(
+            "[WARN] models_cache: refresh failed"
+            if is_en
+            else "[WARN] models_cache: yenileme başarısız"
+        )
+
+    cleaned = fix_res.get("legacy_rules_cleaned") or []
+    if cleaned:
+        for item in cleaned:
+            st = item.get("status")
+            path = item.get("path") or ""
+            rules_txt = ", ".join(item.get("removed_rules") or [])
+            if st == "would_clean":
+                lines.append(
+                    f"[PLAN] legacy rules ({path}): would remove {rules_txt}"
+                    if is_en
+                    else f"[PLAN] eski kurallar ({path}): kaldırılacak {rules_txt}"
+                )
+            elif st == "cleaned":
+                bak = item.get("backup") or ""
+                lines.append(
+                    f"[OK] legacy rules ({path}): removed {rules_txt} (backup: {bak})"
+                    if is_en
+                    else f"[OK] eski kurallar ({path}): kaldırıldı {rules_txt} (yedek: {bak})"
+                )
+            elif st == "failed":
+                lines.append(
+                    f"[ERR] legacy rules ({path}): {item.get('error') or 'failed'}"
+                )
+    else:
+        rem_legacy = (fix_res.get("doktor") or {}).get(
+            "legacy_unsandboxed_rules"
+        ) or []
+        if rem_legacy:
+            lines.append(
+                "[INFO] legacy unsandboxed(...) rules remain (pass --clean-legacy-rules to remove)"
+                if is_en
+                else "[BİLGİ] eski unsandboxed(...) kuralları duruyor (kaldırmak için --eski-kurallari-temizle)"
+            )
+
+    post_ok = bool((fix_res.get("doktor") or {}).get("ok"))
+    lines.append(
+        f"Health check (doktor): {'OK' if post_ok else 'ERR'}"
+        if is_en
+        else f"Sağlık denetimi (doktor): {'OK' if post_ok else 'HATA'}"
+    )
+    return "\n".join(lines)
+
+
 def cmd_doktor(args: argparse.Namespace) -> None:
-    """Kurulum, izin, önbellek ve MCP köprü sağlığını raporlar."""
+    """Kurulum, izin, önbellek ve MCP köprü sağlığını raporlar (veya --duzelt ile güvenli bakım yapar)."""
     state_root = ortam.get_state_root()
     settings_path = ortam.get_settings_path()
+    if getattr(args, "duzelt", False):
+        fix_res = run_doktor_fix(
+            state_root,
+            settings_path,
+            dry_run=bool(getattr(args, "onizle", False)),
+            clean_legacy_rules=bool(
+                getattr(args, "eski_kurallari_temizle", False)
+            ),
+        )
+        if getattr(args, "json", False):
+            print(json.dumps(fix_res, indent=2, ensure_ascii=False))
+        else:
+            print(_format_doktor_fix_report(fix_res))
+        sys.exit(0 if fix_res["doktor"]["ok"] else 1)
+
     report = run_doktor_checks(state_root, settings_path)
     if getattr(args, "json", False):
         print(json.dumps(report, indent=2, ensure_ascii=False))

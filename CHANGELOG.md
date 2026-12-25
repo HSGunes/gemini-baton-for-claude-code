@@ -4,11 +4,25 @@ All notable changes to Baton Relay (`baton` / `ajan` CLI and `baton-relay` Claud
 
 ## Unreleased
 
-### Fixed & Improved (from real-world v0.11.0 telemetry)
-- **Sandbox directory visibility:** `baton baslat` now auto-injects a bounded file listing (`Kapsam Dosyaları` / `Workspace Files`, up to 80 files / depth 3) into `GEMINI.md` for `--sandbox` tasks, removes the non-existent `find_by_name/list_dir` prompt hint, and exposes a scope-locked read-only `dizin_listele` MCP tool on `baton_bridge` for deeper directory discovery.
-- **No spurious `--mode plan` warning:** Dropped `--mode plan` alongside `--disable-slash-commands` in `baton/bekci.py` (which `agy 1.6.1` ignored with a stderr warning on every read-only run).
-- **Calmer MCP bridge prompt:** Tightened the `GEMINI.md` bridge line so standalone read-only runs skip unnecessary routine `pano_oku` / `gorev_durumu` probing.
-- **Accurate `kopru.db` unread count:** `soru_yanitla`, `sorulari_iptal_et`, and timed-out `soru_bekle` now mark closed `soru:<id>` / `yanit:<id>` mirror rows as read (`okundu = 1`) so `baton doktor` does not report answered Q&A logs as unread messages.
+## 0.12.0 (2026-12-25)
+
+### Added
+- **Native Windows support:** Added cross-platform abstractions in `baton/_platform.py`, Windows launchers (`bin/baton.cmd`, `bin/ajan.cmd`), UTF-8 stdio reconfiguration, Win32 64-bit PID liveness checks, `msvcrt` file locks, `taskkill` process-tree cleanup, Win32 `\\?\` symlink prefix stripping with transient sharing-violation retries, and a `windows-latest` 17-job GitHub Actions CI matrix.
+- **One-shot onboarding (`baton kur` / `setup`):** Cross-platform onboarding command supporting `--onizle`, `--hooks user|project`, `--config`, and `--json` without ever mutating write or command permissions.
+- **Safe self-healing diagnostics (`baton doktor --duzelt` / `--fix`):** Non-privilege maintenance that closes stale Q&A mirror unread flags, cancels orphaned pending questions, refreshes stale `models_cache.json`, and supports opt-in `--eski-kurallari-temizle` with timestamped backups.
+- **Task history & anonymized telemetry export (`baton gecmis` / `history` & `baton disari-aktar` / `export`):** Filterable task history (`--gun`, `--durum`, `--model`, `--ara`, `--cok-turlu`, `--tumu`, `--son`, `--json`) and JSON/CSV/Markdown telemetry export with privacy-safe `--anonim` (`--anonymize`) redaction.
+- **Reusable brief templates (`baton sablon` / `templates` & `baslat --sablon`):** Built-in bilingual goal-focused brief starters (`incele`/`review`, `hata-avla`/`bugfix`, `test-yaz`/`tests`, `belge`/`docs`) plus project-local `.baton/templates/*.md` discovery.
+- **Automated release pipeline (`.github/workflows/release.yml`):** Verifies version parity across package/plugin manifests and `v*` tags, runs lint and tests, builds and verifies `sdist` + `wheel` in isolation, extracts `CHANGELOG.md` notes, and publishes GitHub Releases.
+- **Expanded behavioral `evals/`:** Added two new repo-root evaluation scenarios (`devam-and-model-hygiene` and `live-qa-and-sandbox-review`).
+
+### Fixed & Hardened
+- **Real-world v0.11.0 telemetry fixes:** Auto-injected bounded `## Kapsam Dosyaları` / `Workspace Files` listing into `GEMINI.md` for `--sandbox` tasks, added the scope-locked read-only `dizin_listele` MCP tool, dropped ineffective `--mode plan` alongside `--disable-slash-commands`, tightened the MCP bridge prompt, marked closed Q&A mirror rows read (`okundu = 1`), stripped `--effort` with a warning on `--orkestra` models, added early unknown-model warnings against the local catalog, and added resumable archive `baton devam` hints.
+- **5-agent security, runtime, CLI & CI hardening:** Enforced 16 MiB fail-closed cap and `pat.finditer` scanning in `gemini-pre-write`, added `stdin=DEVNULL` and flag-injection guards to `claude_danis`, hardened `dizin_listele` against elicitation, symlink escapes, and unbounded scans, validated filtered rules in `build_session_settings`, preserved non-steer messages in `_steer_loop`, added `ortam.update_meta` atomic updates and PID `starttime` verification, serialized parallel `worktree` git operations with detached-HEAD safety, added SQLite `PRAGMA quick_check` and legacy `unsandboxed(...)` detection to `doktor`, fixed `denetle` and `istatistik` false positives, enabled `ruff` bugbear (`B`) rules, and centralized test isolation in `tests/conftest.py`.
+
+### Changed
+- Switched `baton-relay:ajan-yonetici` from pinned Sonnet to `model: inherit` (follows the active session model).
+- Added one-step Claude Code marketplace installation to `plugins/baton-relay/README.md` (`claude plugin validate --strict` passes with 0 findings and 0 advice).
+- Changed `examples/batch.example.json` to default to `"gecici_izin": false`.
 
 ## 0.11.0 (2026-12-21)
 

@@ -1,0 +1,224 @@
+"""Release integrity tests for Baton Relay v0.12.0 metadata, workflows, and docs."""
+
+from __future__ import annotations
+
+import ast
+import json
+from pathlib import Path
+import re
+from typing import Any
+
+import ajan
+import baton
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+EXPECTED_VERSION = "0.12.0"
+
+EXPECTED_WHEEL_MODULES = [
+    "ajan",
+    "baton",
+    "baton_kopru",
+    "baton._platform",
+    "baton.bekci",
+    "baton.cli",
+    "baton.denetle",
+    "baton.doktor",
+    "baton.gecmis",
+    "baton.hooks",
+    "baton.istatistik",
+    "baton.izinler",
+    "baton.katalog",
+    "baton.kota",
+    "baton.kur",
+    "baton.mesajlar",
+    "baton.ortam",
+    "baton.rapor",
+    "baton.sablon",
+    "baton.toplu",
+    "baton.worktree",
+    "baton.yapilandirma",
+]
+
+
+def _read_text(rel_path: str) -> str:
+    return (REPO_ROOT / rel_path).read_text(encoding="utf-8")
+
+
+def _read_pyproject_version(pyproject_path: Path) -> str:
+    try:
+        import tomllib  # type: ignore[import-not-found]
+    except ImportError:
+        in_project = False
+        for raw_line in pyproject_path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if line.startswith("["):
+                in_project = line == "[project]"
+                continue
+            if in_project:
+                match = re.match(r'^version\s*=\s*"([^"]+)"', line)
+                if match:
+                    return match.group(1)
+        raise AssertionError(
+            "Could not locate [project].version in pyproject.toml"
+        ) from None
+    with pyproject_path.open("rb") as fh:
+        return str(tomllib.load(fh)["project"]["version"])
+
+
+def _try_load_yaml(text: str) -> dict[Any, Any] | None:
+    try:
+        import yaml  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    loaded = yaml.safe_load(text)
+    assert isinstance(loaded, dict), "Expected YAML workflow root mapping"
+    return loaded
+
+
+def _extract_modules_list(workflow_text: str) -> list[str]:
+    match = re.search(r"modules\s*=\s*(\[[^\]]*\])", workflow_text, re.DOTALL)
+    assert match, "Could not find `modules = [...]` in workflow file"
+    parsed = ast.literal_eval(match.group(1))
+    assert isinstance(parsed, list) and all(isinstance(x, str) for x in parsed)
+    return parsed
+
+
+def test_v012_version_consistency_and_changelog() -> None:
+    pyproject_ver = _read_pyproject_version(REPO_ROOT / "pyproject.toml")
+    plugin = json.loads(
+        _read_text("plugins/baton-relay/.claude-plugin/plugin.json")
+    )
+
+    assert baton.__version__ == EXPECTED_VERSION
+    assert ajan.__version__ == EXPECTED_VERSION
+    assert pyproject_ver == EXPECTED_VERSION
+    assert plugin["version"] == EXPECTED_VERSION
+
+    changelog = _read_text("CHANGELOG.md")
+    unreleased_match = re.search(r"^##\s+Unreleased\b", changelog, re.MULTILINE)
+    release_match = re.search(
+        rf"^##\s+{re.escape(EXPECTED_VERSION)}\b.*$",
+        changelog,
+        re.MULTILINE,
+    )
+    assert unreleased_match, "CHANGELOG.md must keep an `## Unreleased` header"
+    assert release_match, f"CHANGELOG.md must contain `## {EXPECTED_VERSION}`"
+    assert unreleased_match.start() < release_match.start(), (
+        "`## Unreleased` must appear above `## 0.12.0`"
+    )
+
+    section_start = release_match.end()
+    next_heading = re.search(r"^##\s+", changelog[section_start:], re.MULTILINE)
+    section_end = (
+        section_start + next_heading.start() if next_heading else len(changelog)
+    )
+    section_body = changelog[section_start:section_end].strip()
+    assert section_body
+    for expected in (
+        "### Added",
+        "### Fixed & Hardened",
+        "### Changed",
+        "baton kur",
+        "baton doktor --duzelt",
+        "baton gecmis",
+        "baton disari-aktar",
+        "baton sablon",
+        ".github/workflows/release.yml",
+    ):
+        assert expected in section_body, f"Missing {expected!r} in 0.12.0 CHANGELOG"
+
+
+def test_release_workflow_triggers_build_and_publish() -> None:
+    raw = _read_text(".github/workflows/release.yml")
+
+    parsed = _try_load_yaml(raw)
+    if parsed is not None:
+        triggers = parsed.get("on") or parsed.get(True)
+        assert isinstance(triggers, dict), "release.yml must define `on:` mapping"
+        push_cfg = triggers.get("push")
+        assert isinstance(push_cfg, dict), "release.yml must trigger on push"
+        assert "v*" in (push_cfg.get("tags") or []), "release.yml must trigger on `v*` tags"
+        assert "workflow_dispatch" in triggers, "release.yml must allow workflow_dispatch"
+
+        perms = parsed.get("permissions") or {}
+        assert perms.get("contents") == "write", (
+            "release.yml must request `permissions: contents: write`"
+        )
+
+        jobs = parsed.get("jobs") or {}
+        assert jobs, "release.yml must define at least one job"
+        all_runs = "\n".join(
+            str(step.get("run", ""))
+            for job in jobs.values()
+            if isinstance(job, dict)
+            for step in (job.get("steps") or [])
+            if isinstance(step, dict)
+        )
+        assert "python -m build" in all_runs
+        assert "ruff check ." in all_runs
+        assert "pytest" in all_runs
+        assert "CHANGELOG.md" in all_runs
+        assert "gh release create" in all_runs
+    else:
+        assert re.search(r"tags:\s*\n\s*-\s*['\"]?v\*['\"]?", raw)
+        assert "workflow_dispatch:" in raw
+        assert "contents: write" in raw
+        assert "python -m build" in raw
+        assert "ruff check ." in raw
+        assert "CHANGELOG.md" in raw
+        assert "gh release create" in raw
+
+    assert "release_notes.md" in raw
+    assert "GH_TOKEN:" in raw
+    assert '"-I"' in raw
+
+    modules = _extract_modules_list(raw)
+    assert modules == EXPECTED_WHEEL_MODULES
+
+
+def test_tests_workflow_covers_all_22_modules() -> None:
+    raw = _read_text(".github/workflows/tests.yml")
+
+    parsed = _try_load_yaml(raw)
+    if parsed is not None:
+        jobs = parsed.get("jobs") or {}
+        assert "package" in jobs, "tests.yml must define a `package` job"
+
+    modules = _extract_modules_list(raw)
+    assert len(modules) == 22, f"Expected 22 verified modules, got {len(modules)}"
+    assert len(modules) == len(set(modules)), "Duplicate modules in tests.yml"
+    for required in ("baton.gecmis", "baton.kur", "baton.sablon"):
+        assert required in modules, f"Missing {required} in tests.yml package job"
+    assert modules == EXPECTED_WHEEL_MODULES
+
+    baton_submodules = [m for m in modules if m.startswith("baton.")]
+    assert baton_submodules == sorted(baton_submodules), (
+        "baton.* modules in tests.yml must remain sorted alphabetically"
+    )
+
+
+def test_docs_and_plugin_mention_v012_commands() -> None:
+    readme_en = _read_text("README.md")
+    readme_tr = _read_text("README.tr.md")
+    skill_md = _read_text("plugins/baton-relay/skills/ajan/SKILL.md")
+    agent_md = _read_text("plugins/baton-relay/agents/ajan-yonetici.md")
+
+    for name, text in (
+        ("README.md", readme_en),
+        ("README.tr.md", readme_tr),
+        ("SKILL.md", skill_md),
+        ("ajan-yonetici.md", agent_md),
+    ):
+        for token in (
+            "baton kur",
+            "gecmis",
+            "disari-aktar",
+            "sablon",
+            "--sablon",
+            "--duzelt",
+        ):
+            assert token in text, f"{name} missing v0.12.0 reference {token!r}"
+
+    for name, text in (("README.md", readme_en), ("README.tr.md", readme_tr)):
+        for token in ("180+", "--anonim", "setup", "history", "export", "templates"):
+            assert token in text, f"{name} missing {token!r}"

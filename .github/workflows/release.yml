@@ -1,0 +1,247 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to verify and publish (e.g. v0.12.0; defaults to v<baton.__version__>)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish Release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+
+      - name: Verify version metadata and release tag
+        id: meta
+        shell: python
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          import json
+          import os
+          import re
+          import tomllib
+
+          import ajan
+          import baton
+
+          with open("pyproject.toml", "rb") as f:
+              pyproject_ver = str(tomllib.load(f)["project"]["version"])
+          with open(
+              os.path.join("plugins", "baton-relay", ".claude-plugin", "plugin.json"),
+              encoding="utf-8",
+          ) as f:
+              plugin_ver = str(json.load(f)["version"])
+
+          pkg_ver = str(baton.__version__)
+          facade_ver = str(ajan.__version__)
+
+          assert pkg_ver == facade_ver == pyproject_ver == plugin_ver, (
+              f"Version mismatch: baton={pkg_ver!r}, ajan={facade_ver!r}, "
+              f"pyproject={pyproject_ver!r}, plugin={plugin_ver!r}"
+          )
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          ref_name = os.environ.get("REF_NAME", "").strip()
+          input_tag = os.environ.get("INPUT_TAG", "").strip()
+
+          if event_name == "push":
+              tag = ref_name
+          else:
+              tag = input_tag or f"v{pkg_ver}"
+
+          assert re.fullmatch(r"v[0-9A-Za-z._+-]+", tag), (
+              f"Release tag must start with 'v' and contain valid version chars: {tag!r}"
+          )
+          expected_tag = f"v{pkg_ver}"
+          assert tag == expected_tag, (
+              f"Tag {tag!r} does not match package version {pkg_ver!r} (expected {expected_tag!r})"
+          )
+
+          github_output = os.environ.get("GITHUB_OUTPUT")
+          if github_output:
+              with open(github_output, "a", encoding="utf-8") as out:
+                  out.write(f"tag={tag}\n")
+                  out.write(f"version={pkg_ver}\n")
+          print(f"Verified release tag={tag} version={pkg_ver}")
+
+      - name: Install dev and build tools
+        run: python -m pip install --quiet ruff pytest pytest-xdist build
+
+      - name: Lint (ruff)
+        run: ruff check .
+
+      - name: Run test suite
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest -n auto -q
+
+      - name: Build sdist and wheel
+        run: python -m build --outdir dist
+
+      - name: Verify built wheel imports in isolation
+        shell: python
+        env:
+          PYTHONUTF8: "1"
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          import glob
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          import textwrap
+
+          wheels = sorted(glob.glob(os.path.join("dist", "*.whl")))
+          assert len(wheels) == 1, f"Expected 1 wheel in dist/, found: {wheels}"
+          wheel_path = os.path.abspath(wheels[0])
+          repo_real = os.path.realpath(os.getcwd())
+          expected_ver = os.environ["RELEASE_VERSION"]
+
+          verify_code = textwrap.dedent("""
+              import importlib, os, sys
+
+              repo_real = os.path.normcase(os.path.realpath(sys.argv[1]))
+              expected_ver = sys.argv[2]
+              modules = [
+                  "ajan",
+                  "baton",
+                  "baton_kopru",
+                  "baton._platform",
+                  "baton.bekci",
+                  "baton.cli",
+                  "baton.denetle",
+                  "baton.doktor",
+                  "baton.gecmis",
+                  "baton.hooks",
+                  "baton.istatistik",
+                  "baton.izinler",
+                  "baton.katalog",
+                  "baton.kota",
+                  "baton.kur",
+                  "baton.mesajlar",
+                  "baton.ortam",
+                  "baton.rapor",
+                  "baton.sablon",
+                  "baton.toplu",
+                  "baton.worktree",
+                  "baton.yapilandirma",
+              ]
+              for mod_name in modules:
+                  mod = importlib.import_module(mod_name)
+                  mod_file = os.path.normcase(os.path.realpath(getattr(mod, "__file__", "")))
+                  assert mod_file and not mod_file.startswith(repo_real + os.sep), (
+                      f"{mod_name} imported from repo instead of built wheel: {mod_file}"
+                  )
+              import ajan, baton
+              assert baton.__version__ == ajan.__version__ == expected_ver
+              print(f"Verified {len(modules)} modules from wheel ({baton.__version__}) OK")
+          """)
+
+          with tempfile.TemporaryDirectory() as tmp_dir:
+              venv_dir = os.path.join(tmp_dir, "venv")
+              subprocess.run([sys.executable, "-m", "venv", venv_dir], check=True)
+              venv_python = os.path.join(venv_dir, "bin", "python")
+              venv_baton = os.path.join(venv_dir, "bin", "baton")
+              subprocess.run(
+                  [venv_python, "-m", "pip", "install", "--quiet", "--no-deps", wheel_path],
+                  check=True,
+              )
+              subprocess.run(
+                  [venv_python, "-I", "-c", verify_code, repo_real, expected_ver],
+                  cwd=tmp_dir,
+                  check=True,
+              )
+              subprocess.run(
+                  [venv_python, "-I", "-m", "baton", "--help"],
+                  cwd=tmp_dir,
+                  stdout=subprocess.DEVNULL,
+                  check=True,
+              )
+              subprocess.run(
+                  [venv_baton, "--help"],
+                  cwd=tmp_dir,
+                  stdout=subprocess.DEVNULL,
+                  check=True,
+              )
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: python
+        env:
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          import os
+          import re
+
+          tag = os.environ["RELEASE_TAG"]
+          version = os.environ["RELEASE_VERSION"]
+          sha = os.environ.get("COMMIT_SHA", "")[:7]
+
+          notes = ""
+          if os.path.isfile("CHANGELOG.md"):
+              with open("CHANGELOG.md", encoding="utf-8") as f:
+                  text = f.read()
+              heading_re = re.compile(
+                  rf"^##\s+\[?v?{re.escape(version)}\]?(?:\s|\(|$).*$",
+                  re.MULTILINE,
+              )
+              match = heading_re.search(text)
+              if match:
+                  start = match.end()
+                  next_heading = re.search(r"^##\s+", text[start:], re.MULTILINE)
+                  end = start + next_heading.start() if next_heading else len(text)
+                  body = text[start:end].strip()
+                  if body:
+                      notes = f"## Baton Relay {tag}\n\n{body}\n"
+
+          if not notes:
+              notes = (
+                  f"## Baton Relay {tag}\n\n"
+                  f"Automated release `{tag}` (commit `{sha}`).\n\n"
+                  "See `CHANGELOG.md` for full change history.\n"
+              )
+
+          with open("release_notes.md", "w", encoding="utf-8") as out:
+              out.write(notes)
+          print(f"Wrote release_notes.md ({len(notes)} bytes)")
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "Baton Relay $TAG" --notes-file release_notes.md
+            gh release upload "$TAG" dist/*.whl dist/*.tar.gz --clobber
+          else
+            gh release create "$TAG" dist/*.whl dist/*.tar.gz --title "Baton Relay $TAG" --notes-file release_notes.md
+          fi

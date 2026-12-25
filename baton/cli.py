@@ -19,14 +19,17 @@ from baton import (
     bekci,
     denetle,
     doktor,
+    gecmis,
     hooks,
     istatistik,
     izinler,
     katalog,
     kota,
+    kur,
     mesajlar,
     ortam,
     rapor,
+    sablon,
     toplu,
     worktree,
     yapilandirma,
@@ -117,7 +120,25 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         print(mesajlar.tr("err_config_invalid", err=e), file=sys.stderr)
         sys.exit(1)
 
+    tpl_name = str(getattr(args, "sablon", None) or "").strip()
+    tpl_info: dict[str, Any] | None = None
+    tpl_project_root = (
+        raw_yaz[0]
+        if raw_yaz
+        else (raw_oku[0] if raw_oku else (os.path.dirname(cfg_path) if cfg_path else None))
+    )
+    if tpl_name:
+        try:
+            tpl_info = sablon.load_template(
+                tpl_name, project_root=tpl_project_root
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+
     force_readonly = bool(getattr(args, "_force_readonly", False))
+    if tpl_info and tpl_info.get("default_readonly") and not raw_yaz:
+        force_readonly = True
     if raw_yaz:
         yaz_list = raw_yaz
         oku_list = raw_oku if raw_oku else list(cfg.get("oku") or [])
@@ -315,6 +336,15 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     else:
         print(mesajlar.tr("err_task_input_required"), file=sys.stderr)
         sys.exit(1)
+
+    if tpl_name:
+        try:
+            gorev_metni, tpl_info = sablon.apply_template(
+                tpl_name, gorev_metni, project_root=tpl_project_root
+            )
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
 
     # 2. Canlı görev kontrolü (arşivleme izin denetiminden sonraya bırakılır)
     needs_archive = os.path.exists(task_dir)
@@ -533,7 +563,9 @@ def cmd_baslat(args: argparse.Namespace) -> None:
         )
         oturum_ayarlari_path = os.path.join(task_dir, "oturum_ayarlari.json")
 
-    serbest_cikti = bool(getattr(args, "serbest_cikti", False))
+    serbest_cikti = bool(getattr(args, "serbest_cikti", False)) or bool(
+        tpl_info and tpl_info.get("default_freeform")
+    )
     rapor_sema_path: str | None = None
     if not serbest_cikti:
         ortam._atomic_write_json(
@@ -3383,6 +3415,13 @@ def main() -> None:
         "-m", "--mesaj", "--message", help=mesajlar.tr("help_arg_mesaj")
     )
     p_baslat.add_argument(
+        "--sablon",
+        "--template",
+        dest="sablon",
+        default=None,
+        help=mesajlar.tr("help_arg_baslat_sablon"),
+    )
+    p_baslat.add_argument(
         "--model",
         default=None,
         help=mesajlar.tr("help_arg_model"),
@@ -4206,6 +4245,27 @@ def main() -> None:
         description=mesajlar.tr("help_cmd_doktor"),
     )
     p_doktor.add_argument(
+        "--duzelt",
+        "--fix",
+        dest="duzelt",
+        action="store_true",
+        help=mesajlar.tr("help_arg_doktor_duzelt"),
+    )
+    p_doktor.add_argument(
+        "--onizle",
+        "--dry-run",
+        dest="onizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_doktor_onizle"),
+    )
+    p_doktor.add_argument(
+        "--eski-kurallari-temizle",
+        "--clean-legacy-rules",
+        dest="eski_kurallari_temizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_doktor_eski_kurallar"),
+    )
+    p_doktor.add_argument(
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
 
@@ -4309,6 +4369,188 @@ def main() -> None:
         "-m", "--mesaj", "--message", required=True, help=mesajlar.tr("help_arg_mesaj")
     )
 
+    # 22. kur / setup (zero-friction cross-platform onboarding)
+    p_kur = subparsers.add_parser(
+        "kur",
+        aliases=["setup"],
+        help=mesajlar.tr("help_cmd_kur"),
+        description=mesajlar.tr("help_cmd_kur"),
+    )
+    p_kur.add_argument(
+        "--onizle",
+        "--dry-run",
+        dest="onizle",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kur_onizle"),
+    )
+    p_kur.add_argument(
+        "--hooks",
+        choices=["user", "project"],
+        default=None,
+        help=mesajlar.tr("help_arg_kur_hooks"),
+    )
+    p_kur.add_argument(
+        "--config",
+        "--init-config",
+        dest="config",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kur_config"),
+    )
+    p_kur.add_argument(
+        "--dizin",
+        "--dir",
+        dest="dizin",
+        default=None,
+        help=mesajlar.tr("help_arg_kur_dizin"),
+    )
+    p_kur.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 23. gecmis / history (filterable task history & search)
+    p_gecmis = subparsers.add_parser(
+        "gecmis",
+        aliases=["history"],
+        help=mesajlar.tr("help_cmd_gecmis"),
+        description=mesajlar.tr("help_cmd_gecmis"),
+    )
+    p_gecmis.add_argument(
+        "--gun",
+        "--days",
+        dest="gun",
+        type=int,
+        default=30,
+        help=mesajlar.tr("help_arg_stats_gun"),
+    )
+    p_gecmis.add_argument(
+        "--durum",
+        "--status",
+        dest="durum",
+        default=None,
+        help=mesajlar.tr("help_arg_gecmis_durum"),
+    )
+    p_gecmis.add_argument(
+        "--model",
+        default=None,
+        help=mesajlar.tr("help_arg_gecmis_model"),
+    )
+    p_gecmis.add_argument(
+        "--ara",
+        "--search",
+        dest="ara",
+        default=None,
+        help=mesajlar.tr("help_arg_gecmis_ara"),
+    )
+    p_gecmis.add_argument(
+        "--cok-turlu",
+        "--multi-turn",
+        dest="cok_turlu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_gecmis_cok_turlu"),
+    )
+    p_gecmis.add_argument(
+        "--tumu",
+        "--all",
+        dest="tumu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_durum_tumu"),
+    )
+    p_gecmis.add_argument(
+        "--son",
+        "--last",
+        dest="son",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_durum_son"),
+    )
+    p_gecmis.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # 24. disari-aktar / export (structured & anonymized telemetry export)
+    p_export = subparsers.add_parser(
+        "disari-aktar",
+        aliases=["export"],
+        help=mesajlar.tr("help_cmd_disari_aktar"),
+        description=mesajlar.tr("help_cmd_disari_aktar"),
+    )
+    p_export.add_argument(
+        "--format",
+        choices=["json", "csv", "md"],
+        default="json",
+        help=mesajlar.tr("help_arg_export_format"),
+    )
+    p_export.add_argument(
+        "--gun",
+        "--days",
+        dest="gun",
+        type=int,
+        default=30,
+        help=mesajlar.tr("help_arg_stats_gun"),
+    )
+    p_export.add_argument(
+        "--tumu",
+        "--all",
+        dest="tumu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_durum_tumu"),
+    )
+    p_export.add_argument(
+        "--anonim",
+        "--anonymize",
+        dest="anonim",
+        action="store_true",
+        help=mesajlar.tr("help_arg_export_anonim"),
+    )
+    p_export.add_argument(
+        "-o",
+        "--cikti",
+        "--output",
+        dest="cikti",
+        default=None,
+        help=mesajlar.tr("help_arg_export_cikti"),
+    )
+
+    # 25. sablon / templates (built-in & project-local task templates)
+    p_sablon = subparsers.add_parser(
+        "sablon",
+        aliases=["templates", "template"],
+        help=mesajlar.tr("help_cmd_sablon"),
+        description=mesajlar.tr("help_cmd_sablon"),
+    )
+    sablon_sub = p_sablon.add_subparsers(dest="sablon_command", required=True)
+    p_sab_list = sablon_sub.add_parser(
+        "liste",
+        aliases=["list"],
+        help=mesajlar.tr("help_cmd_sablon_liste"),
+    )
+    p_sab_list.add_argument(
+        "--dizin",
+        "--dir",
+        dest="dizin",
+        default=None,
+        help=mesajlar.tr("help_arg_kur_dizin"),
+    )
+    p_sab_list.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_sab_show = sablon_sub.add_parser(
+        "goster",
+        aliases=["show"],
+        help=mesajlar.tr("help_cmd_sablon_goster"),
+    )
+    p_sab_show.add_argument("ad", help=mesajlar.tr("help_arg_sablon_ad"))
+    p_sab_show.add_argument(
+        "--dizin",
+        "--dir",
+        dest="dizin",
+        default=None,
+        help=mesajlar.tr("help_arg_kur_dizin"),
+    )
+    p_sab_show.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
     # Dahili bekçi ve kanca işleyicisi
     p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
     p_bekci.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
@@ -4384,6 +4626,15 @@ def main() -> None:
         "server": cmd_sunucu,
         "yonlendir": cmd_yonlendir,
         "steer": cmd_yonlendir,
+        "kur": kur.cmd_kur,
+        "setup": kur.cmd_kur,
+        "gecmis": gecmis.cmd_gecmis,
+        "history": gecmis.cmd_gecmis,
+        "disari-aktar": gecmis.cmd_disari_aktar,
+        "export": gecmis.cmd_disari_aktar,
+        "sablon": sablon.cmd_sablon,
+        "templates": sablon.cmd_sablon,
+        "template": sablon.cmd_sablon,
     }
     if args.command in command_handlers:
         command_handlers[args.command](args)

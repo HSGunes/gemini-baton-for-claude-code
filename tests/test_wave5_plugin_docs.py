@@ -127,7 +127,7 @@ def test_readmes_model_inherit_dizin_listele_and_parity() -> None:
         assert "PASSED" in text
         assert "FAILED" in text
         assert "PERMISSION NEEDED" in text
-        assert "134+" in text
+        assert "180+" in text
 
     assert "optional Sonnet subagent" not in readme_en
     assert "130 tests" not in readme_en
