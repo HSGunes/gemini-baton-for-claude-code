@@ -9,7 +9,7 @@ import re
 import sys
 from typing import Any
 
-from baton import mesajlar
+from baton import _platform, mesajlar
 
 _TEMPLATE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$")
 _PLACEHOLDER_RE = re.compile(r"\{\{\s*(?:GOREV|TASK)\s*\}\}")
@@ -266,6 +266,18 @@ def _is_fs_root(path: str) -> bool:
     return os.path.dirname(path) == path
 
 
+def _same_path(a: str, b: str) -> bool:
+    return os.path.normcase(a) == os.path.normcase(b)
+
+
+def _expand_user(path: str) -> str:
+    if path == "~":
+        return _platform.get_home_dir()
+    if path.startswith("~/") or (os.sep != "/" and path.startswith(f"~{os.sep}")):
+        return os.path.join(_platform.get_home_dir(), path[2:])
+    return os.path.expanduser(path)
+
+
 def _path_covers(parent: str, child: str) -> bool:
     """Return True if resolved parent covers resolved child."""
     try:
@@ -287,7 +299,7 @@ def _is_owned_by_current_user(path: str) -> bool:
 
 def _nearest_existing_dir(path: str) -> str | None:
     """Walk up from path until an existing directory is found."""
-    cur = os.path.abspath(os.path.expanduser(path))
+    cur = os.path.abspath(_expand_user(path))
     while True:
         if os.path.isdir(cur):
             return cur
@@ -304,7 +316,7 @@ def _find_git_root_safe(start_real: str, home_real: str) -> str | None:
     """Find enclosing git root (.git dir/file) without climbing to / or $HOME."""
     cur = start_real
     while True:
-        if _is_fs_root(cur) or cur == home_real:
+        if _is_fs_root(cur) or _same_path(cur, home_real):
             return None
         git_marker = os.path.join(cur, ".git")
         if os.path.exists(git_marker) and _is_owned_by_current_user(git_marker):
@@ -330,9 +342,9 @@ def _iter_project_template_dirs(project_root: str | None = None) -> list[tuple[s
     if not cur:
         return []
     cur_real = os.path.realpath(cur)
-    home_real = os.path.realpath(os.path.expanduser("~"))
+    home_real = os.path.realpath(_platform.get_home_dir())
 
-    if _is_fs_root(cur_real) or cur_real == home_real:
+    if _is_fs_root(cur_real) or _same_path(cur_real, home_real):
         return []
 
     git_root = _find_git_root_safe(cur_real, home_real)
@@ -353,17 +365,17 @@ def _iter_project_template_dirs(project_root: str | None = None) -> list[tuple[s
 
     walk = cur_real
     while True:
-        if _is_fs_root(walk) or walk == home_real:
+        if _is_fs_root(walk) or _same_path(walk, home_real):
             break
         tdir = os.path.join(walk, ".baton", "templates")
         if os.path.isdir(tdir) and _is_owned_by_current_user(tdir):
             found.append((walk, tdir))
-        if stop_dir is not None and walk == stop_dir:
+        if stop_dir is not None and _same_path(walk, stop_dir):
             break
         parent = os.path.dirname(walk)
         if parent == walk:
             break
-        if stop_before_home and parent == home_real:
+        if stop_before_home and _same_path(parent, home_real):
             break
         walk = parent
 

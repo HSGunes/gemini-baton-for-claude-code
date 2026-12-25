@@ -7,7 +7,7 @@ import math
 import os
 from typing import Any
 
-from baton import izinler, worktree
+from baton import _platform, izinler, worktree
 
 CONFIG_FILENAME = ".baton.json"
 VALID_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
@@ -221,7 +221,7 @@ def _walk_for_config(start_path: str) -> str | None:
         return None
     cur_real = os.path.realpath(cur)
     git_root = worktree.find_git_root(cur_real)
-    home_real = os.path.realpath(os.path.expanduser("~"))
+    home_real = os.path.realpath(_platform.get_home_dir())
 
     if git_root is not None:
         stop_dir: str | None = git_root
@@ -234,11 +234,12 @@ def _walk_for_config(start_path: str) -> str | None:
             return candidate
         return None
 
+    stop_norm = os.path.normcase(stop_dir)
     while True:
         candidate = os.path.join(cur_real, CONFIG_FILENAME)
         if os.path.isfile(candidate) and _is_owned_by_current_user(candidate):
             return candidate
-        if cur_real == stop_dir:
+        if os.path.normcase(cur_real) == stop_norm:
             return None
         parent = os.path.dirname(cur_real)
         if parent == cur_real:
