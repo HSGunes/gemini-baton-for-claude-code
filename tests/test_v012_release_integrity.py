@@ -1,4 +1,4 @@
-"""Release integrity tests for Baton Relay v0.13.0 metadata, workflows, and docs."""
+"""Release integrity tests for Baton Relay v0.13.1 metadata, workflows, and docs."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import ajan
 import baton
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.13.0"
+EXPECTED_VERSION = "0.13.1"
 
 EXPECTED_WHEEL_MODULES = [
     "ajan",
@@ -26,6 +26,7 @@ EXPECTED_WHEEL_MODULES = [
     "baton.doktor",
     "baton.gecmis",
     "baton.gorsel",
+    "baton.guncelleme",
     "baton.hooks",
     "baton.istatistik",
     "baton.izinler",
@@ -104,21 +105,53 @@ def test_v012_version_consistency_and_changelog() -> None:
         changelog,
         re.MULTILINE,
     )
+    v0130_match = re.search(r"^##\s+0\.13\.0\b.*$", changelog, re.MULTILINE)
     prev_release_match = re.search(r"^##\s+0\.12\.0\b.*$", changelog, re.MULTILINE)
     assert unreleased_match, "CHANGELOG.md must keep an `## Unreleased` header"
     assert release_match, f"CHANGELOG.md must contain `## {EXPECTED_VERSION}`"
+    assert v0130_match, "CHANGELOG.md must preserve `## 0.13.0`"
     assert prev_release_match, "CHANGELOG.md must preserve `## 0.12.0`"
-    assert unreleased_match.start() < release_match.start() < prev_release_match.start(), (
-        f"`## Unreleased` must appear above `## {EXPECTED_VERSION}`, which must appear above `## 0.12.0`"
+    assert (
+        unreleased_match.start()
+        < release_match.start()
+        < v0130_match.start()
+        < prev_release_match.start()
+    ), (
+        f"`## Unreleased` must appear above `## {EXPECTED_VERSION}`, "
+        "which must appear above `## 0.13.0` and `## 0.12.0`"
     )
 
-    section_start = release_match.end()
-    next_heading = re.search(r"^##\s+", changelog[section_start:], re.MULTILINE)
-    section_end = (
-        section_start + next_heading.start() if next_heading else len(changelog)
-    )
-    section_body = changelog[section_start:section_end].strip()
+    def _section_body(match: re.Match[str]) -> str:
+        section_start = match.end()
+        next_heading = re.search(r"^##\s+", changelog[section_start:], re.MULTILINE)
+        section_end = (
+            section_start + next_heading.start() if next_heading else len(changelog)
+        )
+        return changelog[section_start:section_end].strip()
+
+    section_body = _section_body(release_match)
     assert section_body
+    for expected in (
+        "### Added",
+        "### Changed",
+        "### Fixed",
+        "baton ses",
+        "baton surum",
+        "baton istatistik",
+        "baton gecmis",
+        "baton doktor",
+        "cache_read_tokens",
+        "AJAN_GUNCELLEME_KAPALI",
+        "BATON_NO_UPDATE_CHECK",
+        "ffmpeg",
+        "baton.guncelleme",
+    ):
+        assert expected in section_body, (
+            f"Missing {expected!r} in {EXPECTED_VERSION} CHANGELOG"
+        )
+
+    v0130_body = _section_body(v0130_match)
+    assert v0130_body
     for expected in (
         "### Added",
         "baton gorsel",
@@ -130,9 +163,7 @@ def test_v012_version_consistency_and_changelog() -> None:
         "web-qa",
         "Nano Banana",
     ):
-        assert expected in section_body, (
-            f"Missing {expected!r} in {EXPECTED_VERSION} CHANGELOG"
-        )
+        assert expected in v0130_body, f"Missing {expected!r} in 0.13.0 CHANGELOG"
 
 
 def test_release_workflow_triggers_build_and_publish() -> None:
@@ -178,12 +209,13 @@ def test_release_workflow_triggers_build_and_publish() -> None:
     assert "release_notes.md" in raw
     assert "GH_TOKEN:" in raw
     assert '"-I"' in raw
+    assert f"v{EXPECTED_VERSION}" in raw
 
     modules = _extract_modules_list(raw)
     assert modules == EXPECTED_WHEEL_MODULES
 
 
-def test_tests_workflow_covers_all_25_modules() -> None:
+def test_tests_workflow_covers_all_26_modules() -> None:
     raw = _read_text(".github/workflows/tests.yml")
 
     parsed = _try_load_yaml(raw)
@@ -192,12 +224,13 @@ def test_tests_workflow_covers_all_25_modules() -> None:
         assert "package" in jobs, "tests.yml must define a `package` job"
 
     modules = _extract_modules_list(raw)
-    assert len(modules) == 25, f"Expected 25 verified modules, got {len(modules)}"
+    assert len(modules) == 26, f"Expected 26 verified modules, got {len(modules)}"
     assert len(modules) == len(set(modules)), "Duplicate modules in tests.yml"
     for required in (
         "baton.arastir",
         "baton.gecmis",
         "baton.gorsel",
+        "baton.guncelleme",
         "baton.kur",
         "baton.medya",
         "baton.sablon",
@@ -248,6 +281,13 @@ def test_docs_and_plugin_mention_v012_commands() -> None:
             "/baton-relay:medya",
             "/baton-relay:arastir",
             "web-qa",
+            "surum",
+            "--kontrol",
+            "--check",
+            "AJAN_GUNCELLEME_KAPALI",
+            "BATON_NO_UPDATE_CHECK",
+            "cache_read",
+            "models_cache.json",
         ):
             assert token in text, f"{name} missing {token!r}"
 

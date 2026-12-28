@@ -237,6 +237,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
             "SON ADIM",
             "DOSYA",
             "TOKEN",
+            "CACHE",
         ],
         "help_desc": "ajan - Gemini (agy CLI) alt ajan yöneticisi",
         "help_cmd_baslat": "Yeni bir ajan görevi başlat",
@@ -352,6 +353,10 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_arastir_odak": "Araştırma odak açısı veya kısıtı",
         "help_arg_arastir_derinlik": "Araştırma derinliği: hizli, standart (varsayılan) veya derin",
         "report_delivered_images": "\nTeslim edilen görseller:",
+        "help_cmd_surum": "Mevcut Baton sürümünü göster ve isteğe bağlı güncelleme denetimi yap",
+        "help_arg_surum_kontrol": "GitHub Releases üzerinden en güncel sürümü şimdi denetle",
+        "surum_up_to_date": "Güncel (en son yayın: v{latest}).",
+        "surum_check_offline": "Çevrimiçi sürüm denetimi yapılamadı (çevrimdışı veya zaman aşımı).",
     },
     "en": {
         "err_task_file_not_found": "Error: Task file not found: {fpath}",
@@ -578,6 +583,7 @@ MESSAGES: dict[str, dict[str, Any]] = {
             "LAST STEP",
             "FILES",
             "TOKENS",
+            "CACHE",
         ],
         "help_desc": "ajan - Gemini (agy CLI) sub-agent manager",
         "help_cmd_baslat": "Start a new agent task",
@@ -693,6 +699,10 @@ MESSAGES: dict[str, dict[str, Any]] = {
         "help_arg_arastir_odak": "Research focus angle or constraint",
         "help_arg_arastir_derinlik": "Research depth: quick, standard (default), or deep",
         "report_delivered_images": "\nDelivered images:",
+        "help_cmd_surum": "Show current Baton version and optionally check for updates",
+        "help_arg_surum_kontrol": "Check GitHub Releases for the latest version right now",
+        "surum_up_to_date": "Up to date (latest release: v{latest}).",
+        "surum_check_offline": "Could not check for updates online (offline or timed out).",
     },
 }
 

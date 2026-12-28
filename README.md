@@ -155,19 +155,19 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `claude` | reverse advisory | `-m QUESTION`, `--baglam`, `--dizin`, `--model` (`sonnet`), `--effort` (`low`), `--oturum-id`, `--oturum-kaydet` (`--persist-session`), `--max-budget-usd`, `--fallback-model`, `--json` (hardened read-only `plan` mode + prompt-cache optimization; blocked when `BATON_DEPTH>=1`) |
 | `mcp` | MCP stdio server | `--rol gemini\|claude\|hepsi`, `--etiket TAG`, `--channel` (experimental Claude Code channel push; supports `resources/subscribe` & `tasks/*`) |
 | `aktar <tag>` (`handoff`) | session handoff / quota rescue | `--yeni-etiket TAG`, `--model`, `--effort`, `--maks-token N`, `-m NOTE`, `--bekle` |
-| `durum [<tag>]` | status | `--aktif`, `--son N`, `--tumu`, `--json` |
+| `durum [<tag>]` | status | `--aktif`, `--son N`, `--tumu`, `--json` (surfaces `net + cache_read = gross` & `thinking` tokens alongside uncached totals) |
 | `rapor <tag>` | report | `--ham` (raw response), `--json` (structured report + bridge logs) |
 | `diff <tag>` | task git diff | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (scoped to worktree or written files) |
 | `geri-al <tag>` (`rollback`) | roll back worktree round | `--tur N` (`--round N`), `--json` |
 | `incele` (`review`) | adversarial git-diff review | `--base REF`, `--gorev TAG`, `--odak TEXT`, `--etiket TAG`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (always read-only) |
 | `gorsel <tag>` (`image`) | Nano Banana image generation & editing | `-m PROMPT`, `--cikti PATH`, `--referans FILE...`, `--oran RATIO`, `--seffaf`, `--stil STYLE`, `--adet N`, `--bekle` (zero-permission sandbox, stdlib PNG/JPEG/WebP inspection, optional format conversion, per-round archival, `devam` revisions) |
 | `medya <tag>` (`media`) | native multimodal media analysis | `-f FILE...`, `-m QUESTION`, `--zaman MM:SS-MM:SS`, `--sayfa RANGE`, `--fps N`, `--cozunurluk low\|medium\|high`, `--transkript`, `--formuller`, `--bekle` (read-only sandbox: video, audio, PDF/Office, spreadsheets, images) |
-| `ses <tag>` (`audio`, `dinle`, `listen`) | audio-only listening & transcription | `-f AUDIO...`, `-m QUESTION`, `--zaman MM:SS-MM:SS`, `--transkript` (default when `-m` omitted), `--transkript-yok`, `--bekle`, `--rapor` (read-only sandbox: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`) |
+| `ses <tag>` (`audio`, `dinle`, `listen`) | audio-only listening & transcription | `-f AUDIO...`, `-m QUESTION`, `--zaman MM:SS-MM:SS`, `--transkript` (default when `-m` omitted), `--transkript-yok`, `--bekle`, `--rapor` (read-only sandbox: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`; auto-normalizes `3gpp` `.m4a` / `webm` via `ffmpeg` without modifying originals) |
 | `arastir <tag>` (`research`) | grounded web & codebase research | `-m QUERY`, `--oku DIR...`, `--alan DOMAIN...`, `--odak TEXT`, `--derinlik hizli\|standart\|derin`, `--bekle` (read-only web search/URL synthesis + optional codebase context) |
 | `denetle <tag>` (`audit`) | static diff audit | `--siki` (`--strict`), `--json` (relaxed tests, scope violations, deletions, masked secrets) |
 | `uygula <tag>` (`apply`) | apply worktree changes | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
-| `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (includes thinking/cache hit rates & error breakdown) |
-| `gecmis` (`history`) | filterable task history | `--gun N`, `--durum STATUS`, `--model`, `--ara TEXT`, `--cok-turlu`, `--tumu`, `--son N`, `--json` |
+| `istatistik` (`stats`) | task analytics | `--gun N` / `--days N` (default 30; `0` = all), `--hatalar` (`--errors`), `--json` (surfaces `net + cache_read = gross` token breakdown, cache hit rate, `thinking` tokens & error breakdown) |
+| `gecmis` (`history`) | filterable task history | `--gun N`, `--durum STATUS`, `--model`, `--ara TEXT`, `--cok-turlu`, `--tumu`, `--son N`, `--json` (surfaces `net + cache_read = gross` & `thinking` token breakdown; deduplicates worktree file counts) |
 | `disari-aktar` (`export`) | export task telemetry (JSON/CSV/Markdown) | `--anonim` (`--anonymize`), `--gun N`, `--tumu` |
 | `devam <tag>` | continue | `-m TEXT` (required), `--bekle` |
 | `dogrula <tag>` | verify loop | `--test CMD` (optional when set in `.baton.json`), `--tur N` (default 3), `--cwd DIR` (defaults to task worktree), `--zaman-asimi SECONDS` |
@@ -182,7 +182,8 @@ Subcommands are Turkish. The English meaning is in the second column.
 | `kur` (`setup`) | one-shot cross-platform onboarding | `--onizle`, `--hooks user|project`, `--config`, `--json` (never mutates write/command permissions) |
 | `izin kontrol` | check permissions only | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | list available models and aliases | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | check & safely repair Python, `agy` + quota, `claude`, `settings.json`, bridge DB, and MCP registrations | `--duzelt` (`--fix`), `--eski-kurallari-temizle`, `--json` |
+| `doktor` (`doctor`) | check & safely repair Python, `agy` + quota, `claude`, `settings.json`, bridge DB, MCP registrations, and release updates | `--duzelt` (`--fix`: refreshes stale >24h `models_cache.json` & marks stale unread `kopru.db` messages from closed tasks as read without mutating write/command permissions), `--eski-kurallari-temizle`, `--json` |
+| `surum` (`version`) | installed version & cached GitHub Releases update check | `--kontrol` (`--check`), `--json` (fail-open 24h `surum_cache.json` cache) |
 
 Task tags (`<tag>`) may only contain `[A-Za-z0-9._-]` and must be 1–64 characters long.
 
@@ -206,6 +207,7 @@ Model aliases are derived dynamically from the `agy models` catalog (`<family>`,
 | `AJAN_KOTA_UYARI` / `AJAN_KOTA_KONTROL` / `AJAN_KOTA_KAPALI` | `0.10` / off / off | Gemini 5h low-quota warning threshold, live preflight on `baslat`, or disable quota checks (`1`) |
 | `AJAN_GEMINI_HOOKS` | `1` | Write Gemini-side portable `hooks.json` (`PreToolUse`/`Stop`) in task-scoped `.agents/plugins/baton/` (`0` disables) |
 | `AJAN_SUNUCU` / `AJAN_CANLI_GIRDI` | off | Default `--sunucu` (shared `agy server`) / `--canli-girdi` (NDJSON live steering) on `baslat` |
+| `AJAN_GUNCELLEME_KAPALI` (`BATON_NO_UPDATE_CHECK`) | off | Set `1` to disable periodic 24h GitHub Releases update checks and CLI update notices |
 
 ### Two-way MCP bridge (optional setup)
 
@@ -238,7 +240,7 @@ claude mcp add -s user baton -- baton mcp --rol claude
 
 - Requires a local, signed-in `agy`. Tasks run on the same machine; there is no remote worker support.
 - Primary CLI subcommands and slash-command slugs are Turkish (English CLI aliases such as `start`, `wait`, `report` also work), while the plugin skill, agent, and command instructions are written in English. Setting `AJAN_DIL=en` translates `--help`, status messages and task prompts; `agy` output and task contents stay as they are.
-- The token count shown by `durum` covers input and output; cache reads are not shown.
+- The summary `TOKENS` column in `durum` covers uncached input and output; full `net + cache_read = gross` and `thinking` token breakdowns are shown in `durum <tag>`, `durum --json`, `istatistik`, and `gecmis`.
 - Not affiliated with Anthropic or Google.
 
 ## Development

@@ -40,6 +40,41 @@ _ANSI_RED = "\033[31m"
 _ANSI_MAGENTA = "\033[35m"
 
 
+def _safe_nonneg_int(val: Any) -> int:
+    if isinstance(val, bool) or val is None:
+        return 0
+    try:
+        return max(0, int(val))
+    except (TypeError, ValueError):
+        return 0
+
+
+def format_compact_tokens(n: int) -> str:
+    """Format a token count compactly (e.g., 450 -> '450', 581100 -> '581.1K', 79480000 -> '79.48M')."""
+    if isinstance(n, bool) or n is None:
+        val = 0
+    else:
+        try:
+            val = int(n)
+        except (TypeError, ValueError):
+            val = 0
+    if val < 0:
+        return f"-{format_compact_tokens(-val)}"
+    if val < 1_000:
+        return str(val)
+    if val < 1_000_000:
+        scaled_k = val / 1_000.0
+        if scaled_k >= 999.95:
+            return f"{val / 1_000_000.0:.2f}M"
+        return f"{scaled_k:.1f}K"
+    if val < 1_000_000_000:
+        scaled_m = val / 1_000_000.0
+        if scaled_m >= 999.995:
+            return f"{val / 1_000_000_000.0:.2f}B"
+        return f"{scaled_m:.2f}M"
+    return f"{val / 1_000_000_000.0:.2f}B"
+
+
 def _parse_task_timestamp(meta: dict[str, Any], task_dir: str) -> float:
     raw = meta.get("baslangic_zamani")
     if isinstance(raw, str) and raw.strip():
@@ -244,6 +279,7 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
     sure_toplam = 0.0
     token_toplam = 0
     input_token_toplam = 0
+    output_token_toplam = 0
     thinking_token_toplam = 0
     cache_read_token_toplam = 0
 
@@ -271,18 +307,25 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
             sure = float(sure_val)
 
             tok_dict = meta.get("token_toplami")
-            tok = (
-                int(tok_dict.get("total_tokens") or 0)
-                if isinstance(tok_dict, dict)
-                else 0
-            )
-            token_toplam += tok
             if isinstance(tok_dict, dict):
-                input_token_toplam += int(tok_dict.get("input_tokens") or 0)
-                thinking_token_toplam += int(tok_dict.get("thinking_tokens") or 0)
-                cache_read_token_toplam += int(
-                    tok_dict.get("cache_read_tokens") or 0
-                )
+                in_tok = _safe_nonneg_int(tok_dict.get("input_tokens"))
+                out_tok = _safe_nonneg_int(tok_dict.get("output_tokens"))
+                tok = _safe_nonneg_int(tok_dict.get("total_tokens"))
+                if tok == 0 and (in_tok + out_tok) > 0:
+                    tok = in_tok + out_tok
+                think_tok = _safe_nonneg_int(tok_dict.get("thinking_tokens"))
+                cache_tok = _safe_nonneg_int(tok_dict.get("cache_read_tokens"))
+            else:
+                in_tok = 0
+                out_tok = 0
+                tok = 0
+                think_tok = 0
+                cache_tok = 0
+            token_toplam += tok
+            input_token_toplam += in_tok
+            output_token_toplam += out_tok
+            thinking_token_toplam += think_tok
+            cache_read_token_toplam += cache_tok
 
             is_ok = False
             is_completed = durum not in ("calisiyor", "devredildi")
@@ -320,6 +363,7 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                         "basarili": 0,
                         "sure_toplam": 0.0,
                         "token_toplam": 0,
+                        "cache_read_toplam": 0,
                     },
                 )
                 bucket["gorev"] += 1
@@ -327,6 +371,7 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
                     bucket["basarili"] += 1
                 bucket["sure_toplam"] += sure
                 bucket["token_toplam"] += tok
+                bucket["cache_read_toplam"] += cache_tok
 
             raw_denied = meta.get("reddedilen_eylemler")
             if isinstance(raw_denied, list):
@@ -344,6 +389,8 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
             "ortalama_sure_s": round(b["sure_toplam"] / cnt, 2) if cnt else 0.0,
             "toplam_token": b["token_toplam"],
             "ortalama_token": round(b["token_toplam"] / cnt, 1) if cnt else 0.0,
+            "cache_read_token": b["cache_read_toplam"],
+            "brut_token": b["token_toplam"] + b["cache_read_toplam"],
         }
 
     kopru_stats = _read_bridge_stats_readonly(
@@ -375,8 +422,11 @@ def collect_stats(state_root: str, gun: int = 30) -> dict[str, Any]:
         "ortalama_tur": round(tur_toplam / tamamlanan, 2) if tamamlanan else 0.0,
         "ortalama_sure_s": round(sure_toplam / tamamlanan, 2) if tamamlanan else 0.0,
         "toplam_token": token_toplam,
+        "input_token_toplam": input_token_toplam,
+        "output_token_toplam": output_token_toplam,
         "thinking_token_toplam": thinking_token_toplam,
         "cache_read_token_toplam": cache_read_token_toplam,
+        "brut_token_toplam": token_toplam + cache_read_token_toplam,
         "cache_isabet_orani": cache_hit_pct,
         "modeller": modeller,
         "hata_kategorileri": dict(error_counter.most_common()),
@@ -421,16 +471,57 @@ def format_stats(stats: dict[str, Any], *, show_errors: bool = False) -> str:
         )
     )
 
+    is_en = mesajlar.get_lang() == "en"
+    net_tok = _safe_nonneg_int(stats.get("toplam_token"))
+    cache_tok = _safe_nonneg_int(stats.get("cache_read_token_toplam"))
+    think_tok = _safe_nonneg_int(stats.get("thinking_token_toplam"))
+    if cache_tok > 0 or think_tok > 0:
+        raw_brut = stats.get("brut_token_toplam")
+        brut_tok = (
+            _safe_nonneg_int(raw_brut)
+            if raw_brut is not None
+            else net_tok + cache_tok
+        )
+        pct = float(stats.get("cache_isabet_orani") or 0.0)
+        net_s = format_compact_tokens(net_tok)
+        cache_s = format_compact_tokens(cache_tok)
+        brut_s = format_compact_tokens(brut_tok)
+        think_s = format_compact_tokens(think_tok)
+        if is_en:
+            lines.append(
+                f"Token breakdown: uncached {net_s} + cache {cache_s} "
+                f"({pct:.1f}% hit) = gross {brut_s} | thinking: {think_s}"
+            )
+        else:
+            lines.append(
+                f"Token detayı: net {net_s} + önbellek {cache_s} "
+                f"({pct:.1f}% isabet) = brüt {brut_s} | düşünme: {think_s}"
+            )
+
     modeller = stats.get("modeller") or {}
     if modeller:
         lines.append("")
         lines.append(mesajlar.tr("stats_models"))
         for model_key, info in modeller.items():
-            lines.append(
+            model_line = (
                 f"  - {model_key}: n={info['gorev']} ok={info['basarili']} "
                 f"avg={info['ortalama_sure_s']:.1f}s tok={info['toplam_token']} "
                 f"(avg={info['ortalama_token']:.0f})"
             )
+            m_cache = _safe_nonneg_int(info.get("cache_read_token"))
+            if m_cache > 0:
+                m_raw_brut = info.get("brut_token")
+                m_brut = (
+                    _safe_nonneg_int(m_raw_brut)
+                    if m_raw_brut is not None
+                    else _safe_nonneg_int(info.get("toplam_token")) + m_cache
+                )
+                gross_lbl = "gross" if is_en else "brüt"
+                model_line += (
+                    f" cache={format_compact_tokens(m_cache)}"
+                    f" {gross_lbl}={format_compact_tokens(m_brut)}"
+                )
+            lines.append(model_line)
 
     error_cats = stats.get("hata_kategorileri") or {}
     if error_cats:

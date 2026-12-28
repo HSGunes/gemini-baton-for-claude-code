@@ -21,6 +21,7 @@ from baton import (
     doktor,
     gecmis,
     gorsel,
+    guncelleme,
     hooks,
     istatistik,
     izinler,
@@ -176,6 +177,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
     (
         istatistik,
         (
+            "format_compact_tokens",
             "classify_task_error",
             "collect_stats",
             "format_stats",
@@ -253,6 +255,7 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "cmd_medya",
             "cmd_ses",
             "cmd_arastir",
+            "cmd_surum",
             "main",
         ),
     ),
@@ -318,6 +321,21 @@ _MODULE_EXPORTS: list[tuple[types.ModuleType, tuple[str, ...]]] = [
             "normalize_domain",
             "build_research_brief",
             "prepare_arastir_config",
+        ),
+    ),
+    (
+        guncelleme,
+        (
+            "parse_version",
+            "is_prerelease",
+            "is_newer_version",
+            "is_update_check_disabled",
+            "read_update_cache",
+            "write_update_cache",
+            "fetch_latest_release",
+            "check_for_update",
+            "format_update_notice",
+            "maybe_notify_or_refresh",
         ),
     ),
 ]

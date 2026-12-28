@@ -14,7 +14,7 @@ import tempfile
 import time
 from typing import Any
 
-from baton import _platform, katalog, kota, mesajlar, ortam, yapilandirma
+from baton import _platform, guncelleme, katalog, kota, mesajlar, ortam, yapilandirma
 import baton_kopru
 
 _LEGACY_UNSANDBOXED_RE = re.compile(r"^\s*unsandboxed\s*\(", re.IGNORECASE)
@@ -227,6 +227,78 @@ def _inspect_mcp_server(
     }
 
 
+def _is_task_running(state_root: str, tag: str) -> bool:
+    """Return True iff tag resolves to an actively running task in state_root."""
+    clean = (tag or "").strip()
+    if not clean:
+        return False
+    try:
+        tdir = ortam.validate_etiket(clean, state_root)
+        tmeta = ortam.load_meta(tdir)
+        return bool(
+            tmeta
+            and tmeta.get("durum") == "calisiyor"
+            and ortam.gorev_canli(tmeta)
+        )
+    except ValueError:
+        return False
+
+
+def _associated_task_tag(kanal: str, alici: str) -> str | None:
+    """Return the task tag associated with a mesajlar row, or None for non-task messages."""
+    k = (kanal or "").strip()
+    a = (alici or "").strip()
+    if k and k != "genel":
+        return k
+    if a.startswith("gemini:"):
+        tag = a[len("gemini:") :].strip()
+        return tag or None
+    return None
+
+
+def _build_version_check(state_root: str) -> dict[str, Any]:
+    """Build the baton_surum (version) check dict using cached or live GitHub release info."""
+    upd = guncelleme.check_for_update(
+        state_root,
+        cache_only=guncelleme.is_update_check_disabled(),
+    )
+    is_en = mesajlar.get_lang() == "en"
+    cur_ver = str(upd.get("current_version") or "")
+    latest_ver = upd.get("latest_version")
+    upd_avail = bool(upd.get("update_available"))
+    upd_url = str(upd.get("url") or guncelleme.RELEASES_PAGE_URL)
+    if upd_avail and latest_ver:
+        status = "warn"
+        detail = (
+            f"v{cur_ver} -> new version: v{latest_ver} ({upd_url})"
+            if is_en
+            else f"v{cur_ver} -> yeni sürüm: v{latest_ver} ({upd_url})"
+        )
+    else:
+        status = "ok"
+        if latest_ver:
+            detail = (
+                f"v{cur_ver} (up to date)"
+                if is_en
+                else f"v{cur_ver} (güncel)"
+            )
+        else:
+            detail = f"v{cur_ver}"
+    return {
+        "ok": True,
+        "status": status,
+        "detail": detail,
+        "current_version": cur_ver,
+        "latest_version": latest_ver,
+        "update_available": upd_avail,
+        "url": upd_url,
+        "cached": bool(upd.get("cached")),
+        "checked_at": upd.get("checked_at"),
+        "disabled": bool(upd.get("disabled")),
+        "error": upd.get("error"),
+    }
+
+
 def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     """Kurulum, izin, önbellek ve MCP köprü sağlığını hızlı ve çevrimdışı denetler."""
     py_ok = sys.version_info >= (3, 10)
@@ -332,19 +404,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
                 pending_q = len(pending_list)
                 for q in pending_list:
                     tag = str(q.get("etiket") or "").strip()
-                    running = False
-                    if tag:
-                        try:
-                            tdir = ortam.validate_etiket(tag, state_root)
-                            tmeta = ortam.load_meta(tdir)
-                            running = bool(
-                                tmeta
-                                and tmeta.get("durum") == "calisiyor"
-                                and ortam.gorev_canli(tmeta)
-                            )
-                        except ValueError:
-                            running = False
-                    if not running:
+                    if not _is_task_running(state_root, tag):
                         orphaned_questions.append(
                             {
                                 "id": q.get("id"),
@@ -402,6 +462,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     quota_info = (
         kota.fetch_agy_quota(state_root, cache_only=True) if agy_path else None
     )
+    baton_surum = _build_version_check(state_root)
     core_ok = bool(
         py_ok
         and agy_path
@@ -412,6 +473,7 @@ def run_doktor_checks(state_root: str, settings_path: str) -> dict[str, Any]:
     )
     return {
         "ok": core_ok,
+        "baton_surum": baton_surum,
         "python": {"ok": py_ok, "version": py_ver},
         "agy": {
             "ok": bool(agy_path),
@@ -494,6 +556,7 @@ def run_doktor_fix(
 
     closed_mirrors_marked = 0
     orphaned_questions_cancelled = 0
+    stale_unread_messages_marked = 0
     db_info = pre_report.get("kopru_db") or {}
     kopru_db = str(db_info.get("path") or baton_kopru.get_kopru_db_path(state_root))
     if db_info.get("exists") and db_info.get("ok"):
@@ -517,16 +580,54 @@ def run_doktor_fix(
             for o in orphans
             if isinstance(o, dict) and o.get("id")
         ]
+        orphan_konus = {
+            konu
+            for sid in orphan_ids
+            for konu in (f"soru:{sid}", f"yanit:{sid}")
+        }
+        task_running_cache: dict[str, bool] = {}
+
+        def _cached_task_running(tag: str) -> bool:
+            if tag not in task_running_cache:
+                task_running_cache[tag] = _is_task_running(state_root, tag)
+            return task_running_cache[tag]
+
+        def _collect_stale_unread_ids(
+            conn: sqlite3.Connection, excluded_ids: set[int]
+        ) -> list[int]:
+            unread_rows = conn.execute(
+                "SELECT id, kanal, alici, konu FROM mesajlar WHERE okundu = 0"
+            ).fetchall()
+            stale_ids: list[int] = []
+            for r in unread_rows:
+                mid = int(r["id"])
+                if mid in excluded_ids:
+                    continue
+                if str(r["konu"] or "") in orphan_konus:
+                    continue
+                tag = _associated_task_tag(
+                    str(r["kanal"] or ""), str(r["alici"] or "")
+                )
+                if not tag:
+                    continue
+                if not _cached_task_running(tag):
+                    stale_ids.append(mid)
+            return stale_ids
+
         try:
             if dry_run:
                 with baton_kopru._db_conn(kopru_db, write=False) as conn:
                     rows = conn.execute(closed_sql).fetchall()
-                closed_mirrors_marked = len(rows)
+                    closed_id_set = {int(r["id"]) for r in rows}
+                    stale_ids = _collect_stale_unread_ids(conn, closed_id_set)
+                closed_mirrors_marked = len(closed_id_set)
                 orphaned_questions_cancelled = len(orphan_ids)
+                stale_unread_messages_marked = len(stale_ids)
             else:
                 with baton_kopru._db_conn(kopru_db, write=True) as conn:
                     rows = conn.execute(closed_sql).fetchall()
                     closed_ids = [int(r["id"]) for r in rows]
+                    closed_id_set = set(closed_ids)
                     for idx in range(0, len(closed_ids), 500):
                         chunk = closed_ids[idx : idx + 500]
                         ph = ",".join("?" for _ in chunk)
@@ -546,6 +647,16 @@ def run_doktor_fix(
                             "UPDATE mesajlar SET okundu = 1 WHERE konu IN (?, ?) AND okundu = 0",
                             (f"soru:{sid}", f"yanit:{sid}"),
                         )
+
+                    stale_ids = _collect_stale_unread_ids(conn, closed_id_set)
+                    for idx in range(0, len(stale_ids), 500):
+                        chunk = stale_ids[idx : idx + 500]
+                        ph = ",".join("?" for _ in chunk)
+                        cur = conn.execute(
+                            f"UPDATE mesajlar SET okundu = 1 WHERE id IN ({ph}) AND okundu = 0",
+                            chunk,
+                        )
+                        stale_unread_messages_marked += int(cur.rowcount or 0)
         except sqlite3.Error:
             pass
 
@@ -557,19 +668,25 @@ def run_doktor_fix(
     models_cache_refreshed = False
     models_cache_status = "fresh"
     models_cache_count = int(agy_info.get("cached_models") or 0)
+    models_cache_error: str | None = None
     if needs_cache_refresh:
         if not agy_exists:
             models_cache_status = "skipped_missing_binary"
         elif dry_run:
             models_cache_status = "would_refresh"
         else:
-            cat = _load_catalog_for_state_root(state_root)
-            if cat.get("kaynak") == "agy":
-                models_cache_refreshed = True
-                models_cache_status = "refreshed"
-                models_cache_count = len(cat.get("models") or [])
-            else:
+            try:
+                cat = _load_catalog_for_state_root(state_root)
+            except Exception as exc:
                 models_cache_status = "failed"
+                models_cache_error = str(exc)
+            else:
+                if isinstance(cat, dict) and cat.get("kaynak") == "agy":
+                    models_cache_refreshed = True
+                    models_cache_status = "refreshed"
+                    models_cache_count = len(cat.get("models") or [])
+                else:
+                    models_cache_status = "failed"
 
     legacy_rules_cleaned: list[dict[str, Any]] = []
     fix_ok = True
@@ -603,9 +720,11 @@ def run_doktor_fix(
         "dry_run": bool(dry_run),
         "closed_mirrors_marked": closed_mirrors_marked,
         "orphaned_questions_cancelled": orphaned_questions_cancelled,
+        "stale_unread_messages_marked": stale_unread_messages_marked,
         "models_cache_refreshed": models_cache_refreshed,
         "models_cache_status": models_cache_status,
         "models_cache_count": models_cache_count,
+        "models_cache_error": models_cache_error,
         "legacy_rules_cleaned": legacy_rules_cleaned,
         "doktor": post_report,
     }
@@ -631,6 +750,7 @@ def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
 
     closed_cnt = int(fix_res.get("closed_mirrors_marked") or 0)
     orphan_cnt = int(fix_res.get("orphaned_questions_cancelled") or 0)
+    stale_unread_cnt = int(fix_res.get("stale_unread_messages_marked") or 0)
     if dry_run:
         lines.append(
             f"[{'PLAN' if closed_cnt else 'OK'}] closed Q&A mirrors to mark read: {closed_cnt}"
@@ -641,6 +761,11 @@ def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
             f"[{'PLAN' if orphan_cnt else 'OK'}] orphaned pending questions to cancel: {orphan_cnt}"
             if is_en
             else f"[{'PLAN' if orphan_cnt else 'OK'}] iptal edilecek yetim bekleyen soru: {orphan_cnt}"
+        )
+        lines.append(
+            f"[{'PLAN' if stale_unread_cnt else 'OK'}] closed-task unread messages to mark read: {stale_unread_cnt}"
+            if is_en
+            else f"[{'PLAN' if stale_unread_cnt else 'OK'}] okundu işaretlenecek kapalı-görev okunmamış mesajı: {stale_unread_cnt}"
         )
     else:
         lines.append(
@@ -653,6 +778,11 @@ def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
             if is_en
             else f"[OK] iptal edilen yetim bekleyen soru: {orphan_cnt}"
         )
+        lines.append(
+            f"[OK] closed-task unread messages marked read: {stale_unread_cnt}"
+            if is_en
+            else f"[OK] okundu işaretlenen kapalı-görev okunmamış mesajı: {stale_unread_cnt}"
+        )
 
     mc_st = str(fix_res.get("models_cache_status") or "fresh")
     mc_cnt = int(fix_res.get("models_cache_count") or 0)
@@ -660,7 +790,7 @@ def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
         lines.append(
             "[PLAN] models_cache: would refresh from agy"
             if is_en
-            else "[PLAN] models_cache: agy üzerinden yenilenecek"
+            else "[PLAN] models_cache: bayat models_cache agy üzerinden yenilenecek"
         )
     elif mc_st == "refreshed":
         lines.append(
@@ -681,10 +811,12 @@ def _format_doktor_fix_report(fix_res: dict[str, Any]) -> str:
             else "[ATLA] models_cache: agy ikilisi bulunamadı"
         )
     else:
+        mc_err = fix_res.get("models_cache_error")
+        err_tail = f" ({mc_err})" if mc_err else ""
         lines.append(
-            "[WARN] models_cache: refresh failed"
+            f"[WARN] models_cache: refresh failed{err_tail}"
             if is_en
-            else "[WARN] models_cache: yenileme başarısız"
+            else f"[WARN] models_cache: yenileme başarısız{err_tail}"
         )
 
     cleaned = fix_res.get("legacy_rules_cleaned") or []
@@ -759,6 +891,11 @@ def cmd_doktor(args: argparse.Namespace) -> None:
     def _mark(ok: bool) -> str:
         return "OK" if ok else "MISSING" if is_en else "EKSİK"
 
+    ver_info = report.get("baton_surum") or {}
+    if ver_info:
+        ver_lbl = "WARN" if ver_info.get("status") == "warn" else "OK"
+        ver_key = "version" if is_en else "baton"
+        print(f"[{ver_lbl}] {ver_key}: {ver_info.get('detail', '')}")
     print(
         f"[{'OK' if report['python']['ok'] else 'ERR'}] python: {report['python']['version']}"
     )

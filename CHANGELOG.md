@@ -4,6 +4,20 @@ All notable changes to Baton Relay (`baton` / `ajan` CLI and `baton-relay` Claud
 
 ## Unreleased
 
+## 0.13.1 (2026-12-28)
+
+### Added
+- **Audio-Only Shortcut & Automatic Container Normalization (`baton ses` / `audio` / `dinle` / `listen`):** Dedicated read-only audio-listening CLI shortcut (`.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`; defaults to `--transkript` when `-m` is omitted), `<1s` sub-second `AudioOptions` slicing guardrail, and automatic stdlib container sniffing + `ffmpeg` MP3 staging for Samsung/Android `video/3gpp`-branded `.m4a` and `video/webm` audio files without modifying originals.
+- **Periodic Self-Update Check (`baton surum` / `version` + `baton doktor`):** Fail-open 24h cached check against GitHub Releases (`surum_cache.json`), non-blocking background refresh on interactive CLI runs, one-line throttled update notice, and opt-out via `AJAN_GUNCELLEME_KAPALI=1` / `BATON_NO_UPDATE_CHECK=1`.
+
+### Changed
+- **Accurate Token Breakdown (`net + cache_read = gross` + `thinking`):** `baton istatistik`, `baton gecmis`, and `baton durum` now surface `cache_read_tokens`, cache hit rate, gross total processed tokens, and `thinking_tokens` alongside uncached `total_tokens`.
+- **Doktor Maintenance Enhancements (`baton doktor --duzelt`):** Refreshes stale `models_cache.json` (>24h) and marks stale unread `kopru.db` messages from closed/non-running tasks as read (still never mutating `settings.json` write/command permissions).
+- Expanded isolated wheel import verification in `.github/workflows/tests.yml` and `.github/workflows/release.yml` to cover all 26 modules (adding `baton.guncelleme`).
+
+### Fixed
+- **History Worktree File-Count Fix (`baton gecmis`):** Deduplicates absolute worktree paths from `meta.yazilan_dosyalar` against repo-relative paths in `rapor.degisen_dosyalar` so worktree tasks no longer double-count changed files.
+
 ## 0.13.0 (2026-12-26)
 
 ### Added

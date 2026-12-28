@@ -145,19 +145,19 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `claude` | `-m SORU`, `--baglam`, `--dizin`, `--model` (varsayılan `sonnet`), `--effort` (`low`), `--oturum-id`, `--oturum-kaydet` (`--persist-session`), `--max-budget-usd`, `--fallback-model`, `--json` (sertleştirilmiş salt-okunur `plan` modu + prompt-cache iyileştirmesi; `BATON_DEPTH>=1` iken kilitli) |
 | `mcp` | `--rol gemini\|claude\|hepsi`, `--etiket ETIKET`, `--channel` (deneysel Claude Code channel push; `resources/subscribe` ve `tasks/*` destekli; stdio JSON-RPC 2.0) |
 | `aktar <etiket>` (`handoff`) | `--yeni-etiket ETIKET`, `--model`, `--effort`, `--maks-token N`, `-m NOT`, `--bekle` (oturum devri / kota kurtarma) |
-| `durum [<etiket>]` | `--aktif`, `--son N`, `--tumu`, `--json` |
+| `durum [<etiket>]` | `--aktif`, `--son N`, `--tumu`, `--json` (önbelleksiz toplama ek olarak `net + cache_read = brüt` ve `thinking` token dökümünü sunar) |
 | `rapor <etiket>` | `--ham` (ham yanıt), `--json` (yapısal rapor + köprü kayıtları) |
 | `diff <etiket>` | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
 | `geri-al <etiket>` (`rollback`) | `--tur N` (`--round N`), `--json` (worktree'yi tur checkpoint'ine geri al) |
 | `incele` (`review`) | `--base REF`, `--gorev ETIKET`, `--odak METİN`, `--etiket ETIKET`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (salt-okunur karşıt diff incelemesi) |
 | `gorsel <etiket>` (`image`) | Nano Banana görsel üretimi ve düzenlemesi (`-m İSTEM`, `--cikti YOL`, `--referans DOSYA...`, `--oran`, `--seffaf`, `--stil`, `--adet N`, `--bekle`; sıfır yazma izinli sandbox, stdlib PNG/JPEG/WebP denetimi, isteğe bağlı format dönüşümü, tur arşivi, `devam` yinelemeleri) |
 | `medya <etiket>` (`media`) | yerel çok modlu medya analizi (`-f DOSYA...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--sayfa`, `--fps`, `--cozunurluk`, `--transkript`, `--formuller`, `--bekle`; salt-okunur sandbox: video, ses, PDF/Ofis, tablo, görsel) |
-| `ses <etiket>` (`audio`, `dinle`, `listen`) | ses dosyası dinleme ve transkript kısayolu (`-f SES...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--transkript` [`-m` yoksa varsayılan], `--transkript-yok`, `--bekle`, `--rapor`; salt-okunur sandbox: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`) |
+| `ses <etiket>` (`audio`, `dinle`, `listen`) | ses dosyası dinleme ve transkript kısayolu (`-f SES...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--transkript` [`-m` yoksa varsayılan], `--transkript-yok`, `--bekle`, `--rapor`; salt-okunur sandbox: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`; `3gpp` `.m4a` / `webm` dosyalarını orijinale dokunmadan `ffmpeg` ile normalize eder) |
 | `arastir <etiket>` (`research`) | kaynaklı web ve kod tabanı derin araştırması (`-m SORGU`, `--oku DİZİN...`, `--alan ALAN...`, `--odak`, `--derinlik hizli\|standart\|derin`, `--bekle`; salt-okunur) |
 | `denetle <etiket>` (`audit`) | `--siki` (`--strict`), `--json` (test gevşetme, kapsam, silme, maskeli gizli anahtar) |
 | `uygula <etiket>` (`apply`) | `--yontem patch\|merge\|squash`, `--onizle` (`--dry-run`), `--temizle` (`--cleanup`), `--json` |
-| `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (thinking/cache isabet oranı ve hata dökümü dahil) |
-| `gecmis` (`history`) | filtrelenebilir görev geçmişi (`--gun N`, `--durum`, `--model`, `--ara`, `--cok-turlu`, `--tumu`, `--son N`, `--json`) |
+| `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (`net + cache_read = brüt` token dökümü, cache isabet oranı, `thinking` token'ları ve hata dökümü dahil) |
+| `gecmis` (`history`) | filtrelenebilir görev geçmişi (`--gun N`, `--durum`, `--model`, `--ara`, `--cok-turlu`, `--tumu`, `--son N`, `--json`; `net + cache_read = brüt` ve `thinking` token dökümü; worktree dosya sayımlarını tekilleştirir) |
 | `disari-aktar` (`export`) | JSON/CSV/Markdown görev telemetrisi dışa aktarımı (`--anonim` / `--anonymize`, `--gun N`, `--tumu`) |
 | `devam <etiket>` | `-m METİN` (zorunlu), `--bekle` |
 | `dogrula <etiket>` | `--test KOMUT` (`.baton.json` içinde varsa isteğe bağlı), `--tur N` (varsayılan 3), `--cwd DİZİN` (varsayılan görev worktree'si), `--zaman-asimi SANİYE` |
@@ -172,7 +172,8 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `kur` (`setup`) | tek adımlı çapraz platform kurulumu (`--onizle`, `--hooks user|project`, `--config`, `--json`; yazma/komut izinlerini değiştirmez) |
 | `izin kontrol` | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB ve MCP kayıt sağlığı ile güvenli bakım (`--duzelt` / `--fix`, `--eski-kurallari-temizle`, `--json`) |
+| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB, MCP kayıt sağlığı ve sürüm güncelleme denetimi ile güvenli bakım (`--duzelt` / `--fix`: bayat >24s `models_cache.json` önbelleğini yeniler ve kapalı görevlerden kalan okunmamış `kopru.db` mesajlarını okundu işaretler; yazma/komut izinlerine dokunmaz; `--eski-kurallari-temizle`, `--json`) |
+| `surum` (`version`) | kurulu sürüm ve 24s önbellekli GitHub Releases güncelleme denetimi (`--kontrol` / `--check`, `--json`; `surum_cache.json`) |
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
 
@@ -196,6 +197,7 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 | `AJAN_KOTA_UYARI` / `AJAN_KOTA_KONTROL` / `AJAN_KOTA_KAPALI` | `0.10` / kapalı / kapalı | Gemini 5s düşük kota eşiği, `baslat` canlı kota sorgusu veya kota denetimini kapatma (`1`) |
 | `AJAN_GEMINI_HOOKS` | `1` | Görev-kapsamlı `.agents/plugins/baton/hooks.json` (`PreToolUse`/`Stop`) üretimi (`0` kapatır) |
 | `AJAN_SUNUCU` / `AJAN_CANLI_GIRDI` | kapalı | `baslat` için varsayılan `--sunucu` (paylaşımlı `agy server`) / `--canli-girdi` (NDJSON yönlendirme) |
+| `AJAN_GUNCELLEME_KAPALI` (`BATON_NO_UPDATE_CHECK`) | kapalı | `1` ise 24 saatlik periyodik GitHub Releases güncelleme denetimini ve CLI uyarılarını kapatır |
 
 ### İki yönlü MCP köprüsü (isteğe bağlı kurulum)
 
@@ -228,7 +230,7 @@ claude mcp add -s user baton -- baton mcp --rol claude
 
 - Yerelde kurulu ve oturumu açık bir `agy` gerekir. Görevler aynı makinede çalışır; uzak makinede çalıştırma desteği yok.
 - Birincil CLI alt komutları ve slash komut adları Türkçedir (`start`, `wait`, `report` gibi İngilizce CLI takma adları da çalışır); eklenti skill, ajan ve komut yönergeleri İngilizce yazılmıştır. `AJAN_DIL=en` ile `--help`, durum iletileri ve görev istemleri İngilizce olur; `agy` çıktısı ve görev içeriği olduğu gibi kalır.
-- `durum` çıktısındaki token sayısı girdi ve çıktıyı kapsar; cache okumaları görünmez.
+- `durum` özet tablosundaki `TOKEN` sütunu önbelleksiz girdi ve çıktıyı kapsar; tam `net + cache_read = brüt` ve `thinking` token dökümü `durum <etiket>`, `durum --json`, `istatistik` ve `gecmis` çıktılarında gösterilir.
 - Anthropic ya da Google ile bağlantılı değildir.
 
 ## Geliştirme

@@ -9,11 +9,15 @@ import io
 import json
 import math
 import os
+import posixpath
+import re
 import sys
 import time
 from typing import Any
 
 from baton import istatistik, mesajlar, ortam
+
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:(?:/|$)")
 
 _GEMINI_MD_MAX_BYTES = 16 * 1024
 _TAKIP_MD_MAX_BYTES = 8 * 1024
@@ -35,6 +39,7 @@ _CSV_FIELDS_FULL: tuple[str, ...] = (
     "toplam_token",
     "cache_read_token",
     "thinking_token",
+    "brut_token",
     "cache_isabet_orani",
     "sandbox",
     "worktree",
@@ -57,6 +62,7 @@ _CSV_FIELDS_ANON: tuple[str, ...] = (
     "toplam_token",
     "cache_read_token",
     "thinking_token",
+    "brut_token",
     "cache_isabet_orani",
     "sandbox",
     "worktree",
@@ -138,19 +144,193 @@ def _read_bounded_text(path: str, max_bytes: int) -> str:
         return ""
 
 
-def _count_unique_files(
+def _normalize_path_str(raw: str) -> tuple[str, bool, bool]:
+    """Normalize a POSIX or Windows path into POSIX separators.
+
+    Returns ``(normalized_posix, is_absolute, is_windows_style)``.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        return "", False, False
+
+    is_unc = cleaned.startswith("\\\\") or (
+        os.name == "nt"
+        and cleaned.startswith("//")
+        and not cleaned.startswith("///")
+    )
+    s = cleaned.replace("\\", "/")
+
+    # Strip Windows extended-length prefix (\\?\C:\...)
+    if s.startswith("//?/") and len(s) >= 6 and s[5] == ":":
+        s = s[4:]
+        is_unc = False
+
+    if is_unc:
+        unc_body = s.lstrip("/")
+        if not unc_body:
+            return "", False, True
+        norm_body = posixpath.normpath("/" + unc_body).lstrip("/")
+        if not norm_body or norm_body == ".":
+            return "", False, True
+        return "//" + norm_body, True, True
+
+    if _WIN_DRIVE_RE.match(s):
+        drive = s[:2]
+        rest = s[2:]
+        if rest.startswith("/"):
+            norm_rest = posixpath.normpath("/" + rest.lstrip("/"))
+            return f"{drive}{norm_rest}", True, True
+        return s, False, True
+
+    if s.startswith("/"):
+        norm_abs = posixpath.normpath("/" + s.lstrip("/"))
+        return norm_abs, True, False
+
+    norm_rel = posixpath.normpath(s)
+    while norm_rel.startswith("./"):
+        norm_rel = norm_rel[2:]
+    if norm_rel in ("", "."):
+        return "", False, False
+    return norm_rel, False, False
+
+
+def _collect_base_roots(meta: dict[str, Any]) -> list[tuple[str, bool]]:
+    """Collect normalized absolute worktree/repo root paths, deepest first."""
+    roots: list[tuple[str, bool]] = []
+    seen_keys: set[str] = set()
+
+    def _add_root(raw_root: Any) -> None:
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            return
+        norm_root, is_abs, is_win = _normalize_path_str(raw_root)
+        if not is_abs or not norm_root:
+            return
+        clean_root = norm_root.rstrip("/")
+        if not clean_root:
+            return
+        key = clean_root.lower() if (is_win or os.name == "nt") else clean_root
+        if key not in seen_keys:
+            seen_keys.add(key)
+            roots.append((clean_root, is_win))
+
+        # Also recognize the pre-archive worktree path when a task was archived
+        if clean_root.lower().endswith("/worktree"):
+            parent = clean_root[: -len("/worktree")]
+            parent_base = posixpath.basename(parent)
+            if parent_base and istatistik._ARCHIVE_SUFFIX_RE.search(parent_base):
+                unarchived_base = istatistik._ARCHIVE_SUFFIX_RE.sub(
+                    "", parent_base
+                )
+                parent_dir = posixpath.dirname(parent)
+                if unarchived_base and parent_dir:
+                    orig_wt = (
+                        f"{parent_dir.rstrip('/')}/{unarchived_base}/worktree"
+                    )
+                    orig_key = (
+                        orig_wt.lower() if (is_win or os.name == "nt") else orig_wt
+                    )
+                    if orig_key not in seen_keys:
+                        seen_keys.add(orig_key)
+                        roots.append((orig_wt, is_win))
+
+        # Resolve symlinks on disk when the root exists locally
+        if not is_win or os.name == "nt":
+            try:
+                if os.path.exists(raw_root):
+                    real_root = os.path.realpath(raw_root)
+                    r_norm, r_abs, r_win = _normalize_path_str(real_root)
+                    r_clean = r_norm.rstrip("/")
+                    if r_abs and r_clean:
+                        r_key = (
+                            r_clean.lower()
+                            if (r_win or os.name == "nt")
+                            else r_clean
+                        )
+                        if r_key not in seen_keys:
+                            seen_keys.add(r_key)
+                            roots.append((r_clean, r_win))
+            except OSError:
+                pass
+
+    for field in ("worktree_path", "worktree_repo_root", "git_repo_root"):
+        _add_root(meta.get(field))
+
+    # Deepest (longest) roots first so a worktree nested inside git_repo_root matches first
+    roots.sort(key=lambda pair: len(pair[0]), reverse=True)
+    return roots
+
+
+def _strip_base_root(
+    norm_path: str, base_roots: list[tuple[str, bool]]
+) -> str | None:
+    """If absolute norm_path lies strictly inside a base root, return repo-relative POSIX path."""
+    norm_lower = norm_path.lower()
+    for root_clean, _is_win in base_roots:
+        prefix = root_clean + "/"
+        if norm_lower.startswith(prefix.lower()):
+            rel = norm_path[len(prefix) :]
+            rel = posixpath.normpath(rel)
+            while rel.startswith("./"):
+                rel = rel[2:]
+            if rel and rel != "." and not rel.startswith("../") and rel != "..":
+                return rel
+    return None
+
+
+def _collect_task_files(
     meta: dict[str, Any], rapor_data: dict[str, Any] | None
-) -> int:
-    seen: set[str] = set()
+) -> list[str]:
+    """Collect and deduplicate task files across meta and rapor, normalizing worktree/repo roots."""
+    base_roots = _collect_base_roots(meta)
+    has_win_root = any(is_win for _, is_win in base_roots)
+
+    # key -> (display_path, was_originally_relative)
+    dedup: dict[str, tuple[str, bool]] = {}
 
     def _collect(items: Any) -> None:
         if not isinstance(items, list):
             return
         for item in items:
-            if isinstance(item, str):
-                cleaned = item.strip()
-                if cleaned:
-                    seen.add(cleaned)
+            if not isinstance(item, str):
+                continue
+            norm, is_abs, is_win = _normalize_path_str(item)
+            if not norm:
+                continue
+            orig_rel = not is_abs
+            canonical = norm
+            if is_abs and base_roots:
+                stripped = _strip_base_root(norm, base_roots)
+                if stripped is None and (not is_win or os.name == "nt"):
+                    try:
+                        if os.path.exists(item.strip()):
+                            real_norm, real_abs, _ = _normalize_path_str(
+                                os.path.realpath(item.strip())
+                            )
+                            if real_abs and real_norm:
+                                stripped = _strip_base_root(
+                                    real_norm, base_roots
+                                )
+                    except OSError:
+                        pass
+                if stripped is not None:
+                    canonical = stripped
+                    is_abs = False
+
+            if os.name == "nt" or is_win or has_win_root:
+                key = os.path.normcase(canonical).replace("\\", "/").lower()
+            else:
+                key = os.path.normcase(canonical).replace("\\", "/")
+
+            prev = dedup.get(key)
+            if prev is None:
+                dedup[key] = (canonical, orig_rel)
+            else:
+                prev_disp, prev_orig_rel = prev
+                # Prefer cleaner repo-relative display path when both exist
+                if orig_rel and not prev_orig_rel:
+                    dedup[key] = (canonical, True)
+                elif (not is_abs) and prev_disp.startswith("/") and not canonical.startswith("/"):
+                    dedup[key] = (canonical, orig_rel)
 
     _collect(meta.get("yazilan_dosyalar"))
     turler = meta.get("turler")
@@ -160,7 +340,14 @@ def _count_unique_files(
                 _collect(t_entry.get("yazilan_dosyalar"))
     if isinstance(rapor_data, dict):
         _collect(rapor_data.get("degisen_dosyalar"))
-    return len(seen)
+
+    return [disp for disp, _ in dedup.values()]
+
+
+def _count_unique_files(
+    meta: dict[str, Any], rapor_data: dict[str, Any] | None
+) -> int:
+    return len(_collect_task_files(meta, rapor_data))
 
 
 def _matches_search(
@@ -307,6 +494,7 @@ def collect_history(
             toplam_token = input_tokens + output_tokens
         cache_read_token = _safe_nonneg_int(tok_dict.get("cache_read_tokens"))
         thinking_token = _safe_nonneg_int(tok_dict.get("thinking_tokens"))
+        brut_token = toplam_token + cache_read_token
         cache_denom = input_tokens + cache_read_token
         cache_isabet_orani: float | None = (
             round((cache_read_token / cache_denom) * 100.0, 1)
@@ -350,6 +538,7 @@ def collect_history(
                 "toplam_token": toplam_token,
                 "cache_read_token": cache_read_token,
                 "thinking_token": thinking_token,
+                "brut_token": brut_token,
                 "cache_isabet_orani": cache_isabet_orani,
                 "sandbox": sandbox,
                 "worktree": worktree,
@@ -421,6 +610,7 @@ def render_history_table(records: list[dict[str, Any]]) -> str:
             "DUR",
             "FILES",
             "TOKENS",
+            "CACHE",
             "SUMMARY",
         ]
         if is_en
@@ -434,13 +624,20 @@ def render_history_table(records: list[dict[str, Any]]) -> str:
             "SÜRE",
             "DOSYA",
             "TOKEN",
+            "CACHE",
             "ÖZET",
         ]
     )
 
-    right_align_cols = {5, 6, 7, 8}
+    right_align_cols = {5, 6, 7, 8, 9}
     rows: list[list[str]] = []
     for rec in records:
+        cache_val = _safe_nonneg_int(rec.get("cache_read_token"))
+        cache_cell = (
+            istatistik.format_compact_tokens(cache_val)
+            if cache_val > 0
+            else "-"
+        )
         rows.append(
             [
                 str(rec.get("etiket") or "-"),
@@ -452,6 +649,7 @@ def render_history_table(records: list[dict[str, Any]]) -> str:
                 f"{float(rec.get('sure_s') or 0.0):.1f}s",
                 str(int(rec.get("dosya_sayisi") or 0)),
                 str(int(rec.get("toplam_token") or 0)),
+                cache_cell,
                 _truncate_text(
                     str(rec.get("ozet") or ""), _TABLE_SUMMARY_MAX_CHARS
                 ),
@@ -505,6 +703,12 @@ def _anonymize_records(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 "toplam_token": int(rec.get("toplam_token") or 0),
                 "cache_read_token": int(rec.get("cache_read_token") or 0),
                 "thinking_token": int(rec.get("thinking_token") or 0),
+                "brut_token": int(
+                    rec["brut_token"]
+                    if rec.get("brut_token") is not None
+                    else int(rec.get("toplam_token") or 0)
+                    + int(rec.get("cache_read_token") or 0)
+                ),
                 "cache_isabet_orani": rec.get("cache_isabet_orani")
                 if isinstance(rec.get("cache_isabet_orani"), (int, float))
                 and not isinstance(rec.get("cache_isabet_orani"), bool)
@@ -534,6 +738,7 @@ def _build_export_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     total_tokens = 0
     total_cache_read = 0
     total_thinking = 0
+    total_brut = 0
     cache_rates: list[float] = []
     by_status: dict[str, int] = {}
     by_mode: dict[str, int] = {}
@@ -555,9 +760,13 @@ def _build_export_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         total_duration_s += sure
         total_files += int(rec.get("dosya_sayisi") or 0)
         tok = int(rec.get("toplam_token") or 0)
+        cache_read = int(rec.get("cache_read_token") or 0)
+        raw_brut = rec.get("brut_token")
+        brut = int(raw_brut) if raw_brut is not None else tok + cache_read
         total_tokens += tok
-        total_cache_read += int(rec.get("cache_read_token") or 0)
+        total_cache_read += cache_read
         total_thinking += int(rec.get("thinking_token") or 0)
+        total_brut += brut
 
         rate = rec.get("cache_isabet_orani")
         if isinstance(rate, (int, float)) and not isinstance(rate, bool):
@@ -579,12 +788,21 @@ def _build_export_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         model_key = str(rec.get("model") or "auto")
         mb = model_buckets.setdefault(
             model_key,
-            {"tasks": 0, "successful": 0, "total_tokens": 0, "duration_s": 0.0},
+            {
+                "tasks": 0,
+                "successful": 0,
+                "total_tokens": 0,
+                "total_cache_read_tokens": 0,
+                "total_brut_tokens": 0,
+                "duration_s": 0.0,
+            },
         )
         mb["tasks"] += 1
         if is_ok:
             mb["successful"] += 1
         mb["total_tokens"] += tok
+        mb["total_cache_read_tokens"] += cache_read
+        mb["total_brut_tokens"] += brut
         mb["duration_s"] += sure
 
     by_model: dict[str, dict[str, Any]] = {}
@@ -595,6 +813,8 @@ def _build_export_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
             "tasks": cnt,
             "successful": mb["successful"],
             "total_tokens": mb["total_tokens"],
+            "total_cache_read_tokens": mb["total_cache_read_tokens"],
+            "total_brut_tokens": mb["total_brut_tokens"],
             "avg_duration_s": round(mb["duration_s"] / cnt, 2) if cnt else 0.0,
         }
 
@@ -622,6 +842,7 @@ def _build_export_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
         "total_tokens": total_tokens,
         "total_cache_read_tokens": total_cache_read,
         "total_thinking_tokens": total_thinking,
+        "total_brut_tokens": total_brut,
         "avg_cache_hit_rate": round(sum(cache_rates) / len(cache_rates), 1)
         if cache_rates
         else None,
@@ -678,6 +899,7 @@ def _render_export_md(
             (
                 f"- **Tokens:** {summary['total_tokens']} total | "
                 f"{summary['total_cache_read_tokens']} cache-read | "
+                f"{summary['total_brut_tokens']} gross | "
                 f"{summary['total_thinking_tokens']} thinking"
                 + (
                     f" | avg cache hit: {summary['avg_cache_hit_rate']:.1f}%"
@@ -713,6 +935,7 @@ def _render_export_md(
             (
                 f"- **Token:** {summary['total_tokens']} toplam | "
                 f"{summary['total_cache_read_tokens']} önbellek okuma | "
+                f"{summary['total_brut_tokens']} brüt | "
                 f"{summary['total_thinking_tokens']} düşünme"
                 + (
                     f" | ort. önbellek isabeti: %{summary['avg_cache_hit_rate']:.1f}"
@@ -748,6 +971,9 @@ def _render_export_md(
                 "DUR (s)",
                 "FILES",
                 "TOKENS",
+                "CACHE",
+                "THINKING",
+                "GROSS",
                 "CACHE %",
                 "ERROR",
             ]
@@ -762,6 +988,9 @@ def _render_export_md(
                 "SÜRE (s)",
                 "DOSYA",
                 "TOKEN",
+                "ÖNBELLEK",
+                "DÜŞÜNME",
+                "BRÜT",
                 "ÖNBELLEK %",
                 "HATA",
             ]
@@ -778,6 +1007,9 @@ def _render_export_md(
                 "DUR (s)",
                 "FILES",
                 "TOKENS",
+                "CACHE",
+                "THINKING",
+                "GROSS",
                 "CACHE %",
                 "ERROR",
                 "SUMMARY",
@@ -793,6 +1025,9 @@ def _render_export_md(
                 "SÜRE (s)",
                 "DOSYA",
                 "TOKEN",
+                "ÖNBELLEK",
+                "DÜŞÜNME",
+                "BRÜT",
                 "ÖNBELLEK %",
                 "HATA",
                 "ÖZET",
@@ -811,6 +1046,15 @@ def _render_export_md(
         rate = row.get("cache_isabet_orani")
         rate_cell = f"{float(rate):.1f}%" if rate is not None else "-"
         err_cell = str(row.get("hata_kategorisi") or "-")
+        row_tok = int(row.get("toplam_token") or 0)
+        row_cache = int(row.get("cache_read_token") or 0)
+        row_think = int(row.get("thinking_token") or 0)
+        row_raw_brut = row.get("brut_token")
+        row_brut = (
+            int(row_raw_brut)
+            if row_raw_brut is not None
+            else row_tok + row_cache
+        )
         cells = [
             _escape_md_cell(str(row.get("etiket") or "-")),
             _escape_md_cell(date_cell),
@@ -820,7 +1064,10 @@ def _render_export_md(
             str(int(row.get("tur") or 1)),
             f"{float(row.get('sure_s') or 0.0):.1f}",
             str(int(row.get("dosya_sayisi") or 0)),
-            str(int(row.get("toplam_token") or 0)),
+            str(row_tok),
+            str(row_cache),
+            str(row_think),
+            str(row_brut),
             rate_cell,
             _escape_md_cell(err_cell),
         ]

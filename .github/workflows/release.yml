@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to verify and publish (e.g. v0.13.0; defaults to v<baton.__version__>)"
+        description: "Release tag to verify and publish (e.g. v0.13.1; defaults to v<baton.__version__>)"
         required: false
         type: string
 
@@ -142,6 +142,7 @@ jobs:
                   "baton.doktor",
                   "baton.gecmis",
                   "baton.gorsel",
+                  "baton.guncelleme",
                   "baton.hooks",
                   "baton.istatistik",
                   "baton.izinler",

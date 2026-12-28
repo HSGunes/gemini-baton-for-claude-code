@@ -14,6 +14,7 @@ import sys
 import time
 from typing import Any
 
+import baton
 from baton import (
     _platform,
     arastir,
@@ -22,6 +23,7 @@ from baton import (
     doktor,
     gecmis,
     gorsel,
+    guncelleme,
     hooks,
     istatistik,
     izinler,
@@ -1055,11 +1057,23 @@ def cmd_durum(args: argparse.Namespace) -> None:
             mtimes[etiket] = 0.0
 
         sure = meta.get("sure_s", 0)
+        tok_dict = meta.get("token_toplami")
         tokens = (
-            meta.get("token_toplami", {}).get("total_tokens", 0)
-            if isinstance(meta.get("token_toplami"), dict)
+            int(tok_dict.get("total_tokens") or 0)
+            if isinstance(tok_dict, dict)
             else 0
         )
+        cache_read_tokens = (
+            int(tok_dict.get("cache_read_tokens") or 0)
+            if isinstance(tok_dict, dict)
+            else 0
+        )
+        thinking_tokens = (
+            int(tok_dict.get("thinking_tokens") or 0)
+            if isinstance(tok_dict, dict)
+            else 0
+        )
+        brut_tokens = tokens + cache_read_tokens
         yazilan_sayisi = len(meta.get("yazilan_dosyalar", []))
         son_adim = meta.get("son_adim") or "-"
         bekleyen_sorular = (
@@ -1099,6 +1113,9 @@ def cmd_durum(args: argparse.Namespace) -> None:
             "son_adim": son_adim,
             "yazilan_dosya_sayisi": yazilan_sayisi,
             "token": tokens,
+            "cache_read_token": cache_read_tokens,
+            "thinking_token": thinking_tokens,
+            "brut_token": brut_tokens,
         }
         if meta.get("worktree_path"):
             item_entry["worktree_path"] = meta.get("worktree_path")
@@ -1147,6 +1164,12 @@ def cmd_durum(args: argparse.Namespace) -> None:
             if isinstance(sure_val, (int, float))
             else str(sure_val)
         )
+        cache_val = int(it.get("cache_read_token") or 0)
+        cache_str = (
+            istatistik.format_compact_tokens(cache_val)
+            if cache_val > 0
+            else "-"
+        )
         rows.append(
             [
                 str(it["etiket"]),
@@ -1158,6 +1181,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
                 str(it["son_adim"]),
                 str(it["yazilan_dosya_sayisi"]),
                 str(it["token"]),
+                cache_str,
             ]
         )
 
@@ -1174,6 +1198,28 @@ def cmd_durum(args: argparse.Namespace) -> None:
     print(sep_line)
     for row in rows:
         print("  ".join(cell.ljust(col_widths[i]) for i, cell in enumerate(row)))
+
+    if args.etiket and len(items) == 1:
+        it0 = items[0]
+        c_tok = int(it0.get("cache_read_token") or 0)
+        th_tok = int(it0.get("thinking_token") or 0)
+        if c_tok > 0 or th_tok > 0:
+            net_s = istatistik.format_compact_tokens(int(it0.get("token") or 0))
+            cache_s = istatistik.format_compact_tokens(c_tok)
+            brut_s = istatistik.format_compact_tokens(
+                int(it0.get("brut_token") or 0)
+            )
+            th_s = istatistik.format_compact_tokens(th_tok)
+            if mesajlar.get_lang() == "en":
+                print(
+                    f"Token breakdown: uncached {net_s} + cache {cache_s} "
+                    f"= gross {brut_s} | thinking: {th_s}"
+                )
+            else:
+                print(
+                    f"Token detayı: net {net_s} + önbellek {cache_s} "
+                    f"= brüt {brut_s} | düşünme: {th_s}"
+                )
 
 
 def wait_for_tasks(
@@ -3698,6 +3744,35 @@ def cmd_arastir(args: argparse.Namespace) -> None:
         sys.exit(int(code or 0))
 
 
+def cmd_surum(args: argparse.Namespace) -> None:
+    """Mevcut Baton sürümünü gösterir ve isteğe bağlı güncelleme denetimi yapar."""
+    state_root = ortam.get_state_root()
+    force_check = bool(getattr(args, "kontrol", False))
+    as_json = bool(getattr(args, "json", False))
+    info = guncelleme.check_for_update(
+        state_root,
+        current_version=baton.__version__,
+        force=force_check,
+        cache_only=not force_check,
+    )
+    if as_json:
+        print(json.dumps(info, indent=2, ensure_ascii=False))
+        return
+    print(f"baton {info['current_version']}")
+    notice = guncelleme.format_update_notice(info)
+    if notice:
+        print(notice)
+    elif force_check:
+        if info.get("latest_version"):
+            print(
+                mesajlar.tr(
+                    "surum_up_to_date", latest=info["latest_version"]
+                )
+            )
+        else:
+            print(mesajlar.tr("surum_check_offline"))
+
+
 def cmd_mcp(args: argparse.Namespace) -> None:
     """Stdio JSON-RPC 2.0 MCP sunucusunu başlatır."""
     state_root = ortam.get_state_root()
@@ -5396,9 +5471,29 @@ def main() -> None:
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
-    # Dahili bekçi ve kanca işleyicisi
+    # 29. surum / version (version info & optional update check)
+    p_surum = subparsers.add_parser(
+        "surum",
+        aliases=["version"],
+        help=mesajlar.tr("help_cmd_surum"),
+        description=mesajlar.tr("help_cmd_surum"),
+    )
+    p_surum.add_argument(
+        "--kontrol",
+        "--check",
+        dest="kontrol",
+        action="store_true",
+        help=mesajlar.tr("help_arg_surum_kontrol"),
+    )
+    p_surum.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+
+    # Dahili bekçi, kanca ve arka plan sürüm kontrol işleyicisi
     p_bekci = subparsers.add_parser("_bekci", help=argparse.SUPPRESS)
     p_bekci.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+
+    subparsers.add_parser("_surum_kontrol", help=argparse.SUPPRESS)
 
     p_hook_int = subparsers.add_parser("_hook", help=argparse.SUPPRESS)
     p_hook_int.add_argument(
@@ -5491,13 +5586,71 @@ def main() -> None:
         "listen": cmd_ses,
         "arastir": cmd_arastir,
         "research": cmd_arastir,
+        "surum": cmd_surum,
+        "version": cmd_surum,
     }
+    passive_update_cmds = frozenset(
+        {
+            "durum",
+            "status",
+            "istatistik",
+            "stats",
+            "gecmis",
+            "history",
+            "modeller",
+            "models",
+            "baslat",
+            "start",
+            "sablon",
+            "templates",
+            "template",
+        }
+    )
+
+    def _maybe_print_update_notice() -> None:
+        if args.command not in passive_update_cmds:
+            return
+        if getattr(args, "json", False):
+            return
+        force_env = os.environ.get("AJAN_GUNCELLEME_ZORLA", "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if not force_env:
+            try:
+                if not sys.stderr.isatty():
+                    return
+            except Exception:
+                return
+        try:
+            notice = guncelleme.maybe_notify_or_refresh(
+                ortam.get_state_root(),
+                current_version=baton.__version__,
+            )
+            if notice:
+                print(notice, file=sys.stderr)
+        except Exception:
+            pass
+
     if args.command in command_handlers:
-        command_handlers[args.command](args)
+        try:
+            command_handlers[args.command](args)
+        finally:
+            _maybe_print_update_notice()
     elif args.command in ("izin", "perms"):
         if args.izin_command in ("kontrol", "check"):
             cmd_izin_kontrol(args)
     elif args.command == "_bekci":
         bekci.run_bekci(args.etiket)
+    elif args.command == "_surum_kontrol":
+        try:
+            guncelleme.check_for_update(
+                ortam.get_state_root(),
+                current_version=baton.__version__,
+                force=True,
+            )
+        except Exception:
+            pass
     elif args.command == "_hook":
         cmd_hook_internal(args)
