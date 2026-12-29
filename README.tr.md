@@ -136,7 +136,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 
 | Komut | Seçenekler |
 |---|---|
-| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--sablon AD` (`--template`), `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
+| `baslat <etiket>` | `-g DOSYA...` ya da `-m METİN`, `--sablon AD` (`--template`), `--model`, `--orkestra` (`--orchestrate`), `--effort`, `--yaz DİZİN`, `--oku DİZİN`, `--komut ÖNEK`, `--sure 30m`, `--hareketsiz-sure S`, `--yeniden-dene N`, `--sandbox`, `--izin-ekle`, `--gecici-izin` (`--session-perms`), `--serbest-cikti` (`--freeform`), `--kopru` (`--bridge`), `--kopru-yok` (`--no-bridge`), `--worktree [DAL]`, `--worktree-yok`, `--sonra ETIKET`, `--maks-token N`, `--sunucu` (`--server`), `--canli-girdi` (`--stream-input`), `--bekle` |
 | `bekle [<etiket>...]` | `--zaman-asimi SANİYE` (çıkış `4`: çalışan görevden canlı soru geldi) |
 | `yanitla <etiket>` (`answer`, `reply`) | `-m METİN` (zorunlu), `--soru-id ID` |
 | `yonlendir <etiket>` (`steer`) | `-m METİN` (çalışan göreve tur-içi yönlendirme mesajı; `--canli-girdi` ile NDJSON stdin'e veya MCP'ye iletilir) |
@@ -145,12 +145,13 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `claude` | `-m SORU`, `--baglam`, `--dizin`, `--model` (varsayılan `sonnet`), `--effort` (`low`), `--oturum-id`, `--oturum-kaydet` (`--persist-session`), `--max-budget-usd`, `--fallback-model`, `--json` (sertleştirilmiş salt-okunur `plan` modu + prompt-cache iyileştirmesi; `BATON_DEPTH>=1` iken kilitli) |
 | `mcp` | `--rol gemini\|claude\|hepsi`, `--etiket ETIKET`, `--channel` (deneysel Claude Code channel push; `resources/subscribe` ve `tasks/*` destekli; stdio JSON-RPC 2.0) |
 | `aktar <etiket>` (`handoff`) | `--yeni-etiket ETIKET`, `--model`, `--effort`, `--maks-token N`, `-m NOT`, `--bekle` (oturum devri / kota kurtarma) |
-| `durum [<etiket>]` | `--aktif`, `--son N`, `--tumu`, `--json` (önbelleksiz toplama ek olarak `net + cache_read = brüt` ve `thinking` token dökümünü sunar) |
+| `durum [<etiket>]` | `--aktif`, `--son N`, `--tumu`, `--json` (çalışan görevler için canlı akan süre, çözümlenen model / `[gorsel]`, effort-duyarlı `TAKILI?` eşiği ve önbelleksiz toplama ek olarak `net + cache_read = brüt` ile `thinking` token dökümü) |
 | `rapor <etiket>` | `--ham` (ham yanıt), `--json` (yapısal rapor + köprü kayıtları) |
 | `diff <etiket>` | `--stat`, `--tur N` (`--round N`), `--denetle` (`--audit`), `--json` (worktree veya yazılan dosyalarla sınırlı git diff) |
 | `geri-al <etiket>` (`rollback`) | `--tur N` (`--round N`), `--json` (worktree'yi tur checkpoint'ine geri al) |
 | `incele` (`review`) | `--base REF`, `--gorev ETIKET`, `--odak METİN`, `--etiket ETIKET`, `--motor gemini\|ultrareview\|ikisi`, `--maks-token N`, `--zaman-asimi S`, `--rapor`, `--json`, `--bekle` (salt-okunur karşıt diff incelemesi) |
-| `gorsel <etiket>` (`image`) | Nano Banana görsel üretimi ve düzenlemesi (`-m İSTEM`, `--cikti YOL`, `--referans DOSYA...`, `--oran`, `--seffaf`, `--stil`, `--adet N`, `--bekle`; sıfır yazma izinli sandbox, stdlib PNG/JPEG/WebP denetimi, isteğe bağlı format dönüşümü, tur arşivi, `devam` yinelemeleri) |
+| `gorsel <etiket>` (`image`) | Nano Banana görsel üretimi ve düzenlemesi (`-m İSTEM`, `--cikti YOL`, `--referans DOSYA...`, `--oran`, `--seffaf`, `--stil`, `--adet N`, `--secenek İSTEM...` [2–6 paralel A/B varyantı + karşılaştırma sayfası], `--bekle`; sıfır yazma izinli sandbox, stdlib PNG/JPEG/WebP denetimi, isteğe bağlı format dönüşümü, tur arşivi, tahribatsız `devam` yinelemeleri) |
+| `kiyasla <etiket>` (`compare`) | yan yana görsel A/B karşılaştırması (`--secenek İSTEM...` [2–6 rakip istem], `--cikti YOL`, `--referans DOSYA...`, `--oran`, `--stil`, `--bekle`; varyantları paralel üretip Pillow PNG, `ffmpeg` veya HTML yedeğiyle etiketli karşılaştırma sayfası oluşturur) |
 | `medya <etiket>` (`media`) | yerel çok modlu medya analizi (`-f DOSYA...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--sayfa`, `--fps`, `--cozunurluk`, `--transkript`, `--formuller`, `--bekle`; salt-okunur sandbox: video, ses, PDF/Ofis, tablo, görsel) |
 | `ses <etiket>` (`audio`, `dinle`, `listen`) | ses dosyası dinleme ve transkript kısayolu (`-f SES...`, `-m SORU`, `--zaman MM:SS-MM:SS`, `--transkript` [`-m` yoksa varsayılan], `--transkript-yok`, `--bekle`, `--rapor`; salt-okunur sandbox: `.mp3`, `.wav`, `.m4a`, `.aac`, `.ogg`, `.opus`, `.flac`; `3gpp` `.m4a` / `webm` dosyalarını orijinale dokunmadan `ffmpeg` ile normalize eder) |
 | `arastir <etiket>` (`research`) | kaynaklı web ve kod tabanı derin araştırması (`-m SORGU`, `--oku DİZİN...`, `--alan ALAN...`, `--odak`, `--derinlik hizli\|standart\|derin`, `--bekle`; salt-okunur) |
@@ -159,7 +160,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `istatistik` (`stats`) | `--gun N` / `--days N` (varsayılan 30; `0` = tümü), `--hatalar` (`--errors`), `--json` (`net + cache_read = brüt` token dökümü, cache isabet oranı, `thinking` token'ları ve hata dökümü dahil) |
 | `gecmis` (`history`) | filtrelenebilir görev geçmişi (`--gun N`, `--durum`, `--model`, `--ara`, `--cok-turlu`, `--tumu`, `--son N`, `--json`; `net + cache_read = brüt` ve `thinking` token dökümü; worktree dosya sayımlarını tekilleştirir) |
 | `disari-aktar` (`export`) | JSON/CSV/Markdown görev telemetrisi dışa aktarımı (`--anonim` / `--anonymize`, `--gun N`, `--tumu`) |
-| `devam <etiket>` | `-m METİN` (zorunlu), `--bekle` |
+| `devam <etiket>` | `-m METİN` (zorunlu), `--cikti YOL` (`--output`), `--referans DOSYA...` (`--ref`), `--uzerine-yaz` (`--overwrite`), `--bekle` (`gorsel` görevlerinde önceki çıktıları korumak için varsayılan olarak `_v2`, `_v3`, ... sürüm adlarıyla kaydeder) |
 | `dogrula <etiket>` | `--test KOMUT` (`.baton.json` içinde varsa isteğe bağlı), `--tur N` (varsayılan 3), `--cwd DİZİN` (varsayılan görev worktree'si), `--zaman-asimi SANİYE` |
 | `izle [<etiket>]` | canlı olay akışı veya kontrol kulesi (`--tumu`/`--all`, `--aralik`, `--tek-kare`/`--once`, `--claude-ajanlari`/`--with-claude`) |
 | `iptal <etiket>` | çalışan görevi durdurur: SIGTERM, 5 sn sonra SIGKILL (çalışmıyorsa çıkış 1) |
@@ -172,7 +173,7 @@ Uzun işlerde bağlamı Markdown dosyalarına yazıp `-g` ile ver (`-g A -g B` v
 | `kur` (`setup`) | tek adımlı çapraz platform kurulumu (`--onizle`, `--hooks user|project`, `--config`, `--json`; yazma/komut izinlerini değiştirmez) |
 | `izin kontrol` | `--yaz`, `--komut`, `--izin-ekle` |
 | `modeller` (`models`) | `--yenile` (`--refresh`), `--json` |
-| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, köprü DB, MCP kayıt sağlığı ve sürüm güncelleme denetimi ile güvenli bakım (`--duzelt` / `--fix`: bayat >24s `models_cache.json` önbelleğini yeniler ve kapalı görevlerden kalan okunmamış `kopru.db` mesajlarını okundu işaretler; yazma/komut izinlerine dokunmaz; `--eski-kurallari-temizle`, `--json`) |
+| `doktor` (`doctor`) | Python, `agy` + kota, `claude`, `settings.json`, `config.json`, köprü DB, MCP kayıt sağlığı ve sürüm güncelleme denetimi ile güvenli bakım (`--duzelt` / `--fix`: bayat >24s `models_cache.json` önbelleğini yeniler ve kapalı görevlerden kalan okunmamış `kopru.db` mesajlarını okundu işaretler; yazma/komut izinlerine dokunmaz; `--eski-kurallari-temizle` ayrıca `~/.gemini/config/config.json` `userSettings.globalPermissionGrants` içindeki eski `unsandboxed(...)` kurallarını yedekleyerek temizler; `--json`) |
 | `surum` (`version`) | kurulu sürüm ve 24s önbellekli GitHub Releases güncelleme denetimi (`--kontrol` / `--check`, `--json`; `surum_cache.json`) |
 
 Görev etiketleri (`<etiket>`) yalnız `[A-Za-z0-9._-]` karakterlerinden oluşabilir ve 1–64 karakter uzunluğunda olmalıdır.
@@ -193,7 +194,8 @@ Model takma adları `agy models` kataloğundan dinamik olarak türetilir (`<aile
 | `AJAN_KOPRU_DB` | `$AJAN_DIZIN/kopru.db` | Paylaşımlı SQLite köprü veritabanı yolu |
 | `AJAN_CLAUDE` | `claude` | Ters yön `baton claude` / `claude_danis` için `claude` ikilisi yolu |
 | `AJAN_YAPILANDIRMA` (`AJAN_CONFIG`) | otomatik | `.baton.json` proje ayar dosyası yolu (`0` otomatik aramayı kapatır) |
-| `AJAN_TAKILMA_SURESI` | `180` | `durum` / `izle --tumu` içinde `TAKILI?` uyarısı için hareketsizlik eşiği (saniye) |
+| `AJAN_TAKILMA_SURESI` | effort-duyarlı (`180`–`420`) | `durum` / `izle --tumu` içinde `TAKILI?` uyarısı için hareketsizlik eşiği geçersiz kılma (varsayılan effort'a göre ölçeklenir: `low` 180s, `medium` 240s, `high` 300s, `xhigh`/`max`/`orkestra` 420s) |
+| `AJAN_503_DENEME` | otomatik | Geçici HTTP 503 / `UNAVAILABLE` hatalarında beklemeli otomatik yeniden deneme üst sınırı (`--yeniden-dene` ile geçersiz kılınır; 429 kota/kredi tükenmesinde asla yeniden denemez) |
 | `AJAN_KOTA_UYARI` / `AJAN_KOTA_KONTROL` / `AJAN_KOTA_KAPALI` | `0.10` / kapalı / kapalı | Gemini 5s düşük kota eşiği, `baslat` canlı kota sorgusu veya kota denetimini kapatma (`1`) |
 | `AJAN_GEMINI_HOOKS` | `1` | Görev-kapsamlı `.agents/plugins/baton/hooks.json` (`PreToolUse`/`Stop`) üretimi (`0` kapatır) |
 | `AJAN_SUNUCU` / `AJAN_CANLI_GIRDI` | kapalı | `baslat` için varsayılan `--sunucu` (paylaşımlı `agy server`) / `--canli-girdi` (NDJSON yönlendirme) |

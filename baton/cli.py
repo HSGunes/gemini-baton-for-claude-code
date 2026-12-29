@@ -219,6 +219,13 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     else:
         cfg_mt = cfg.get("maks_token")
         maks_token = int(cfg_mt) if isinstance(cfg_mt, int) and cfg_mt > 0 else None
+    raw_yeniden_dene = getattr(args, "yeniden_dene", None)
+    yeniden_dene: int | None = None
+    if raw_yeniden_dene is not None:
+        if isinstance(raw_yeniden_dene, bool) or not (0 <= int(raw_yeniden_dene) <= 5):
+            print(mesajlar.tr("err_invalid_retries"), file=sys.stderr)
+            sys.exit(1)
+        yeniden_dene = int(raw_yeniden_dene)
     cfg_extra_rules = cfg.get("ek_kural")
     cfg_verify_cmd = cfg.get("dogrulama_komutu")
 
@@ -654,6 +661,7 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     initial_meta: dict[str, Any] = {
         "etiket": etiket,
         "model": args.model,
+        "cozulmus_model": resolved_model_preview,
         "effort": args.effort,
         "yaz": effective_yaz_list,
         "oku": effective_oku_list,
@@ -707,6 +715,8 @@ def cmd_baslat(args: argparse.Namespace) -> None:
     devir_kaynak = getattr(args, "_devir_kaynak", None)
     if devir_kaynak:
         initial_meta["devir_kaynak"] = str(devir_kaynak)
+    if yeniden_dene is not None:
+        initial_meta["yeniden_dene"] = yeniden_dene
     meta_extra = getattr(args, "_meta_extra", None)
     if isinstance(meta_extra, dict):
         for k_ex, v_ex in meta_extra.items():
@@ -764,10 +774,20 @@ def cmd_baslat(args: argparse.Namespace) -> None:
             return code
         sys.exit(code)
     else:
-        print(mesajlar.tr("task_started_bg", etiket=etiket))
+        if not getattr(args, "_sessiz_baslangic", False):
+            print(mesajlar.tr("task_started_bg", etiket=etiket))
         if getattr(args, "_bekle_return", False):
             return 0
         sys.exit(0)
+
+
+def _expand_user_path(raw: str) -> str:
+    s = raw.strip()
+    if s == "~":
+        return _platform.get_home_dir()
+    if s.startswith(("~/", "~\\")):
+        return os.path.join(_platform.get_home_dir(), s[2:])
+    return os.path.expanduser(s)
 
 
 def calistir_devam(
@@ -775,6 +795,10 @@ def calistir_devam(
     mesaj: str,
     bekle: bool = False,
     zaman_asimi: float | None = None,
+    *,
+    cikti: str | None = None,
+    referanslar: list[str] | None = None,
+    uzerine_yaz: bool = False,
 ) -> int:
     state_root = ortam.get_state_root()
     depth = baton_kopru.get_depth()
@@ -826,6 +850,108 @@ def calistir_devam(
         print(mesajlar.tr("err_no_conv_id", etiket=etiket), file=sys.stderr)
         return 1
 
+    resolved_refs: list[str] = []
+    if referanslar:
+        seen_ref_keys: set[str] = set()
+        for raw_ref in referanslar:
+            r_str = str(raw_ref or "").strip()
+            if not r_str:
+                continue
+            abs_ref = os.path.abspath(_expand_user_path(r_str))
+            if not os.path.isfile(abs_ref):
+                print(
+                    mesajlar.tr("err_devam_ref_not_found", path=raw_ref),
+                    file=sys.stderr,
+                )
+                return 1
+            r_key = os.path.normcase(abs_ref)
+            if r_key not in seen_ref_keys:
+                seen_ref_keys.add(r_key)
+                resolved_refs.append(abs_ref)
+
+    resolved_tur_cikti: str | None = None
+    if cikti is not None and str(cikti).strip():
+        raw_c = str(cikti).strip()
+        if "\x00" in raw_c:
+            err_msg = (
+                f"Error: Invalid output path: {cikti!r}"
+                if mesajlar.get_lang() == "en"
+                else f"Hata: Geçersiz çıktı yolu: {cikti!r}"
+            )
+            print(err_msg, file=sys.stderr)
+            return 1
+        has_trailing = raw_c.endswith("/") or raw_c.endswith(os.sep)
+        abs_c = os.path.abspath(_expand_user_path(raw_c))
+        if has_trailing and not abs_c.endswith(os.sep):
+            abs_c = abs_c + os.sep
+        resolved_tur_cikti = abs_c
+
+    if resolved_refs:
+        oku_list = [str(p) for p in (meta.get("oku") or []) if str(p).strip()]
+        seen_oku = {os.path.normcase(os.path.abspath(p)) for p in oku_list}
+        for ref_path in resolved_refs:
+            ref_dir = os.path.dirname(ref_path)
+            if ref_dir:
+                ref_dir_key = os.path.normcase(os.path.abspath(ref_dir))
+                if ref_dir_key not in seen_oku:
+                    seen_oku.add(ref_dir_key)
+                    oku_list.append(ref_dir)
+        meta["oku"] = oku_list
+
+    effective_mesaj = mesaj
+    if resolved_refs:
+        ref_bullets = "\n".join(f"- {p}" for p in resolved_refs)
+        if meta.get("gorev_tipi") == "gorsel":
+            if mesajlar.get_lang() == "en":
+                ref_note = (
+                    "Additional reference image(s) for this revision "
+                    "(inspect with `read_file` and pass to `image-generator`):\n"
+                    f"{ref_bullets}\n\n"
+                )
+            else:
+                ref_note = (
+                    "Bu revizyon için ek referans görsel(ler) "
+                    "(`read_file` ile incele ve `image-generator` aracına aktar):\n"
+                    f"{ref_bullets}\n\n"
+                )
+        else:
+            if mesajlar.get_lang() == "en":
+                ref_note = (
+                    "Additional reference file(s) mounted read-only for this round "
+                    "(inspect with `read_file`):\n"
+                    f"{ref_bullets}\n\n"
+                )
+            else:
+                ref_note = (
+                    "Bu tur için salt-okunur eklenen ek referans dosya(lar) "
+                    "(`read_file` ile incele):\n"
+                    f"{ref_bullets}\n\n"
+                )
+        effective_mesaj = ref_note + mesaj
+
+    g_cfg = meta.get("gorsel_ayarlar")
+    if not isinstance(g_cfg, dict) and meta.get("gorev_tipi") == "gorsel":
+        g_cfg = {}
+        meta["gorsel_ayarlar"] = g_cfg
+    if isinstance(g_cfg, dict):
+        if not g_cfg.get("orijinal_cikti") and g_cfg.get("cikti"):
+            g_cfg["orijinal_cikti"] = g_cfg["cikti"]
+        g_cfg["tur_cikti"] = resolved_tur_cikti
+        g_cfg["uzerine_yaz"] = bool(uzerine_yaz)
+        if resolved_refs:
+            existing_refs = [
+                str(r) for r in (g_cfg.get("referanslar") or []) if str(r).strip()
+            ]
+            seen_g_refs = {
+                os.path.normcase(os.path.abspath(r)) for r in existing_refs
+            }
+            for ref_path in resolved_refs:
+                rk = os.path.normcase(ref_path)
+                if rk not in seen_g_refs:
+                    seen_g_refs.add(rk)
+                    existing_refs.append(ref_path)
+            g_cfg["referanslar"] = existing_refs
+
     current_tur = meta.get("tur", 1)
     turler = meta.get("turler", [])
     tur_entry: dict[str, Any] = {
@@ -849,7 +975,7 @@ def calistir_devam(
     meta["durum"] = "calisiyor"
     meta["baslangic_zamani"] = datetime.now().isoformat()
     meta["sure_s"] = 0.0
-    meta["takip_mesaji"] = mesaj
+    meta["takip_mesaji"] = effective_mesaj
     meta["hata"] = None
     meta["pid"] = None  # önceki turun agy pid'i ölü; yenisini bekçi yazar
     meta["bekci_pid"] = None
@@ -858,7 +984,7 @@ def calistir_devam(
     # Takip mesajı yalnız -p ile gönderilir (GEMINI.md şişirilmez); kayıt ayrı dosyada tutulur.
     takip_log_path = os.path.join(task_dir, "takip_gecmisi.md")
     with open(takip_log_path, "a", encoding="utf-8") as f:
-        f.write(f"## Round {meta['tur']}\n{mesaj}\n\n")
+        f.write(f"## Round {meta['tur']}\n{effective_mesaj}\n\n")
 
     script_path = ortam.get_cli_entrypoint()
     bekci_proc = subprocess.Popen(
@@ -872,7 +998,17 @@ def calistir_devam(
     ortam._record_bekci_pid(task_dir, meta, bekci_proc.pid)
 
     if bekle:
-        return wait_for_tasks([etiket], zaman_asimi=zaman_asimi)
+        code = wait_for_tasks([etiket], zaman_asimi=zaman_asimi)
+        if code == 0:
+            done_meta = ortam.load_meta(task_dir) or {}
+            if done_meta.get("gorev_tipi") == "gorsel" and isinstance(
+                done_meta.get("gorsel_sonuc"), dict
+            ):
+                for line in gorsel.format_gorsel_summary(
+                    done_meta["gorsel_sonuc"]
+                ):
+                    print(line)
+        return code
     else:
         print(
             mesajlar.tr(
@@ -883,7 +1019,14 @@ def calistir_devam(
 
 
 def cmd_devam(args: argparse.Namespace) -> None:
-    code = calistir_devam(args.etiket, args.mesaj, bekle=args.bekle)
+    code = calistir_devam(
+        args.etiket,
+        args.mesaj,
+        bekle=args.bekle,
+        cikti=getattr(args, "cikti", None),
+        referanslar=list(getattr(args, "referans", None) or []),
+        uzerine_yaz=bool(getattr(args, "uzerine_yaz", False)),
+    )
     sys.exit(code)
 
 
@@ -1056,7 +1199,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
         except OSError:
             mtimes[etiket] = 0.0
 
-        sure = meta.get("sure_s", 0)
+        sure, toplam_sure = ortam.get_live_duration_seconds(meta)
         tok_dict = meta.get("token_toplami")
         tokens = (
             int(tok_dict.get("total_tokens") or 0)
@@ -1091,7 +1234,19 @@ def cmd_durum(args: argparse.Namespace) -> None:
             stalled, idle_s = ortam.is_task_stalled(task_dir, meta)
             if stalled:
                 son_adim = mesajlar.tr("step_stalled", sn=int(idle_s))
-        model = meta.get("model") or "-"
+        raw_model = str(meta.get("model") or "").strip()
+        resolved_model = str(meta.get("cozulmus_model") or "").strip()
+        gorev_tipi = str(meta.get("gorev_tipi") or "").strip()
+        base_model = raw_model or resolved_model or "-"
+        if gorev_tipi == "gorsel":
+            if base_model == "-":
+                model = "nano-banana [gorsel]"
+            elif "[gorsel]" not in base_model:
+                model = f"{base_model} [gorsel]"
+            else:
+                model = base_model
+        else:
+            model = base_model
         tur = meta.get("tur", 1)
 
         dogrulama_sonucu = "-"
@@ -1109,7 +1264,7 @@ def cmd_durum(args: argparse.Namespace) -> None:
             "dogrulama": dogrulama_sonucu,
             "tur": tur,
             "sure": sure,
-            "toplam_sure": meta.get("toplam_sure_s", sure),
+            "toplam_sure": toplam_sure,
             "son_adim": son_adim,
             "yazilan_dosya_sayisi": yazilan_sayisi,
             "token": tokens,
@@ -1117,6 +1272,10 @@ def cmd_durum(args: argparse.Namespace) -> None:
             "thinking_token": thinking_tokens,
             "brut_token": brut_tokens,
         }
+        if resolved_model:
+            item_entry["cozulmus_model"] = resolved_model
+        if gorev_tipi:
+            item_entry["gorev_tipi"] = gorev_tipi
         if meta.get("worktree_path"):
             item_entry["worktree_path"] = meta.get("worktree_path")
             item_entry["worktree_branch"] = meta.get("worktree_branch")
@@ -1519,6 +1678,32 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             print(mesajlar.tr("err_report_read", err=e), file=sys.stderr)
             sys.exit(1)
 
+    retry_info = (
+        (rapor_data or {}).get("yeniden_deneme")
+        or (meta.get("yeniden_deneme") if isinstance(meta, dict) else None)
+    )
+
+    def _print_retry_section(info: Any) -> None:
+        if not isinstance(info, dict):
+            return
+        toplam = int(info.get("toplam") or 0)
+        if toplam <= 0:
+            return
+        baton_n = int(info.get("baton_deneme") or 0)
+        ic_n = int(info.get("ic_503_sayisi") or 0)
+        print(mesajlar.tr("report_retries"))
+        if mesajlar.get_lang() == "en":
+            print(
+                f"  - Baton auto-retries: {baton_n} | In-task/subagent 503 recoveries: {ic_n} (total: {toplam})"
+            )
+        else:
+            print(
+                f"  - Baton otomatik deneme: {baton_n} | Görev içi/alt-ajan 503: {ic_n} (toplam: {toplam})"
+            )
+        for neden in info.get("nedenler") or []:
+            if str(neden or "").strip():
+                print(f"  - {neden}")
+
     if getattr(args, "json", False):
         payload: dict[str, Any] = {
             "etiket": etiket,
@@ -1537,10 +1722,14 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             "kopru_sorulari": kopru_sorulari,
             "kopru_mesajlari": kopru_mesajlari,
         }
+        if meta and meta.get("cozulmus_model"):
+            payload["cozulmus_model"] = meta.get("cozulmus_model")
         if meta and meta.get("gorev_tipi"):
             payload["gorev_tipi"] = meta.get("gorev_tipi")
         if meta and meta.get("gorsel_sonuc") is not None:
             payload["gorsel_sonuc"] = meta.get("gorsel_sonuc")
+        if isinstance(retry_info, dict):
+            payload["yeniden_deneme"] = retry_info
         print(json.dumps(payload, indent=2, ensure_ascii=False))
         return
 
@@ -1592,6 +1781,7 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             for m in kopru_mesajlari:
                 konu_ek = f" [{m['konu']}]" if m.get("konu") else ""
                 print(f"  - {m['gonderen']} -> {m['alici']}{konu_ek}: {m['icerik']}")
+        _print_retry_section(retry_info)
         _print_report_error_details(task_dir, meta)
         return
 
@@ -1671,6 +1861,7 @@ def cmd_rapor(args: argparse.Namespace) -> None:
             konu_ek = f" [{m['konu']}]" if m.get("konu") else ""
             print(f"  - {m['gonderen']} -> {m['alici']}{konu_ek}: {m['icerik']}")
 
+    _print_retry_section(retry_info)
     _print_report_error_details(task_dir, meta)
 
 
@@ -3434,8 +3625,198 @@ def cmd_aktar(args: argparse.Namespace) -> None:
     cmd_baslat(ns)
 
 
+def _run_gorsel_compare(args: argparse.Namespace) -> None:
+    """Birden çok görsel istemini paralel yarıştırır ve yan yana karşılaştırma görseli üretir."""
+    etiket = args.etiket
+    state_root = ortam.get_state_root()
+    try:
+        ortam.validate_etiket(etiket, state_root)
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    secenekler = list(getattr(args, "secenek", None) or [])
+    try:
+        cfg = gorsel.prepare_kiyasla_configs(
+            etiket,
+            secenekler=secenekler,
+            cikti=getattr(args, "cikti", None),
+            karsilastirma=getattr(args, "karsilastirma", None),
+            referanslar=list(getattr(args, "referans", None) or []),
+            oran=getattr(args, "oran", None),
+            seffaf=bool(getattr(args, "seffaf", False)),
+            stil=getattr(args, "stil", None),
+            hedef_format=str(getattr(args, "format", "otomatik") or "otomatik"),
+        )
+    except ValueError as e:
+        print(str(e), file=sys.stderr)
+        sys.exit(1)
+
+    for variant in cfg["varyantlar"]:
+        try:
+            ortam.validate_etiket(variant["etiket"], state_root)
+        except ValueError as e:
+            print(str(e), file=sys.stderr)
+            sys.exit(1)
+
+    as_json = bool(getattr(args, "json", False))
+    sub_tags: list[str] = []
+    for variant in cfg["varyantlar"]:
+        sub_tag = variant["etiket"]
+        prepared = variant["prepared"]
+        ns = argparse.Namespace(
+            etiket=sub_tag,
+            gorev_dosyalari=None,
+            mesaj=prepared["brief"],
+            sablon=None,
+            model=getattr(args, "model", None),
+            orkestra=False,
+            effort=getattr(args, "effort", None),
+            yaz=[],
+            oku=list(prepared["oku_dirs"]),
+            komut=[],
+            sure=getattr(args, "sure", None),
+            sandbox=True,
+            izin_ekle=False,
+            gecici_izin=False,
+            serbest_cikti=False,
+            kopru=False,
+            kopru_yok=bool(getattr(args, "kopru_yok", False)),
+            worktree=None,
+            worktree_yok=True,
+            sonra=[],
+            hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
+            maks_token=getattr(args, "maks_token", None),
+            yeniden_dene=getattr(args, "yeniden_dene", None),
+            sunucu=bool(getattr(args, "sunucu", False)),
+            canli_girdi=False,
+            bekle=False,
+            _force_readonly=True,
+            _sessiz_baslangic=as_json,
+            _bekle_return=True,
+            _meta_extra={
+                "gorev_tipi": "gorsel",
+                "gorsel_ayarlar": prepared["gorsel_ayarlar"],
+                "kiyas_grubu": etiket,
+                "kiyas_harf": variant["harf"],
+            },
+        )
+        cmd_baslat(ns)
+        sub_tags.append(sub_tag)
+
+    wait_code = wait_for_tasks(
+        sub_tags,
+        zaman_asimi=getattr(args, "zaman_asimi", None),
+        sessiz=as_json,
+    )
+
+    entries: list[dict[str, Any]] = []
+    varyant_ozet: list[dict[str, Any]] = []
+    all_delivered = True
+    for variant in cfg["varyantlar"]:
+        sub_tag = variant["etiket"]
+        sub_meta = ortam.load_meta(os.path.join(state_root, sub_tag)) or {}
+        durum = ortam.effective_task_status(sub_meta) if sub_meta else "kayip"
+        gs = (
+            sub_meta.get("gorsel_sonuc")
+            if isinstance(sub_meta.get("gorsel_sonuc"), dict)
+            else {}
+        )
+        delivered = (
+            gs.get("teslim_edilen")
+            if isinstance(gs.get("teslim_edilen"), list)
+            else []
+        )
+        first = delivered[0] if delivered and isinstance(delivered[0], dict) else None
+        if durum == "bitti" and first and first.get("yol"):
+            entry = {
+                "etiket": variant["harf"],
+                "baslik": variant["prompt"],
+                "prompt": variant["prompt"],
+                "yol": first["yol"],
+                "format": first.get("format"),
+                "genislik": first.get("genislik"),
+                "yukseklik": first.get("yukseklik"),
+                "hata": None,
+            }
+        else:
+            all_delivered = False
+            err_txt = (
+                gs.get("hata")
+                or sub_meta.get("hata")
+                or (
+                    "Image not generated"
+                    if mesajlar.get_lang() == "en"
+                    else "Görsel üretilemedi"
+                )
+            )
+            entry = {
+                "etiket": variant["harf"],
+                "baslik": variant["prompt"],
+                "prompt": variant["prompt"],
+                "yol": None,
+                "format": None,
+                "genislik": None,
+                "yukseklik": None,
+                "hata": str(err_txt),
+            }
+        entries.append(entry)
+        varyant_ozet.append(
+            {
+                "harf": variant["harf"],
+                "etiket": sub_tag,
+                "prompt": variant["prompt"],
+                "durum": durum,
+                "yol": entry["yol"],
+                "hata": entry["hata"],
+                "model": sub_meta.get("cozulmus_model") or sub_meta.get("model"),
+                "yeniden_deneme": sub_meta.get("yeniden_deneme"),
+            }
+        )
+
+    sheet = gorsel.build_comparison_sheet(
+        entries,
+        cfg["karsilastirma_yol"],
+        title=etiket,
+    )
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "etiket": etiket,
+                    "karsilastirma": sheet,
+                    "varyantlar": varyant_ozet,
+                },
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    else:
+        for line in gorsel.format_compare_summary(sheet):
+            print(line)
+
+    sys.exit(0 if (wait_code == 0 and all_delivered) else 1)
+
+
+def cmd_kiyasla(args: argparse.Namespace) -> None:
+    """Birden çok görsel istemini paralel yarıştırır ve yan yana karşılaştırma görseli üretir."""
+    _run_gorsel_compare(args)
+
+
 def cmd_gorsel(args: argparse.Namespace) -> None:
     """Nano Banana (image-generator) ile salt-okunur sandbox içinde görsel üretir veya düzenler."""
+    secenekler = list(getattr(args, "secenek", None) or [])
+    mesaj = getattr(args, "mesaj", None)
+    if secenekler and mesaj:
+        print(mesajlar.tr("err_gorsel_prompt_or_secenek"), file=sys.stderr)
+        sys.exit(1)
+    if secenekler:
+        _run_gorsel_compare(args)
+        return
+    if not mesaj or not str(mesaj).strip():
+        print(mesajlar.tr("err_gorsel_prompt_or_secenek"), file=sys.stderr)
+        sys.exit(1)
+
     etiket = args.etiket
     state_root = ortam.get_state_root()
     try:
@@ -3447,7 +3828,7 @@ def cmd_gorsel(args: argparse.Namespace) -> None:
     try:
         prepared = gorsel.prepare_gorsel_config(
             etiket,
-            prompt=str(getattr(args, "mesaj", "") or ""),
+            prompt=str(mesaj),
             cikti=getattr(args, "cikti", None),
             referanslar=list(getattr(args, "referans", None) or []),
             oran=getattr(args, "oran", None),
@@ -3486,6 +3867,7 @@ def cmd_gorsel(args: argparse.Namespace) -> None:
         sonra=[],
         hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
         maks_token=getattr(args, "maks_token", None),
+        yeniden_dene=getattr(args, "yeniden_dene", None),
         sunucu=bool(getattr(args, "sunucu", False)),
         canli_girdi=False,
         bekle=want_wait,
@@ -3572,6 +3954,7 @@ def cmd_medya(args: argparse.Namespace) -> None:
         sonra=[],
         hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
         maks_token=getattr(args, "maks_token", None),
+        yeniden_dene=getattr(args, "yeniden_dene", None),
         sunucu=bool(getattr(args, "sunucu", False)),
         canli_girdi=False,
         bekle=want_wait,
@@ -3653,6 +4036,7 @@ def cmd_ses(args: argparse.Namespace) -> None:
         sonra=[],
         hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
         maks_token=getattr(args, "maks_token", None),
+        yeniden_dene=getattr(args, "yeniden_dene", None),
         sunucu=bool(getattr(args, "sunucu", False)),
         canli_girdi=False,
         bekle=want_wait,
@@ -3723,6 +4107,7 @@ def cmd_arastir(args: argparse.Namespace) -> None:
         sonra=[],
         hareketsiz_sure=getattr(args, "hareketsiz_sure", None),
         maks_token=getattr(args, "maks_token", None),
+        yeniden_dene=getattr(args, "yeniden_dene", None),
         sunucu=bool(getattr(args, "sunucu", False)),
         canli_girdi=False,
         bekle=want_wait,
@@ -3945,6 +4330,14 @@ def main() -> None:
         help=mesajlar.tr("help_arg_maks_token"),
     )
     p_baslat.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
+    )
+    p_baslat.add_argument(
         "--sunucu",
         "--server",
         dest="sunucu",
@@ -3976,6 +4369,30 @@ def main() -> None:
         "--message",
         required=True,
         help=mesajlar.tr("help_arg_takip_mesaj"),
+    )
+    p_devam.add_argument(
+        "-o",
+        "--cikti",
+        "--output",
+        dest="cikti",
+        default=None,
+        help=mesajlar.tr("help_arg_devam_cikti"),
+    )
+    p_devam.add_argument(
+        "--referans",
+        "--ref",
+        "--reference",
+        dest="referans",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_devam_referans"),
+    )
+    p_devam.add_argument(
+        "--uzerine-yaz",
+        "--overwrite",
+        dest="uzerine_yaz",
+        action="store_true",
+        help=mesajlar.tr("help_arg_devam_uzerine_yaz"),
     )
     p_devam.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
@@ -4971,8 +5388,24 @@ def main() -> None:
         "--mesaj",
         "--message",
         dest="mesaj",
-        required=True,
+        default=None,
         help=mesajlar.tr("help_arg_mesaj"),
+    )
+    p_gorsel.add_argument(
+        "--secenek",
+        "--variant",
+        "--option",
+        dest="secenek",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_gorsel_secenek"),
+    )
+    p_gorsel.add_argument(
+        "--karsilastirma",
+        "--compare-out",
+        dest="karsilastirma",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_karsilastirma"),
     )
     p_gorsel.add_argument(
         "-o",
@@ -5057,6 +5490,14 @@ def main() -> None:
         help=mesajlar.tr("help_arg_maks_token"),
     )
     p_gorsel.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
+    )
+    p_gorsel.add_argument(
         "--sunucu",
         "--server",
         dest="sunucu",
@@ -5089,6 +5530,142 @@ def main() -> None:
         "--json", action="store_true", help=mesajlar.tr("help_arg_json")
     )
     p_gorsel.add_argument(
+        "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
+    )
+
+    # 26b. kiyasla / compare (side-by-side image A/B comparison)
+    p_kiyasla = subparsers.add_parser(
+        "kiyasla",
+        aliases=["compare"],
+        help=mesajlar.tr("help_cmd_kiyasla"),
+        description=mesajlar.tr("help_cmd_kiyasla"),
+    )
+    p_kiyasla.add_argument("etiket", help=mesajlar.tr("help_arg_etiket"))
+    p_kiyasla.add_argument(
+        "-s",
+        "--secenek",
+        "--variant",
+        "--option",
+        dest="secenek",
+        action="append",
+        required=True,
+        help=mesajlar.tr("help_arg_gorsel_secenek"),
+    )
+    p_kiyasla.add_argument(
+        "-o",
+        "--cikti",
+        "--output",
+        dest="cikti",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_cikti"),
+    )
+    p_kiyasla.add_argument(
+        "--karsilastirma",
+        "--compare-out",
+        dest="karsilastirma",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_karsilastirma"),
+    )
+    p_kiyasla.add_argument(
+        "--referans",
+        "--ref",
+        "--reference",
+        dest="referans",
+        action="append",
+        default=[],
+        help=mesajlar.tr("help_arg_gorsel_referans"),
+    )
+    p_kiyasla.add_argument(
+        "--oran",
+        "--ratio",
+        "--aspect-ratio",
+        dest="oran",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_oran"),
+    )
+    p_kiyasla.add_argument(
+        "--seffaf",
+        "--transparent",
+        dest="seffaf",
+        action="store_true",
+        help=mesajlar.tr("help_arg_gorsel_seffaf"),
+    )
+    p_kiyasla.add_argument(
+        "--stil",
+        "--style",
+        dest="stil",
+        default=None,
+        help=mesajlar.tr("help_arg_gorsel_stil"),
+    )
+    p_kiyasla.add_argument(
+        "--format",
+        dest="format",
+        choices=["otomatik", "auto", "png", "jpeg", "jpg", "webp"],
+        default="otomatik",
+        help=mesajlar.tr("help_arg_gorsel_format"),
+    )
+    p_kiyasla.add_argument(
+        "--model", default=None, help=mesajlar.tr("help_arg_model")
+    )
+    p_kiyasla.add_argument(
+        "--effort",
+        choices=["none", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help=mesajlar.tr("help_arg_effort"),
+    )
+    p_kiyasla.add_argument(
+        "--sure", "--max-time", dest="sure", help=mesajlar.tr("help_arg_sure")
+    )
+    p_kiyasla.add_argument(
+        "--hareketsiz-sure",
+        "--idle-timeout",
+        dest="hareketsiz_sure",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_hareketsiz_sure"),
+    )
+    p_kiyasla.add_argument(
+        "--maks-token",
+        "--max-tokens",
+        dest="maks_token",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_kiyasla.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
+    )
+    p_kiyasla.add_argument(
+        "--sunucu",
+        "--server",
+        dest="sunucu",
+        action="store_true",
+        help=mesajlar.tr("help_arg_sunucu"),
+    )
+    p_kiyasla.add_argument(
+        "--kopru-yok",
+        "--no-bridge",
+        dest="kopru_yok",
+        action="store_true",
+        help=mesajlar.tr("help_arg_kopru_yok"),
+    )
+    p_kiyasla.add_argument(
+        "--zaman-asimi",
+        "--timeout",
+        dest="zaman_asimi",
+        type=float,
+        default=None,
+        help=mesajlar.tr("help_arg_zaman_asimi"),
+    )
+    p_kiyasla.add_argument(
+        "--json", action="store_true", help=mesajlar.tr("help_arg_json")
+    )
+    p_kiyasla.add_argument(
         "--bekle", "--wait", action="store_true", help=mesajlar.tr("help_arg_bekle")
     )
 
@@ -5200,6 +5777,14 @@ def main() -> None:
         type=int,
         default=None,
         help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_medya.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
     )
     p_medya.add_argument(
         "--sunucu",
@@ -5319,6 +5904,14 @@ def main() -> None:
         help=mesajlar.tr("help_arg_maks_token"),
     )
     p_ses.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
+    )
+    p_ses.add_argument(
         "--sunucu",
         "--server",
         dest="sunucu",
@@ -5434,6 +6027,14 @@ def main() -> None:
         type=int,
         default=None,
         help=mesajlar.tr("help_arg_maks_token"),
+    )
+    p_arastir.add_argument(
+        "--yeniden-dene",
+        "--retries",
+        dest="yeniden_dene",
+        type=int,
+        default=None,
+        help=mesajlar.tr("help_arg_yeniden_dene"),
     )
     p_arastir.add_argument(
         "--sunucu",
@@ -5578,6 +6179,8 @@ def main() -> None:
         "gorsel": cmd_gorsel,
         "image": cmd_gorsel,
         "img": cmd_gorsel,
+        "kiyasla": cmd_kiyasla,
+        "compare": cmd_kiyasla,
         "medya": cmd_medya,
         "media": cmd_medya,
         "ses": cmd_ses,

@@ -2856,10 +2856,12 @@ def test_ajan_model_onceligi_ve_cli_model_ezer(
     argv2 = calls[1]["argv"]
     assert argv2[argv2.index("--model") + 1] == "gemini-3.8-flash-medium"
 
-    # meta.model verilmediğinde durum '-' göstermeli
+    # v0.14.0: meta.model verilmediğinde durum çözülmüş modeli (init.model / cozulmus_model) göstermeli
     res_durum = run_ajan(["durum", "env_model_g", "--json"], env=env)
     assert res_durum.returncode == 0
-    assert json.loads(res_durum.stdout)["model"] == "-"
+    durum_data = json.loads(res_durum.stdout)
+    assert durum_data["model"] == "test-model"
+    assert durum_data["cozulmus_model"] == "test-model"
 
 
 def test_katalog_onbellek_ttl_ve_cagri_sayisi(test_env: dict[str, Any]) -> None:

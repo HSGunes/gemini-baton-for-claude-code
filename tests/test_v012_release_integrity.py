@@ -1,4 +1,4 @@
-"""Release integrity tests for Baton Relay v0.13.1 metadata, workflows, and docs."""
+"""Release integrity tests for Baton Relay v0.14.0 metadata, workflows, and docs."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ import ajan
 import baton
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_VERSION = "0.13.1"
+EXPECTED_VERSION = "0.14.0"
 
 EXPECTED_WHEEL_MODULES = [
     "ajan",
@@ -105,20 +105,23 @@ def test_v012_version_consistency_and_changelog() -> None:
         changelog,
         re.MULTILINE,
     )
+    v0131_match = re.search(r"^##\s+0\.13\.1\b.*$", changelog, re.MULTILINE)
     v0130_match = re.search(r"^##\s+0\.13\.0\b.*$", changelog, re.MULTILINE)
     prev_release_match = re.search(r"^##\s+0\.12\.0\b.*$", changelog, re.MULTILINE)
     assert unreleased_match, "CHANGELOG.md must keep an `## Unreleased` header"
     assert release_match, f"CHANGELOG.md must contain `## {EXPECTED_VERSION}`"
+    assert v0131_match, "CHANGELOG.md must preserve `## 0.13.1`"
     assert v0130_match, "CHANGELOG.md must preserve `## 0.13.0`"
     assert prev_release_match, "CHANGELOG.md must preserve `## 0.12.0`"
     assert (
         unreleased_match.start()
         < release_match.start()
+        < v0131_match.start()
         < v0130_match.start()
         < prev_release_match.start()
     ), (
         f"`## Unreleased` must appear above `## {EXPECTED_VERSION}`, "
-        "which must appear above `## 0.13.0` and `## 0.12.0`"
+        "which must appear above `## 0.13.1`, `## 0.13.0`, and `## 0.12.0`"
     )
 
     def _section_body(match: re.Match[str]) -> str:
@@ -135,6 +138,33 @@ def test_v012_version_consistency_and_changelog() -> None:
         "### Added",
         "### Changed",
         "### Fixed",
+        "baton devam",
+        "--cikti",
+        "--referans",
+        "--uzerine-yaz",
+        "baton kiyasla",
+        "baton compare",
+        "--secenek",
+        "get_stall_threshold",
+        "TAKILI?",
+        "SÜRE",
+        "[gorsel]",
+        "UNAVAILABLE",
+        "AJAN_503_DENEME",
+        "--yeniden-dene",
+        "globalPermissionGrants",
+        "config.json",
+    ):
+        assert expected in section_body, (
+            f"Missing {expected!r} in {EXPECTED_VERSION} CHANGELOG"
+        )
+
+    v0131_body = _section_body(v0131_match)
+    assert v0131_body
+    for expected in (
+        "### Added",
+        "### Changed",
+        "### Fixed",
         "baton ses",
         "baton surum",
         "baton istatistik",
@@ -146,9 +176,7 @@ def test_v012_version_consistency_and_changelog() -> None:
         "ffmpeg",
         "baton.guncelleme",
     ):
-        assert expected in section_body, (
-            f"Missing {expected!r} in {EXPECTED_VERSION} CHANGELOG"
-        )
+        assert expected in v0131_body, f"Missing {expected!r} in 0.13.1 CHANGELOG"
 
     v0130_body = _section_body(v0130_match)
     assert v0130_body
@@ -288,6 +316,15 @@ def test_docs_and_plugin_mention_v012_commands() -> None:
             "BATON_NO_UPDATE_CHECK",
             "cache_read",
             "models_cache.json",
+            "kiyasla",
+            "compare",
+            "--secenek",
+            "--uzerine-yaz",
+            "--overwrite",
+            "AJAN_503_DENEME",
+            "--yeniden-dene",
+            "globalPermissionGrants",
+            "config.json",
         ):
             assert token in text, f"{name} missing {token!r}"
 

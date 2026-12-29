@@ -4,6 +4,20 @@ All notable changes to Baton Relay (`baton` / `ajan` CLI and `baton-relay` Claud
 
 ## Unreleased
 
+## 0.14.0 (2026-12-29)
+
+### Added
+- **Non-Destructive Visual Revisions (`baton devam --cikti --referans`):** `baton devam` now accepts `--cikti` (`--output`), repeatable `--referans` (`--ref`, auto-mounting read dirs), and `--uzerine-yaz` (`--overwrite`); image (`gorsel`) follow-up rounds default to versioned filenames (`a_v2.png`, `a_v3.png`, ...) so prior outputs are never overwritten accidentally.
+- **Side-by-Side Image A/B Comparison (`baton gorsel --secenek` / `baton kiyasla` / `baton compare`):** Run 2–6 competing prompts in parallel under shared references/aspect/style and automatically stitch a labeled side-by-side comparison contact sheet (`Pillow` PNG, `ffmpeg` fallback, or self-contained HTML fallback).
+- **Baton-Managed 503 / `UNAVAILABLE` Auto-Retry & Reporting:** `bekci.py` automatically retries transient HTTP 503 / `UNAVAILABLE` / capacity failures with backoff (never retrying 429 quota/credits exhaustion; configurable via `--yeniden-dene` / `AJAN_503_DENEME`) and reports both Baton retry count and internal subagent 503 count in `meta.json` and `rapor.json`.
+
+### Changed
+- **Effort-Aware Stall Thresholds (`TAKILI?`):** `ortam.get_stall_threshold` now scales automatically by task effort (`xhigh`/`max`/`orkestra`: 420s, `high`: 300s, `medium`: 240s, `low`: 180s; explicit `AJAN_TAKILMA_SURESI` still overrides) to eliminate false `TAKILI?` flags during deep thinking steps.
+- **Live Elapsed Duration & Resolved Model Display:** `baton durum` and `baton izle --tumu` now display live ticking elapsed `SÜRE` for running tasks instead of `0.0s`, and record/show the resolved model (including `init` event confirmation and Nano Banana `[gorsel]` indication) instead of `-` when `--model` is omitted.
+
+### Fixed
+- **Legacy `config.json` Cleanup (`baton doktor`):** `_find_legacy_unsandboxed_rules` and `--duzelt --eski-kurallari-temizle` now also inspect and safely strip invalid `unsandboxed(...)` rules nested under `userSettings.globalPermissionGrants` in `~/.gemini/config/config.json` (with backup, without converting them to `command(...)`).
+
 ## 0.13.1 (2026-12-28)
 
 ### Added

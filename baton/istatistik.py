@@ -679,12 +679,14 @@ def collect_dashboard_snapshot(
                 if isinstance(tok_dict, dict)
                 else 0
             )
+            cur_sure_s, toplam_sure_s = ortam.get_live_duration_seconds(meta)
             tasks.append(
                 {
                     "etiket": entry,
                     "durum": durum,
                     "tur": int(meta.get("tur") or 1),
-                    "sure_s": float(meta.get("sure_s") or 0.0),
+                    "sure_s": cur_sure_s,
+                    "toplam_sure_s": toplam_sure_s,
                     "son_adim": son_adim,
                     "token": tokens,
                     "takili": stalled,

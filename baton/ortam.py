@@ -65,7 +65,83 @@ def get_extra_rules() -> str:
     ).strip()
 
 
-def get_stall_threshold() -> float:
+EFFORT_STALL_THRESHOLDS: dict[str, float] = {
+    "xhigh": 420.0,
+    "max": 420.0,
+    "high": 300.0,
+    "medium": 240.0,
+    "orta": 240.0,
+    "low": 180.0,
+    "none": 180.0,
+}
+
+_EFFORT_SUFFIXES: tuple[tuple[str, str], ...] = (
+    ("-xhigh", "xhigh"),
+    ("-max", "max"),
+    ("-high", "high"),
+    ("-medium", "medium"),
+    ("-orta", "medium"),
+    ("-low", "low"),
+    ("-none", "none"),
+)
+
+
+def _extract_effort_from_model(model_str: str) -> str:
+    low = model_str.strip().lower()
+    if not low:
+        return ""
+    if "orchestrator" in low or "orkestra" in low:
+        return "xhigh"
+    for suffix, normalized in _EFFORT_SUFFIXES:
+        if low.endswith(suffix):
+            return normalized
+    return ""
+
+
+def resolve_task_effort(meta: dict[str, Any] | None) -> str:
+    """Görev meta bilgisinden etkin düşünme/effort seviyesini çözümler."""
+    if not isinstance(meta, dict):
+        return ""
+
+    raw_effort = meta.get("effort")
+    if isinstance(raw_effort, str):
+        eff = raw_effort.strip().lower()
+        if eff == "orta":
+            return "medium"
+        if eff in EFFORT_STALL_THRESHOLDS:
+            return eff
+
+    for key in ("cozulmus_model", "model"):
+        raw_model = meta.get(key)
+        if isinstance(raw_model, str) and raw_model.strip():
+            found = _extract_effort_from_model(raw_model)
+            if found:
+                return found
+
+    raw_cozulmus = meta.get("cozulmus_model")
+    raw_model = meta.get("model")
+    cozulmus_norm = (
+        raw_cozulmus.strip().lower() if isinstance(raw_cozulmus, str) else ""
+    )
+    model_norm = raw_model.strip().lower() if isinstance(raw_model, str) else ""
+    if cozulmus_norm in ("", "auto") and (
+        raw_model is None or model_norm in ("", "auto")
+    ):
+        try:
+            from baton import katalog
+
+            resolved = katalog.resolve_model(None)
+            if isinstance(resolved, str) and resolved.strip():
+                found = _extract_effort_from_model(resolved)
+                if found:
+                    return found
+        except Exception:
+            pass
+
+    return ""
+
+
+def get_stall_threshold(meta: dict[str, Any] | None = None) -> float:
     """Çalışan görevin 'TAKILI?' sayılacağı hareketsizlik eşiğini (saniye) döner."""
     raw = os.environ.get("AJAN_TAKILMA_SURESI", "").strip()
     if raw:
@@ -75,7 +151,56 @@ def get_stall_threshold() -> float:
                 return val
         except ValueError:
             pass
-    return 180.0
+    if meta is None:
+        return 180.0
+    effort = resolve_task_effort(meta)
+    return EFFORT_STALL_THRESHOLDS.get(effort, 180.0)
+
+
+def get_live_duration_seconds(meta: dict[str, Any]) -> tuple[float, float]:
+    """Görevin (mevcut_tur_sure_s, toplam_sure_s) değerlerini canlı olarak döner."""
+    if not isinstance(meta, dict):
+        return 0.0, 0.0
+
+    raw_cur = meta.get("sure_s")
+    fallback_cur = (
+        float(raw_cur)
+        if isinstance(raw_cur, (int, float)) and not isinstance(raw_cur, bool)
+        else 0.0
+    )
+
+    if effective_task_status(meta) == "calisiyor":
+        cur_s = fallback_cur
+        raw_start = meta.get("baslangic_zamani")
+        if isinstance(raw_start, str) and raw_start.strip():
+            try:
+                start_dt = datetime.fromisoformat(raw_start.strip())
+                now_dt = (
+                    datetime.now(start_dt.tzinfo)
+                    if start_dt.tzinfo is not None
+                    else datetime.now()
+                )
+                cur_s = max(0.0, round((now_dt - start_dt).total_seconds(), 1))
+            except ValueError:
+                cur_s = round(fallback_cur, 1)
+        else:
+            cur_s = round(fallback_cur, 1)
+        prev_total = sum(
+            float(t.get("sure_s", 0.0))
+            for t in (meta.get("turler") or [])
+            if isinstance(t, dict)
+            and isinstance(t.get("sure_s"), (int, float))
+            and not isinstance(t.get("sure_s"), bool)
+        )
+        return round(cur_s, 1), round(prev_total + cur_s, 1)
+
+    raw_tot = meta.get("toplam_sure_s")
+    tot_s = (
+        float(raw_tot)
+        if isinstance(raw_tot, (int, float)) and not isinstance(raw_tot, bool)
+        else fallback_cur
+    )
+    return fallback_cur, tot_s
 
 
 def get_task_idle_seconds(
@@ -135,8 +260,8 @@ def is_task_stalled(
     idle_s = get_task_idle_seconds(task_dir, meta)
     if idle_s is None:
         return False, 0.0
-    thr = threshold_s if threshold_s is not None else get_stall_threshold()
-    return (idle_s >= thr), round(idle_s, 1)
+    limit = threshold_s if threshold_s is not None else get_stall_threshold(meta)
+    return (idle_s >= limit), round(idle_s, 1)
 
 
 def get_cli_entrypoint() -> str:

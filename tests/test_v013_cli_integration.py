@@ -195,14 +195,18 @@ def test_gorsel_cli_e2e_delivery_and_devam_revision(tmp_path: Path) -> None:
     assert meta1["worktree_path"] is None
     assert (tmp_path / "state" / "logo-e2e" / "gorseller" / "tur_1.png").is_file()
 
-    # Round 2: baton devam updates logo.png in-place and archives tur_2.png
+    # Round 2: baton devam preserves logo.png (32x32), delivers logo_v2.png (64x32), and archives tur_2.png
     r2 = _run_baton(
         ["devam", "logo-e2e", "-m", "Make it wider 2:1 dark theme", "--bekle"],
         env=env,
         cwd=proj,
     )
     assert r2.returncode == 0, f"stdout={r2.stdout}\nstderr={r2.stderr}"
-    info2 = gorsel.inspect_image(str(out_png))
+    out_v2 = proj / "assets" / "logo_v2.png"
+    assert out_v2.is_file()
+    info1_after = gorsel.inspect_image(str(out_png))
+    assert (info1_after["width"], info1_after["height"]) == (32, 32)
+    info2 = gorsel.inspect_image(str(out_v2))
     assert (info2["width"], info2["height"]) == (64, 32)
     assert (tmp_path / "state" / "logo-e2e" / "gorseller" / "tur_1.png").is_file()
     assert (tmp_path / "state" / "logo-e2e" / "gorseller" / "tur_2.png").is_file()
@@ -215,6 +219,17 @@ def test_gorsel_cli_e2e_delivery_and_devam_revision(tmp_path: Path) -> None:
     rr = _run_baton(["rapor", "logo-e2e"], env=env, cwd=proj)
     assert rr.returncode == 0
     assert "64x32" in rr.stdout
+
+    # Round 3: explicit --uzerine-yaz overwrites original logo.png in-place
+    r3 = _run_baton(
+        ["devam", "logo-e2e", "-m", "Overwrite original logo", "--uzerine-yaz", "--bekle"],
+        env=env,
+        cwd=proj,
+    )
+    assert r3.returncode == 0, f"stdout={r3.stdout}\nstderr={r3.stderr}"
+    info3 = gorsel.inspect_image(str(out_png))
+    assert (info3["width"], info3["height"]) == (64, 32)
+    assert out_v2.is_file()
 
 
 def test_gorsel_cli_blocks_out_of_brain_exfiltration(tmp_path: Path) -> None:

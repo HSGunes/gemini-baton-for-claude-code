@@ -434,7 +434,7 @@ def collect_history(
         if cutoff is not None and ts < cutoff:
             continue
 
-        raw_model = meta.get("model")
+        raw_model = meta.get("model") or meta.get("cozulmus_model")
         model_val = (
             str(raw_model).strip()
             if raw_model is not None and str(raw_model).strip()
@@ -479,10 +479,13 @@ def collect_history(
             else None
         )
 
-        sure_val = _safe_nonneg_float(meta.get("toplam_sure_s"))
-        if sure_val is None:
-            sure_val = _safe_nonneg_float(meta.get("sure_s"))
-        sure_s = sure_val if sure_val is not None else 0.0
+        if durum_lower == "calisiyor":
+            _, sure_s = ortam.get_live_duration_seconds(meta)
+        else:
+            sure_val = _safe_nonneg_float(meta.get("toplam_sure_s"))
+            if sure_val is None:
+                sure_val = _safe_nonneg_float(meta.get("sure_s"))
+            sure_s = sure_val if sure_val is not None else 0.0
 
         tok_dict = meta.get("token_toplami")
         if not isinstance(tok_dict, dict):

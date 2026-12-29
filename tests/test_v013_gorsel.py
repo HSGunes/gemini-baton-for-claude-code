@@ -950,17 +950,35 @@ def test_deliver_multi_round_devam_archives_and_updates_cikti(
     assert gorsel.inspect_image(str(out_file))["width"] == 512
     assert (task_dir / "gorseller" / "tur_1.png").is_file()
 
-    # Round 2 via baton devam
+    # Round 2 via baton devam (v0.14.0 default: non-destructive mascot_v2.png)
     r2_img = brain_dir / "round2.png"
     r2_img.write_bytes(_make_png(1024, 1024, color_type=6))
     meta_r2 = dict(meta_r1, tur=2)
     res2 = gorsel.deliver_generated_images(
         str(task_dir), meta_r2, rapor={"degisen_dosyalar": [str(r2_img)]}
     )
+    out_v2 = tmp_path / "assets" / "mascot_v2.png"
     assert res2["tur"] == 2
-    assert gorsel.inspect_image(str(out_file))["width"] == 1024
+    assert gorsel.inspect_image(str(out_file))["width"] == 512
+    assert gorsel.inspect_image(str(out_v2))["width"] == 1024
     assert gorsel.inspect_image(str(task_dir / "gorseller" / "tur_1.png"))["width"] == 512
     assert gorsel.inspect_image(str(task_dir / "gorseller" / "tur_2.png"))["width"] == 1024
+
+    # Round 3 with explicit uzerine_yaz=True overwrites original mascot.png
+    r3_img = brain_dir / "round3.png"
+    r3_img.write_bytes(_make_png(768, 768, color_type=6))
+    meta_r3 = dict(
+        meta_r1,
+        tur=3,
+        gorsel={**meta_r1["gorsel"], "uzerine_yaz": True},
+    )
+    res3 = gorsel.deliver_generated_images(
+        str(task_dir), meta_r3, rapor={"degisen_dosyalar": [str(r3_img)]}
+    )
+    assert res3["tur"] == 3
+    assert gorsel.inspect_image(str(out_file))["width"] == 768
+    assert gorsel.inspect_image(str(out_v2))["width"] == 1024
+    assert gorsel.inspect_image(str(task_dir / "gorseller" / "tur_3.png"))["width"] == 768
 
 
 def test_deliver_security_boundary_rejects_outside_and_symlink(

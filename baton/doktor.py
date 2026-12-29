@@ -20,16 +20,31 @@ import baton_kopru
 _LEGACY_UNSANDBOXED_RE = re.compile(r"^\s*unsandboxed\s*\(", re.IGNORECASE)
 
 
+def _collect_permission_containers(data: dict[str, Any]) -> list[dict[str, Any]]:
+    """Collect deduplicated dict containers that may hold allow/deny/ask permission lists."""
+    containers: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add(obj: Any) -> None:
+        if isinstance(obj, dict) and id(obj) not in seen_ids:
+            seen_ids.add(id(obj))
+            containers.append(obj)
+
+    _add(data.get("permissions"))
+    _add(data.get("globalPermissionGrants"))
+    user_settings = data.get("userSettings")
+    if isinstance(user_settings, dict):
+        _add(user_settings.get("permissions"))
+        _add(user_settings.get("globalPermissionGrants"))
+    _add(data)
+    return containers
+
+
 def _find_legacy_unsandboxed_rules(data: dict[str, Any]) -> list[str]:
     """Return deduplicated legacy unsandboxed(...) permission rules found in a config object."""
     found: list[str] = []
     seen: set[str] = set()
-    containers: list[dict[str, Any]] = []
-    raw_perms = data.get("permissions")
-    if isinstance(raw_perms, dict):
-        containers.append(raw_perms)
-    containers.append(data)
-    for container in containers:
+    for container in _collect_permission_containers(data):
         for sec in ("allow", "deny", "ask"):
             rules = container.get(sec)
             if not isinstance(rules, list):
@@ -49,12 +64,7 @@ def _strip_legacy_unsandboxed_rules(data: dict[str, Any]) -> list[str]:
     """Remove only legacy unsandboxed(...) rules from allow/deny/ask lists in-place."""
     removed: list[str] = []
     seen: set[str] = set()
-    containers: list[dict[str, Any]] = []
-    raw_perms = data.get("permissions")
-    if isinstance(raw_perms, dict):
-        containers.append(raw_perms)
-    containers.append(data)
-    for container in containers:
+    for container in _collect_permission_containers(data):
         for sec in ("allow", "deny", "ask"):
             rules = container.get(sec)
             if not isinstance(rules, list):
