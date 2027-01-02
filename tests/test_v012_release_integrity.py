@@ -221,15 +221,33 @@ def test_release_workflow_triggers_build_and_publish() -> None:
             if isinstance(step, dict)
         )
         assert "python -m build" in all_runs
+        assert "twine check" in all_runs
         assert "ruff check ." in all_runs
         assert "pytest" in all_runs
         assert "CHANGELOG.md" in all_runs
         assert "gh release create" in all_runs
+
+        pypi_job = jobs.get("publish-pypi")
+        assert isinstance(pypi_job, dict), "release.yml must define a `publish-pypi` job"
+        assert pypi_job.get("needs") == "release"
+        pypi_env = pypi_job.get("environment") or {}
+        assert pypi_env.get("name") == "pypi"
+        pypi_perms = pypi_job.get("permissions") or {}
+        assert pypi_perms.get("id-token") == "write"
+        pypi_uses = [
+            str(step.get("uses", ""))
+            for step in (pypi_job.get("steps") or [])
+            if isinstance(step, dict)
+        ]
+        assert any("pypa/gh-action-pypi-publish" in u for u in pypi_uses)
     else:
         assert re.search(r"tags:\s*\n\s*-\s*['\"]?v\*['\"]?", raw)
         assert "workflow_dispatch:" in raw
         assert "contents: write" in raw
         assert "python -m build" in raw
+        assert "twine check" in raw
+        assert "pypa/gh-action-pypi-publish" in raw
+        assert "id-token: write" in raw
         assert "ruff check ." in raw
         assert "CHANGELOG.md" in raw
         assert "gh release create" in raw

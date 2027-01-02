@@ -15,11 +15,11 @@ Unlike one-shot wrappers that fire a prompt and block your terminal, Baton manag
 
 [Türkçe README](README.tr.md) · [Latest Release (`v0.14.0`)](https://github.com/HSGunes/gemini-baton-for-claude-code/releases/latest) · [Changelog](CHANGELOG.md)
 
-<p align="center"><img src="assets/demo.svg" alt="Terminal demo: live two-way MCP Q&A, worktree verification, side-by-side Nano Banana comparison, and baton durum status" width="900"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/HSGunes/gemini-baton-for-claude-code/main/assets/demo.svg" alt="Terminal demo: live two-way MCP Q&A, worktree verification, side-by-side Nano Banana comparison, and baton durum status" width="900"></p>
 
 *Animated from [`assets/demo.txt`](assets/demo.txt) (`python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg`): worktree task + live MCP `claude_sor` Q&A + `baton dogrula` + parallel `baton kiyasla` + `baton durum`.*
 
-<p align="center"><img src="assets/kiyasla-showcase.png" alt="Side-by-side Nano Banana comparison sheet generated and stitched by baton kiyasla" width="820"></p>
+<p align="center"><img src="https://raw.githubusercontent.com/HSGunes/gemini-baton-for-claude-code/main/assets/kiyasla-showcase.png" alt="Side-by-side Nano Banana comparison sheet generated and stitched by baton kiyasla" width="820"></p>
 
 *Generated and stitched by Baton Relay itself (`baton kiyasla`): competing Nano Banana prompts raced in parallel in zero-permission sandbox mode and stitched into a labeled comparison sheet.*
 
