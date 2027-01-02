@@ -1,23 +1,44 @@
-# gemini-baton-for-claude-code
+# Baton Relay (`gemini-baton-for-claude-code`)
 
 [![Tests](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml/badge.svg)](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/HSGunes/gemini-baton-for-claude-code?color=38bdf8)](https://github.com/HSGunes/gemini-baton-for-claude-code/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
+[![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-2ea44f.svg)](.github/workflows/tests.yml)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-8b5cf6.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Baton Relay (by HSGunes) is an independent Claude Code plugin that hands coding tasks to a Gemini sub-agent (through Google's `agy` / Antigravity CLI) while Claude keeps the plan and the final check.
+**Claude plans & verifies. Gemini implements, sees, listens & generates.**
 
-Claude writes the task and acceptance criteria. Gemini implements it in the background, and Claude then runs **your** tests against the result. If the tests fail, the same Gemini conversation gets the failure and fixes it. Most of the token-heavy work runs on your Gemini quota instead of your Claude usage. Unlike one-shot bridges that send a prompt and read the answer, Baton manages long-running tasks with write access: it checks permissions up front, keeps state, continues conversations and runs a test-and-fix loop.
+Baton Relay (by HSGunes) is a zero-dependency Claude Code plugin and CLI orchestrator that delegates long-running coding, multimodal analysis, and Nano Banana image tasks to Google's `agy` (Antigravity CLI) while Claude keeps the architecture, review, and final test check.
 
-[Türkçe README](README.tr.md)
+Unlike one-shot wrappers that fire a prompt and block your terminal, Baton manages **parallel background tasks**, a **live two-way MCP bridge** (Gemini asks Claude questions mid-run and resumes without losing context), **isolated git worktrees** with per-round checkpoints, **automatic HTTP 503 recovery**, and **zero-write-permission Nano Banana image generation & A/B comparison**.
 
-<p align="center"><img src="assets/demo.svg" alt="Terminal demo: baton hands a failing slugify() fix to Gemini, then pytest passes" width="900"></p>
+[Türkçe README](README.tr.md) · [Latest Release (`v0.14.0`)](https://github.com/HSGunes/gemini-baton-for-claude-code/releases/latest) · [Changelog](CHANGELOG.md)
 
-*Recorded from a real run ([`assets/demo.txt`](assets/demo.txt); path truncated), regenerated with `python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg`; Gemini fixed `src/slug.py`, 1 round, 75.2 s, 41,611 tokens (`baton durum`).*
+<p align="center"><img src="assets/demo.svg" alt="Terminal demo: live two-way MCP Q&A, worktree verification, side-by-side Nano Banana comparison, and baton durum status" width="900"></p>
+
+*Animated from [`assets/demo.txt`](assets/demo.txt) (`python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg`): worktree task + live MCP `claude_sor` Q&A + `baton dogrula` + parallel `baton kiyasla` + `baton durum`.*
+
+<p align="center"><img src="assets/kiyasla-showcase.png" alt="Side-by-side Nano Banana comparison sheet generated and stitched by baton kiyasla" width="820"></p>
+
+*Generated and stitched by Baton Relay itself (`baton kiyasla`): competing Nano Banana prompts raced in parallel in zero-permission sandbox mode and stitched into a labeled comparison sheet.*
 
 ```text
-You ─▶ Claude Code            plans, writes the task file, verifies with your tests
-         └─▶ baton-relay:ajan-yonetici   optional subagent (model: inherit) that runs the whole loop
-               └─▶ baton CLI ─▶ agy ─▶ Gemini   implements in the background
+You ─▶ Claude Code               plans, reviews diffs, runs your tests, answers live questions
+         └─▶ baton-relay:ajan-yonetici   optional subagent (model: inherit) running the loop
+               └─▶ baton CLI ⇄ MCP Bridge ⇄ agy ─▶ Gemini + Nano Banana (worktrees, audio/video, images)
 ```
+
+## Why Baton instead of raw `agy -p`?
+
+| Capability | Raw `agy -p "..."` | Baton Relay (`baton`) |
+|---|---|---|
+| **Long & parallel runs** | Blocks Claude's Bash call & hits timeouts | Detached background supervisor (`bekci`); runs 90+ min jobs & parallel DAG waves (`toplu`, `izle --tumu`) |
+| **Mid-task communication** | One-way pipe; guesses when blocked | **Two-way MCP bridge**: Gemini calls `claude_sor`, wakes `baton bekle` (`exit 4`), resumes with your answer |
+| **Safety & code isolation** | Manual perms; parallel runs overwrite each other | Fail-closed permission preflight, `--gecici-izin`, default `--sandbox`, isolated `--worktree`, `geri-al`, static `denetle` |
+| **Resilience & recovery** | Fails on 503; loses context on quota | Auto HTTP 503 retry (`--yeniden-dene`), effort-aware `STALLED?`, `--maks-token`, session handoff (`aktar`) |
+| **Images, audio & video** | Artifacts buried in `brain/<id>/`; `3gpp` `.m4a` fails | `gorsel`/`kiyasla` atomic delivery + `_v2` protection + A/B sheet; `ses` auto-converts Samsung `3gpp` `.m4a` |
+| **Telemetry** | Raw stdout only | Structured `rapor.json`, net + cache + gross token stats (`istatistik`), searchable `gecmis` |
 
 ## Features
 
@@ -28,13 +49,19 @@ You ─▶ Claude Code            plans, writes the task file, verifies with you
 - **Sandboxed by default.** With no `--komut` prefixes the terminal is disabled (`--sandbox`). Sandbox tasks automatically inject a workspace file listing for allowed `--yaz`/`--oku` directories into `GEMINI.md` and expose the scope-locked, read-only `dizin_listele` MCP tool so Gemini can discover deeper files without shell access.
 - **Context-friendly for Claude.** `rapor` prints a compact structured summary (enforced via `agy --json-schema`, disable with `--freeform`, including any `denied_actions` refused by `agy`), and the optional subagent keeps the whole loop out of your main session.
 - **Orchestrator models.** agy's orchestrator models can be selected explicitly with `--orkestra` (`--orchestrate`); they are never selected automatically as the default.
-- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), with a comprehensive test suite (180+ tests across Linux, macOS, and Windows) running against fake `agy`/`claude` binaries.
+- **Zero dependencies.** Python 3.10+ standard library only (`baton/` package + backwards-compatible `ajan.py` facade + `baton_kopru.py`), backed by **479 tests** running across Linux, macOS, and Windows (Python 3.10–3.13, 17-job CI matrix) against fake `agy`/`claude` binaries.
 - **Two-way bridge (enabled by default; `--no-bridge` to disable).** Task-scoped local MCP + SQLite (WAL): (1) live mid-task Q&A (`claude_sor` wakes `baton bekle` with exit code `4`, `baton yanitla` unblocks Gemini without closing its session), (2) shared message bus (`baton mesaj`), coordination board (`baton pano`), scoped sandbox file listing (`dizin_listele`), and read-only task visibility (`gorev_durumu`, `gorev_raporu`), (3) reverse read-only Claude advisory (`baton claude` / `claude_danis`) guarded by `BATON_DEPTH` against recursion.
 - **Multimodal & deep research workflows.** Zero-permission sandboxed Nano Banana image generation & editing (`baton gorsel` / `image` with automatic `--cikti` delivery, reference edits, pure-stdlib PNG/JPEG/WebP inspection, and `baton devam` revisions), native read-only multimodal analysis of video, audio, PDF/Office docs, spreadsheets, and images (`baton medya` / `media`), and grounded web + codebase research (`baton arastir` / `research`).
 
-## Measured cost
+## Measured production telemetry
 
-Individual measurements from development sessions on this repository:
+Real 7-day `baton istatistik --gun 7` snapshot from production ROS 2 engineering and Nano Banana image sessions (`v0.14.0`):
+
+- **23 tasks** (`87.0%` success rate, `65.2%` first-round pass, avg `1.30` rounds)
+- **Token volume:** `9.37M` uncached + `159.35M` prompt cache (**`95.5%` cache hit rate**) = **`168.72M` gross tokens** (`1.19M` thinking)
+- **Longest uninterrupted run:** `96 min` (`5762.8s`) background task with zero false `STALLED?` alerts; **22-second** live MCP Q&A turn (`claude_sor` → `baton yanitla`)
+
+Individual task measurements from earlier development sessions on this repository:
 
 | Task | Gemini (`baton durum`) | Claude side |
 |---|---|---|

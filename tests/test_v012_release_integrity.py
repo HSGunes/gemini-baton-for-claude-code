@@ -296,7 +296,7 @@ def test_docs_and_plugin_mention_v012_commands() -> None:
 
     for name, text in (("README.md", readme_en), ("README.tr.md", readme_tr)):
         for token in (
-            "180+",
+            "479",
             "--anonim",
             "setup",
             "history",

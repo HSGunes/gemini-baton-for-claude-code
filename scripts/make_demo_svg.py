@@ -242,10 +242,23 @@ def format_line_content(text: str, is_cmd: bool, is_cmd_start: bool) -> tuple[st
         base_cls = "ok" if (not has_fail and "passed" in text) else "out"
         return (base_cls, "".join(chunks))
 
-    if text == "Successful: Yes":
+    if text == "Successful: Yes" or text == "DOGRULANDI":
         return ("ok b", escape(text))
     if text == "Successful: No":
         return ("err b", escape(text))
+
+    if "QUESTION (" in text:
+        parts = re.split(r"(QUESTION \([^)]+\))", text)
+        inner = "".join(
+            f'<tspan class="warn b">{escape(part)}</tspan>'
+            if part.startswith("QUESTION (")
+            else escape(part)
+            for part in parts
+        )
+        return ("out", inner)
+
+    if "Question answered" in text or text.startswith("Comparison sheet:"):
+        return ("ok", escape(text))
 
     if re.search(r"\bcompleted\b", text):
         parts = re.split(r"(\bcompleted\b)", text)

@@ -1,23 +1,44 @@
-# gemini-baton-for-claude-code
+# Baton Relay (`gemini-baton-for-claude-code`)
 
 [![Tests](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml/badge.svg)](https://github.com/HSGunes/gemini-baton-for-claude-code/actions/workflows/tests.yml)
+[![Release](https://img.shields.io/github/v/release/HSGunes/gemini-baton-for-claude-code?color=38bdf8)](https://github.com/HSGunes/gemini-baton-for-claude-code/releases/latest)
+[![Python 3.10+](https://img.shields.io/badge/Python-3.10%2B-3776ab.svg)](pyproject.toml)
+[![Platforms](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-2ea44f.svg)](.github/workflows/tests.yml)
+[![Zero Dependencies](https://img.shields.io/badge/Dependencies-0%20(stdlib%20only)-8b5cf6.svg)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Baton Relay (by HSGunes), kodlama işlerini Google'ın `agy` (Antigravity) CLI'ı üzerinden bir Gemini alt ajanına veren bağımsız bir Claude Code eklentisidir. Plan ve son kontrol Claude'da kalır.
+**Plan ve son kontrol Claude'da. Kodlama, görme, dinleme ve görsel üretim Gemini'de.**
 
-Claude görevi ve kabul ölçütlerini yazar. Gemini işi arka planda uygular, Claude da sonucu **senin** testlerinle sınar. Testler kalırsa hata aynı Gemini konuşmasına gönderilir ve orada düzeltilir. Token'ın büyük kısmını harcayan iş Claude kullanımından değil, Gemini kotandan düşer. Bir istem gönderip yanıtı okuyan tek seferlik köprülerden farkı şu: Baton yazma izni olan uzun görevleri yönetir. İzinleri baştan denetler, durumu saklar, konuşmayı sürdürür ve test → düzeltme döngüsünü çalıştırır.
+Baton Relay (by HSGunes), uzun süren kodlama, çoklu ortam (video/ses/PDF) analizi ve Nano Banana görsel işlerini Google'ın `agy` (Antigravity CLI) aracı üzerinden arka plandaki Gemini ajanlarına devreden sıfır bağımlılıklı bir Claude Code eklentisi ve CLI orkestratörüdür.
 
-[English README](README.md)
+İstemi atıp terminali kilitleyen tek seferlik sarmalayıcılardan farkı: **paralel arka plan görevleri**, **canlı iki yönlü MCP köprüsü** (Gemini takılınca çalışırken Claude'a sorar ve yanıtla devam eder), tur bazlı checkpoint destekli **yalıtılmış git worktree'leri**, **otomatik HTTP 503 kurtarma** ve **sıfır yazma izinli Nano Banana görsel üretimi + yan yana kıyaslama**.
 
-<p align="center"><img src="assets/demo.svg" alt="Terminal demosu: baton hata veren slugify() düzeltmesini Gemini'ye devreder, ardından pytest geçer" width="900"></p>
+[English README](README.md) · [Son Sürüm (`v0.14.0`)](https://github.com/HSGunes/gemini-baton-for-claude-code/releases/latest) · [Değişiklik Günlüğü](CHANGELOG.md)
 
-*Gerçek bir çalıştırmadan kaydedildi ([`assets/demo.txt`](assets/demo.txt); yol kırpıldı), `python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg` ile yeniden üretilir; Gemini `src/slug.py` dosyasını düzeltti, 1 tur, 75,2 s, 41.611 token (`baton durum`).*
+<p align="center"><img src="assets/demo.svg" alt="Terminal demosu: canlı iki yönlü MCP soru-cevap, worktree doğrulama, yan yana Nano Banana kıyaslama ve baton durum" width="900"></p>
+
+*[`assets/demo.txt`](assets/demo.txt) üzerinden üretildi (`python3 scripts/make_demo_svg.py assets/demo.txt assets/demo.svg`): worktree görevi + canlı MCP `claude_sor` soru-cevap + `baton dogrula` + paralel `baton kiyasla` + `baton durum`.*
+
+<p align="center"><img src="assets/kiyasla-showcase.png" alt="baton kiyasla tarafından üretilip birleştirilen yan yana Nano Banana karşılaştırma görseli" width="820"></p>
+
+*Doğrudan Baton Relay (`baton kiyasla`) tarafından üretilip birleştirildi: iki farklı Nano Banana istemi sıfır yazma izinli sandbox modunda paralel yarıştırılıp etiketli karşılaştırma sayfasına dönüştürüldü.*
 
 ```text
-Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testlerinle doğrular
-         └─▶ baton-relay:ajan-yonetici   isteğe bağlı alt ajan (model: inherit), döngünün tamamını yürütür
-               └─▶ baton CLI ─▶ agy ─▶ Gemini   arka planda uygular
+Sen ─▶ Claude Code               planlar, diff inceler, testlerini koşar, canlı soruları yanıtlar
+         └─▶ baton-relay:ajan-yonetici   isteğe bağlı alt ajan (model: inherit), döngüyü yürütür
+               └─▶ baton CLI ⇄ MCP Köprüsü ⇄ agy ─▶ Gemini + Nano Banana (worktree, ses/video, görsel)
 ```
+
+## Düz `agy -p` yerine neden Baton?
+
+| Yetenek | Düz `agy -p "..."` | Baton Relay (`baton`) |
+|---|---|---|
+| **Uzun & paralel işler** | Bash çağrısını bloklar, zaman aşımına düşer | Bağımsız arka plan bekçisi (`bekci`); 90+ dk görevler ve paralel DAG dalgaları (`toplu`, `izle --tumu`) |
+| **Görev ortası iletişim** | Tek yönlü; eksik bilgide varsayar veya durur | **İki yönlü MCP köprüsü**: Gemini `claude_sor` ile `baton bekle`'yi uyandırır (`çıkış 4`), yanıtla devam eder |
+| **Güvenlik & yalıtım** | İzin hatası ortada patlar; paralel işler çakışır | Ön izin denetimi, `--gecici-izin`, varsayılan `--sandbox`, yalıtılmış `--worktree`, `geri-al`, statik `denetle` |
+| **Dayanıklılık** | 503'te düşer, kotada bağlam dağılır | Otomatik 503 yeniden deneme (`--yeniden-dene`), efora bağlı `TAKILI?`, `--maks-token`, oturum devri (`aktar`) |
+| **Görsel, ses & video** | Görseller `brain/<id>/`'de kalır; `3gpp` `.m4a` hata verir | `gorsel`/`kiyasla` atomik teslim + `_v2` koruma + kıyaslama; `ses` Samsung `3gpp` `.m4a`'yı otomatik MP3'e çevirir |
+| **Gözlemlenebilirlik** | Yalnız ham çıktı | Yapısal `rapor.json`, net + önbellek + brüt token (`istatistik`), aranabilir `gecmis` |
 
 ## Özellikler
 
@@ -28,13 +49,19 @@ Sen ─▶ Claude Code            planlar, görev dosyasını yazar, senin testl
 - **Varsayılan sandbox.** `--komut` verilmezse terminal kapalıdır (`--sandbox`). Sandbox görevleri izinli `--yaz`/`--oku` dizinlerindeki dosyaları `GEMINI.md` içine otomatik olarak listeler ve kabuk erişimi olmadan derin dizin keşfi için kapsam-kilitli, salt-okunur `dizin_listele` MCP aracını sunar.
 - **Claude bağlamını şişirmez.** `rapor` kısa ve yapılandırılmış bir özet basar (`agy --json-schema` ile şema garantili; serbest Markdown için `--serbest-cikti`, reddedilen `denied_actions` dahil); isteğe bağlı alt ajan döngünün tamamını ana oturumun dışında tutar.
 - **Orkestratör modelleri.** agy'nin orkestratör modelleri `--orkestra` (`--orchestrate`) ile açıkça seçilebilir; hiçbir zaman otomatik varsayılan olmaz.
-- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Kapsamlı test paketi (Linux, macOS ve Windows üzerinde 180+ test) sahte `agy`/`claude` ile çalışır.
+- **Sıfır bağımlılık.** Python 3.10+ yalnızca standart kütüphane (`baton/` paketi + geriye dönük uyumlu `ajan.py` cephesi + `baton_kopru.py`). Linux, macOS ve Windows üzerinde (Python 3.10–3.13, 17 işlik CI matrisi) **479 test** sahte `agy`/`claude` ile çalışır.
 - **İki yönlü köprü (varsayılan açık; kapatmak için `--kopru-yok`).** Görev-kapsamlı yerel MCP + SQLite (WAL) üzerinden: (1) Gemini çalışırken `claude_sor` ile Claude'a canlı soru sorar (`baton bekle` çıkış `4` ile uyanır, `baton yanitla` oturumu kapatmadan cevaplar), (2) ortak mesaj otobüsü (`baton mesaj`), koordinasyon panosu (`baton pano`), kapsam-kilitli sandbox dosya listelemesi (`dizin_listele`) ve salt-okunur görev görünürlüğü (`gorev_durumu`, `gorev_raporu`), (3) ters yönde `BATON_DEPTH` özyineleme korumalı salt-okunur Claude danışmanlığı (`baton claude` / `claude_danis`).
 - **Çok modlu üretim, analiz ve derin araştırma.** Sıfır yazma izinli sandbox modunda Nano Banana görsel üretimi ve düzenlemesi (`baton gorsel` / `image`; otomatik `--cikti` teslimi, referans görsel düzenleme, saf stdlib PNG/JPEG/WebP denetimi ve `baton devam` yinelemeleri), yerel salt-okunur video/ses/PDF/Ofis/tablo/görsel analizi (`baton medya` / `media`) ve kaynaklı web + kod tabanı derin araştırması (`baton arastir` / `research`).
 
-## Ölçülmüş maliyet
+## Ölçülmüş gerçek kullanım telemetrisi
 
-Bu deponun geliştirme oturumlarından tekil ölçümler:
+Gerçek ROS 2 mühendislik ve Nano Banana görsel oturumlarından 7 günlük `baton istatistik --gun 7` özeti (`v0.14.0`):
+
+- **23 görev** (**%87,0** başarı, **%65,2** ilk turda bitme, ort. `1.30` tur)
+- **Token hacmi:** `9.37M` net + `159.35M` önbellek (**%95,5 önbellek isabeti**) = **`168.72M` brüt token** (`1.19M` düşünme)
+- **En uzun kesintisiz koşu:** `96 dk` (`5762.8s`) arka plan görevi (0 sahte `TAKILI?` alarmı); **22 saniyede** canlı MCP soru-cevap turu (`claude_sor` → `baton yanitla`)
+
+Bu deponun daha önceki geliştirme oturumlarından tekil ölçümler:
 
 | Görev | Gemini (`baton durum`) | Claude tarafı |
 |---|---|---|
